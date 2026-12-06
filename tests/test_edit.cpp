@@ -38,6 +38,7 @@
 #include "edit/counts.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
+#include "edit/env_names.h"
 #include "edit/eslify.h"
 #include "edit/journal.h"
 #include "edit/eslify_files.h"
@@ -81,7 +82,7 @@ int g_failed = 0, g_passed = 0;
 
 // Every run keeps its fixtures in a folder of its own under %TEMP% (process ID and a random part), so runs from
 // several build folders or of one build at the same time never share a file. The folder is also this process's
-// TMP / TEMP, so skqeedit.exe started by a test keeps its temporary files there too. Removed at the end of the run.
+// TMP / TEMP, so skqe-w.exe started by a test keeps its temporary files there too. Removed at the end of the run.
 std::filesystem::path g_testTemp;
 std::wstring g_testDataDir;  // the data folder the tests were given (patterns.json, ...), ending in a backslash
 std::wstring g_realLocalAppData;  // %LOCALAPPDATA% before the tests replaced it (for the opt-in real-data tests only)
@@ -702,7 +703,7 @@ void WriteText(const std::filesystem::path& p, const std::string& text) {
     o << text;
 }
 
-// compact-light: the plugin's own records renumbered into the light range by skqeedit itself. Records in range keep
+// compact-light: the plugin's own records renumbered into the light range by skqe-w itself. Records in range keep
 // their IDs; the rest, lowest old ID first, take the lowest free IDs from 0x800 (up to 2,048 own records; the 0x001
 // range needs 2,049 or more, see TestEslifyRange); with HEDR 1.70 records below 0x800 are not the plugin's own and
 // stay; references follow; the ESL flag is left alone.
@@ -735,13 +736,13 @@ void TestCompactLight() {
         Fixture f(in);
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
         CHECK(r.ok);
-        CHECK(r.mapApplied && r.mapApplied->asTarget && r.mapApplied->source.mapSource == "skqeedit compact-light");
+        CHECK(r.mapApplied && r.mapApplied->asTarget && r.mapApplied->source.mapSource == "skqe-w compact-light");
         CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801);
         CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901 && newOf(r, 0x1000) == 0x802);
         if (r.mapApplied) {
             CHECK(r.mapApplied->source.rows.size() == 5);
             for (const auto& row : r.mapApplied->source.rows)
-                CHECK(row.how == (row.oldId == row.newId ? "unchanged" : "skqeedit compact-light"));
+                CHECK(row.how == (row.oldId == row.newId ? "unchanged" : "skqe-w compact-light"));
         }
         Bytes out = f.Out();
         std::string err;
@@ -1234,10 +1235,10 @@ void TestApplyMapRules() {
         OpResult rh = h.ed->Apply(Op(MapOp(temp / L"ren.csv").c_str()));
         CHECK(rh.ok);
         if (!rh.ok) printf("  renumber map: %s\n", rh.message.c_str());
-        WriteText(temp / L"ren2.csv", "# plugin: Test.esp\n# map source: skqeedit renumber\nold_id,new_id\n000900,001000\n");
+        WriteText(temp / L"ren2.csv", "# plugin: Test.esp\n# map source: skqe-w renumber\nold_id,new_id\n000900,001000\n");
         Fixture h2(MapTarget(1.71f));
         CHECK(h2.ed->Apply(Op(MapOp(temp / L"ren2.csv").c_str())).ok);
-        WriteText(temp / L"cl.csv", "# plugin: Test.esp\n# map source: skqeedit compact-light\nold_id,new_id,type,editor_id,how\n000900,001000,,,skqeedit compact-light\n");
+        WriteText(temp / L"cl.csv", "# plugin: Test.esp\n# map source: skqe-w compact-light\nold_id,new_id,type,editor_id,how\n000900,001000,,,skqe-w compact-light\n");
         Fixture h3(MapTarget(1.71f));
         OpResult r3 = h3.ed->Apply(Op(MapOp(temp / L"cl.csv").c_str()));
         CHECK(!r3.ok && r3.code == "bad_map" && r3.message.find("past 0xFFF") != std::string::npos);
@@ -1386,11 +1387,11 @@ void TestApplyMapRules() {
     std::filesystem::remove_all(temp, ec);
 }
 
-// The skqeedit command: --dependents and the map document, on scratch files.
+// The skqe-w command: --dependents and the map document, on scratch files.
 std::string RunSkqeedit(const std::wstring& args) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqeedit.exe";
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
     if (!std::filesystem::exists(p)) return {};
     std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>nul\"";
     FILE* f = _wpopen(cmd.c_str(), L"rb");
@@ -1408,7 +1409,7 @@ Value RunJson(const std::wstring& args) {
     std::string err;
     std::string out = RunSkqeedit(args);
     if (!ParseJson(out, &v, &err)) {
-        printf("  skqeedit %ls: not JSON: %s\n", args.c_str(), out.substr(0, 300).c_str());
+        printf("  skqe-w %ls: not JSON: %s\n", args.c_str(), out.substr(0, 300).c_str());
         return Value::Map();
     }
     return v;
@@ -1449,7 +1450,7 @@ void TestApplyMapCli() {
     WriteText(temp / L"plugins.txt", "*Test.esp\n*Dep.esp\n*Compacted.esp\n");
     WriteText(temp / L"plugins_missing.txt", "*Test.esp\n*Dep.esp\n*Compacted.esp\n*Missing.esp\n");
     if (RunSkqeedit(L"help").empty()) {
-        printf("FAILED: skqeedit.exe not found next to the tests\n");
+        printf("FAILED: skqe-w.exe not found next to the tests\n");
         ++g_failed;
         return;
     }
@@ -1615,7 +1616,7 @@ void TestEslFixes2() {
     std::filesystem::remove_all(temp, ec);
 }
 
-// Area E follow-ups through skqeedit.exe: compact-light --dependents with --force-possible reaches the dependents (no
+// Area E follow-ups through skqe-w.exe: compact-light --dependents with --force-possible reaches the dependents (no
 // torn pair), --force alone writes nothing; --accept-injections finds the injections the same run reports.
 void TestEslFixes2Cli() {
     auto temp = TestTemp() / L"skqeedit_eslfixes2_cli";
@@ -1690,7 +1691,7 @@ void TestRenumber() {
         OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
         CHECK(r.ok);
         CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x002) == 0x901 && newOf(r, 0x5000) == 0x902 && newOf(r, 0x5001) == 0x903 && newOf(r, 0x5002) == 0x904);
-        CHECK(r.mapApplied && r.mapApplied->source.mapSource == "skqeedit renumber");
+        CHECK(r.mapApplied && r.mapApplied->source.mapSource == "skqe-w renumber");
         CHECK(nextId(f) == 0x905);
         bool saw = false;
         std::string err;
@@ -1763,7 +1764,7 @@ void TestRenumber() {
     }
 }
 
-// skqeedit list-dependents, the dependents listed by a renumbering without --dependents, renumber --dependents.
+// skqe-w list-dependents, the dependents listed by a renumbering without --dependents, renumber --dependents.
 void TestDependentsCli() {
     auto temp = TestTemp() / L"skqeedit_dependents_cli";
     std::error_code ec;
@@ -1812,7 +1813,7 @@ void TestDependentsCli() {
         auto p = Plugin::FromMemory(b.data(), b.size(), "Clean.esp", g_catalog, &err);
         CHECK(p && p->Find(0x01010001) != nullptr && p->Find(0x01005001) == nullptr);
         MapDocument doc;
-        CHECK(ReadMapDocument((out / L"skqe-ESLification" / L"Test.esp.json").wstring(), &doc, &err) && doc.mapSource == "skqeedit renumber");
+        CHECK(ReadMapDocument((out / L"skqe-ESLification" / L"Test.esp.json").wstring(), &doc, &err) && doc.mapSource == "skqe-w renumber");
     }
     std::filesystem::remove_all(temp, ec);
 }
@@ -2664,11 +2665,11 @@ void TestComposedMap() {
         if (row.oldId == 0x800) CHECK(row.newId == 0x950 && row.type == "WEAP");
 }
 
-// Runs skqeedit.exe (next to this test exe) with `args`; its exit code (-1 if it could not start).
+// Runs skqe-w.exe (next to this test exe) with `args`; its exit code (-1 if it could not start).
 int RunTool(const std::wstring& args) {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqeedit.exe").wstring() + L"\" " + args;
+    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqe-w.exe").wstring() + L"\" " + args;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{};
@@ -2859,7 +2860,7 @@ void TestSaveGuards() {
         CHECK(!ed.Save(out.wstring(), plain, &why));  // exists now
         back.close();
         CHECK(ed.Save(out.wstring(), so, &why));
-        CHECK(!std::filesystem::exists(temp / L"Out.esp.skqeedit.tmp"));
+        CHECK(!std::filesystem::exists(temp / L"Out.esp.skqe-w.tmp"));
     }
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
@@ -6807,7 +6808,7 @@ void TestMapAndTablesStaged() {
     size_t leftovers = 0;
     std::error_code ec;
     for (const auto& e : std::filesystem::recursive_directory_iterator(d.out, ec))
-        if (e.path().filename().wstring().find(L".skqeedit.tmp") != std::wstring::npos) ++leftovers;
+        if (e.path().filename().wstring().find(L".skqe-w.tmp") != std::wstring::npos) ++leftovers;
     CHECK(leftovers == 0);
     // ... nor a Strings folder the save made for the tables (one that was there before stays).
     CHECK(!std::filesystem::exists(d.out / L"Strings"));
@@ -7821,6 +7822,7 @@ void TestRegenerateLocations() {
 #include "test_journal.inc"
 #include "test_journal3.inc"
 #include "test_journal2.inc"
+#include "test_rename.inc"
 #include "test_count_width.inc"
 
 }  // namespace
@@ -7844,8 +7846,8 @@ int wmain(int argc, wchar_t** argv) {
         std::filesystem::create_directories(local, lec);
         SetEnvironmentVariableW(L"LOCALAPPDATA", local.c_str());
         // ... nor a journal the user's shell names: no test writes into a real journal
-        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", nullptr);
-        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL_RECORDS", nullptr);
+        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
+        SetEnvironmentVariableW(L"SKQE_W_JOURNAL_RECORDS", nullptr);
     }
     std::string text, err;
     {
@@ -7870,6 +7872,7 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_JOURNAL")) {
         // Run just the journal tests (a quick loop while working on them).
         RunJournalTests();
+        RunRenameTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -8188,6 +8191,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCrashRuleTests();
     RunEcznTests();
     RunJournalTests();
+    RunRenameTests();
     RunCountWidthTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);

@@ -44,7 +44,7 @@
   "panel.skqe.query.bar.back": "Back",
   "panel.skqe.query.bar.cancel": "Cancel",
   "panel.skqe.query.bar.placeholder": "Ask a question, type a name or a FormID (Skyrim.esm:013105, D62), or add filters like type:ARMO plugin:Update",
-  "panel.skqe.query.changes.label": "Changes (staged, nothing written yet): 0. Editing comes from skqeedit and is not wired into this preview.",
+  "panel.skqe.query.changes.label": "Changes (staged, nothing written yet): 0. Editing comes from skqe-w and is not wired into this preview.",
   "panel.skqe.query.changes.review": "Review",
   "panel.skqe.query.changes.save": "Save to mod folder...",
   "panel.skqe.query.changes.undo": "Undo",

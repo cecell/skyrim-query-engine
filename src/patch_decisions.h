@@ -1,6 +1,6 @@
 // Patch decisions: for every override record of a patch-like plugin, per field, what the patch's author decided (took one master's
 // value, kept the winner, merged lists, went back to the vanilla value, wrote a new value ...). Read only; nothing is written to a
-// plugin or a Data folder (`skqeedit patch-decisions`, tools/skqeedit_decisions.inc).
+// plugin or a Data folder (`skqe-w patch-decisions`, tools/skqeedit_decisions.inc).
 //
 // For an override record the copies are the records of the same form in every master of the plugin's master list that has it
 // (a FormID is translated through each master's own master list), ordered by the load order (Options::loadOrder; without it the

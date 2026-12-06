@@ -2,7 +2,7 @@
 // leader and its follower), a count that bounds an index, a size the loader divides by: each is a rule here, judged
 // on a record's subrecords alone (no catalog, no masters).
 //
-// One list of rules serves both sides: `skqeedit check` reports the records that already break them (the R- rules of
+// One list of rules serves both sides: `skqe-w check` reports the records that already break them (the R- rules of
 // validation_rules.csv), and the editing ops (set, add-sub, remove-sub) refuse a change that makes a record break one
 // it did not break before (force writes it, with a warning).
 #pragma once

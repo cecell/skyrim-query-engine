@@ -1,5 +1,5 @@
-// skqeedit eslify run / patch: the commit of a staged run into the out folder (included by skqeedit_eslify_run.inc inside its
-// namespace eslify). Doc: SKQEEDIT_REFERENCE.md.
+// skqe-w eslify run / patch: the commit of a staged run into the out folder (included by skqeedit_eslify_run.inc inside its
+// namespace eslify). Doc: SKQE_W_REFERENCE.md.
 //
 // Every destination is checked (the save guard, nothing inside Data once links are resolved, no folder in the way, not open in
 // another program, a plugin there is the copy the plan read), out_manifest.json is written as "committing", every replaced file
@@ -226,7 +226,7 @@ int CommitStaged(CommitJob& job) {
                 Narrow(outDir.wstring()).c_str());
             if (!marked)
                 Say("%s: BUT out_manifest.json could not be marked \"rolled_back\": it still says \"committing\", so the NEXT RUN INTO THIS OUT FOLDER WILL REFUSE TO START. The files are as they were: "
-                    "clear it with  skqeedit eslify rollback \"%s\"  (or set \"state\" in that manifest to \"rolled_back\" by hand)\n", who.c_str(), Narrow(project.wstring()).c_str());
+                    "clear it with  skqe-w eslify rollback \"%s\"  (or set \"state\" in that manifest to \"rolled_back\" by hand)\n", who.c_str(), Narrow(project.wstring()).c_str());
         } else {
             writeManifest("committing");
             Say("%s: FAILED while writing into %s and the commit could NOT be fully rolled back:\n", who.c_str(), Narrow(outDir.wstring()).c_str());
@@ -235,9 +235,9 @@ int CommitStaged(CommitJob& job) {
         }
         return 2;
     };
-    // A test-only fault: SKQEEDIT_TEST_HOOKS=1 and SKQEEDIT_ESLIFY_FAIL_MOVE=<n> make the n-th move (0-based) of a staged file fail.
+    // A test-only fault: SKQE_W_TEST_HOOKS=1 and SKQE_W_ESLIFY_FAIL_MOVE=<n> make the n-th move (0-based) of a staged file fail.
     long failMove = -1;
-    TestHookNumber(L"SKQEEDIT_ESLIFY_FAIL_MOVE", &failMove);  // inert unless SKQEEDIT_TEST_HOOKS=1
+    TestHookNumber(L"SKQE_W_ESLIFY_FAIL_MOVE", &failMove);  // inert unless SKQE_W_TEST_HOOKS=1
     long moveNo = 0;
     for (auto& f : files) {
         const fs::path dest = outDir / Widen(f.rel), src = staging / Widen(f.rel);
@@ -435,7 +435,7 @@ int CommitStaged(CommitJob& job) {
     // ---- the manifest, final
     if (!writeManifest("done")) {
         Say("%s: the files ARE written into the out folder and read back correctly, but out_manifest.json could not be marked \"done\" (it still says \"committing\"). Do NOT restore the backups. "
-            "The NEXT RUN INTO THIS OUT FOLDER WILL REFUSE TO START until it is cleared: run  skqeedit eslify finish \"%s\"  (it checks every listed file and marks the project done), "
+            "The NEXT RUN INTO THIS OUT FOLDER WILL REFUSE TO START until it is cleared: run  skqe-w eslify finish \"%s\"  (it checks every listed file and marks the project done), "
             "or set \"state\" in that manifest to \"done\" by hand\n", who.c_str(), Narrow(project.wstring()).c_str());
         return 2;
     }

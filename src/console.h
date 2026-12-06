@@ -1,8 +1,8 @@
-// The terminal look shared by skqe dbq and skqeedit's edit menu: UTF-8 console
+// The terminal look shared by skqe dbq and skqe-w's edit menu: UTF-8 console
 // setup, colour, display widths, box-drawn tables fitted to the console width,
 // a property / value pane, and the growing input box with history.
 //
-// No database and no plugin writer here: skqe.exe and skqeedit.exe both link
+// No database and no plugin writer here: skqe.exe and skqe-w.exe both link
 // it (library skqe_console). Output is UTF-8 on stdout. When stdout is not a
 // console (redirected), there is no colour and no input box redraw.
 #pragma once

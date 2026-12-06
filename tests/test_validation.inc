@@ -1,7 +1,7 @@
 #include <chrono>
 #include <cmath>
 
-// The validation layer of skqeedit check: the expression language, rule placement on the catalog, one failing and
+// The validation layer of skqe-w check: the expression language, rule placement on the catalog, one failing and
 // one passing input per rule kind (with the shipped rules), the code rules, filters, and a light master's targets.
 
 namespace validation_tests {

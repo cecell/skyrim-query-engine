@@ -518,7 +518,7 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
         if (!FileSha256(path, &now)) problems->push_back(what + ": cannot read " + Narrow(path));
         else if (now != want) problems->push_back(what + " changed since the plan was made");
     };
-    if (!exePath.empty()) hashIs(exePath, StrOf(*inputs, "exe_sha256"), "skqeedit itself (the record lists depend on it)");
+    if (!exePath.empty()) hashIs(exePath, StrOf(*inputs, "exe_sha256"), "skqe-w itself (the record lists depend on it)");
     if (!patternsPath.empty()) hashIs(patternsPath, StrOf(*inputs, "patterns_sha256"), "patterns.json");
     if (const Value* pt = inputs->Find("plugins_txt")) hashIs(Wide(StrOf(*pt, "path")), StrOf(*pt, "sha256"), "plugins.txt (" + StrOf(*pt, "path") + ")");
     if (const Value* files = inputs->Find("files"))

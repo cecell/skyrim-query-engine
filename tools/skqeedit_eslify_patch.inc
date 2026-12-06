@@ -1,10 +1,10 @@
-// skqeedit eslify patch (included by skqeedit.cpp inside its anonymous namespace, after skqeedit_eslify_scan.inc). Doc: SKQEEDIT_REFERENCE.md.
+// skqe-w eslify patch (included by skqeedit.cpp inside its anonymous namespace, after skqeedit_eslify_scan.inc). Doc: SKQE_W_REFERENCE.md.
 //
 // A patch installed later still uses the old IDs of the compacted plugins it names as masters. Every master with a catalog map in
 // effect and old IDs left in the patch is applied in one run, in master order (apply-map per master, each step staged and verified),
 // into the out folder with the same staging, lock, commit, backup, manifest and re-read as `eslify run`.
 
-// skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
+// skqe-w eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
 int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     using namespace eslify;
     g_who = "eslify patch";
@@ -38,7 +38,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         return 2;
     }
     if (data.empty() || plugin.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>] [--master <name>]\n");
+        fprintf(stderr, "usage: skqe-w eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>] [--master <name>]\n");
         return 2;
     }
     std::error_code ec;
@@ -58,7 +58,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     {
         std::string t, e2;
         if (!ReadFileText(ExeFolder() + L"patterns.json", &t) || !cat.Load(t, &e2)) {
-            fprintf(stderr, "patterns.json: %s\n", e2.empty() ? "cannot read it next to skqeedit.exe" : e2.c_str());
+            fprintf(stderr, "patterns.json: %s\n", e2.empty() ? "cannot read it next to skqe-w.exe" : e2.c_str());
             return 2;
         }
     }
@@ -259,7 +259,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         Say("eslify patch: FAILED: nothing was written into %s (the project folder keeps this log)\n", Narrow(outDir.wstring()).c_str());
         return finish(2);
     };
-    Say("skqeedit eslify patch  %s\n", IsoUtcNow().c_str());
+    Say("skqe-w eslify patch  %s\n", IsoUtcNow().c_str());
     Say("  patch %s (from %s); out %s; project %s%s\n", patchName.c_str(), patchSource.c_str(), Narrow(outDir.wstring()).c_str(), Narrow(project.wstring()).c_str(), dryRun ? "; dry-run" : "");
     for (const auto& p : catalogProblems) Say("  catalog problem: %s\n", p.c_str());
     {
@@ -285,7 +285,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     bool corrupt = false;
     {
         long cv = 0;
-        corrupt = TestHookNumber(L"SKQEEDIT_ESLIFY_PATCH_CORRUPT", &cv) && cv != 0;  // test-only fault: inert unless SKQEEDIT_TEST_HOOKS=1
+        corrupt = TestHookNumber(L"SKQE_W_ESLIFY_PATCH_CORRUPT", &cv) && cv != 0;  // test-only fault: inert unless SKQE_W_TEST_HOOKS=1
     }
     fs::path current = srcPath;
     std::string verifyBody;
@@ -496,7 +496,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     // ---- commit -----------------------------------------------------------------------------------------------------------------
     {
         long touch = 0;
-        if (TestHookNumber(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", &touch) && touch && InsideOrSame(srcPath, outDir) && RunPathOk(srcPath)) {  // test-only fault: the patch (an out copy only, never Data's) changes under the run
+        if (TestHookNumber(L"SKQE_W_ESLIFY_PATCH_TOUCH", &touch) && touch && InsideOrSame(srcPath, outDir) && RunPathOk(srcPath)) {  // test-only fault: the patch (an out copy only, never Data's) changes under the run
             std::ofstream t(LP(srcPath), std::ios::binary | std::ios::app);
             t.put('\0');
         }

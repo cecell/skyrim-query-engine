@@ -1,4 +1,4 @@
-// skqeedit edit, third round: an adjoining cell is no question (the reference goes into the cell its position lies in);
+// skqe-w edit, third round: an adjoining cell is no question (the reference goes into the cell its position lies in);
 // 2 or more cells away asks; a Persistent round trip is judged against the input; persistent references are asked
 // about land; scripts answer only by their own lines; the save guard's game folder; no "0 changes" after undo.
 

@@ -1,4 +1,4 @@
-// skqeedit bashed-patch: a bashed patch predicted from the load order and the bash tags applied to each plugin, compared with a real one
+// skqe-w bashed-patch: a bashed patch predicted from the load order and the bash tags applied to each plugin, compared with a real one
 // (src/bashed_patch.h). Read only. Included in skqeedit.cpp.
 
 // bashed-patch compare --input <config.json> --patch <patch.esp> --data <folder> --out <folder> [--winner-only] [--no-carry-compression] [--threads N]
@@ -7,7 +7,7 @@ int CmdBashedPatch(const std::vector<std::wstring>& args) {
     bool winnerOnly = false, noCarry = false, mergersDev = false;
     unsigned threads = 0;
     if (args.empty() || args[0] != L"compare") {
-        fprintf(stderr, "usage: skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--threads N]\n");
+        fprintf(stderr, "usage: skqe-w bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--threads N]\n");
         return 2;
     }
     for (size_t i = 1; i < args.size(); ++i) {

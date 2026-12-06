@@ -51,7 +51,7 @@ struct OutsideContext {
     std::wstring catalogMapPath;        // the catalog text map (<plugin>_FormIDMap.txt) that pex reads; required
                                         // unless noScripts
     std::wstring pexExe;                // explicit pex.exe; else next to exeDir's exe, else on PATH (FindPexExe)
-    std::wstring exeDir;                // the folder of skqeedit.exe: pex.exe and eslify_config_formats.txt are looked for here
+    std::wstring exeDir;                // the folder of skqe-w.exe: pex.exe and eslify_config_formats.txt are looked for here
     bool noScripts = false;             // do not run pex
     // eslify scan (implies dryRun): a pex.exe or catalog map that is missing is a note, not an error; FaceGen and voice files are listed
     // only when no file with the new name exists in any source; no ledger is made. Nothing is read to be rewritten.

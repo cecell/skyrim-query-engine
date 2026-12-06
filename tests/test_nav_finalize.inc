@@ -2088,7 +2088,7 @@ std::vector<BbResult> RunBbItem(CkRunner& runner, const wchar_t* item, bool plai
         const std::string nm = v.name;
         CkCase c = {nm.c_str(), cell.c_str()};
         const std::filesystem::path in = dir / L"inputs" / std::filesystem::u8path(v.name + ".esp");
-        // A save-rules run in which the Creation Kit split disconnected parts off: skqeedit does not split and ignores multi-part navmeshes: the run succeeds, with no
+        // A save-rules run in which the Creation Kit split disconnected parts off: skqe-w does not split and ignores multi-part navmeshes: the run succeeds, with no
         // refusal and no multi-part warning. (The analysis of what the Creation Kit made of them is compared by TestFinBlackboxParts.)
         if (!r.t.skipKey.empty()) {
             const Bytes input = ReadBytes(in);
@@ -2324,7 +2324,7 @@ void TestFinBlackbox16() {
             const bool did = b.tris.size() != a.tris.size();  // the Creation Kit split it
             bool same = true;
             if (!did) same = a.verts.size() == b.verts.size() && a.tris.size() == b.tris.size() && std::equal(a.verts.begin(), a.verts.end(), b.verts.begin(), [](const navfin::V3& x, const navfin::V3& y) { return x.x == y.x && x.y == y.y && x.z == y.z; });
-            const bool predictedSplit = navfin::CheckSplitGate(a).wouldSplit;  // the analysis alone (the gate): skqeedit does not split
+            const bool predictedSplit = navfin::CheckSplitGate(a).wouldSplit;  // the analysis alone (the gate): skqe-w does not split
             const bool ok = predictedSplit == did && same;
             right += ok;
             (did ? split : kept)++;

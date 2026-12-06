@@ -1,4 +1,4 @@
-// skqeedit eslify plan / verify (included by skqeedit.cpp, inside its anonymous namespace). Doc: SKQEEDIT_REFERENCE.md.
+// skqe-w eslify plan / verify (included by skqeedit.cpp, inside its anonymous namespace). Doc: SKQE_W_REFERENCE.md.
 //
 // plan   read only on Data. Eligibility, every dependent in Data, the map (compact-light's numbering, as a dry run),
 //        plan.json with a stamp of every plugin read, the map as .json, .csv and _FormIDMap.txt.
@@ -103,7 +103,7 @@ void VerifyTexts(const VerifyReport& rep, const fs::path& planDir, const std::ws
     gmtime_s(&utc, &now);
     char when[32];
     strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &utc);
-    *body = std::string("skqeedit eslify verify  ") + when + "\r\nplan: " + Narrow(planDir.wstring()) + "\r\ncompacted: " + Narrow(compacted) + "\r\n";
+    *body = std::string("skqe-w eslify verify  ") + when + "\r\nplan: " + Narrow(planDir.wstring()) + "\r\ncompacted: " + Narrow(compacted) + "\r\n";
     *shown = *body;
     std::map<std::string, int> perPlugin;  // the console shows at most 10 FAIL lines per plugin; verify.txt all
     for (const auto& l : rep.lines) {
@@ -138,7 +138,7 @@ struct PlanRequest {
 
 int EslifyPlanCore(const PlanRequest& rq);
 
-// skqeedit eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
+// skqe-w eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
 int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     using namespace eslify;
     PlanRequest rq;
@@ -159,7 +159,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         }
     }
     if (rq.data.empty() || rq.plugin.empty() || rq.outPlan.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]\n");
+        fprintf(stderr, "usage: skqe-w eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]\n");
         return 2;
     }
     return EslifyPlanCore(rq);
@@ -211,7 +211,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
     {
         std::string text, err;
         if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !cat.Load(text, &err)) {
-            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqeedit.exe" : err.c_str());
+            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqe-w.exe" : err.c_str());
             return 2;
         }
     }
@@ -805,7 +805,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
     return 0;
 }
 
-// skqeedit eslify verify <plan dir | plan.json> --compacted <folder>
+// skqe-w eslify verify <plan dir | plan.json> --compacted <folder>
 int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     using namespace eslify;
     std::wstring planArg, compacted;
@@ -817,7 +817,7 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
         } else planArg = args[i];
     }
     if (planArg.empty() || compacted.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify verify <plan dir> --compacted <folder>\n");
+        fprintf(stderr, "usage: skqe-w eslify verify <plan dir> --compacted <folder>\n");
         return 2;
     }
     fs::path planDir(planArg), planFile;
@@ -867,7 +867,7 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     {
         std::string t, e2;
         if (!ReadFileText(ExeFolder() + L"patterns.json", &t) || !cat.Load(t, &e2)) {
-            fprintf(stderr, "patterns.json: %s\n", e2.empty() ? "cannot read it next to skqeedit.exe" : e2.c_str());
+            fprintf(stderr, "patterns.json: %s\n", e2.empty() ? "cannot read it next to skqe-w.exe" : e2.c_str());
             return 2;
         }
     }
@@ -904,11 +904,11 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     return rep.fails ? 2 : 0;
 }
 
-// skqeedit eslify plan-check <plan dir | plan.json>: does the plan still describe Data? What `eslify run` (phase 3) calls first.
+// skqe-w eslify plan-check <plan dir | plan.json>: does the plan still describe Data? What `eslify run` (phase 3) calls first.
 int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
     using namespace eslify;
     if (args.size() != 1 || args[0].rfind(L"--", 0) == 0) {
-        fprintf(stderr, "usage: skqeedit eslify plan-check <plan dir>\n");
+        fprintf(stderr, "usage: skqe-w eslify plan-check <plan dir>\n");
         return 2;
     }
     fs::path planDir(args[0]), planFile;
@@ -948,7 +948,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args);  // skqeedit_eslify_p
 
 int CmdEslify(const std::vector<std::wstring>& args) {
     if (args.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify (plan | verify | plan-check | run | scan | patch | check-headers | rollback | finish) ... (try: skqeedit help)\n");
+        fprintf(stderr, "usage: skqe-w eslify (plan | verify | plan-check | run | scan | patch | check-headers | rollback | finish) ... (try: skqe-w help)\n");
         return 2;
     }
     std::vector<std::wstring> rest(args.begin() + 1, args.end());

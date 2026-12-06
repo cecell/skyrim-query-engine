@@ -419,7 +419,7 @@ enum,imad_dof_mode,2,set,Back
 # catalog-engine: QUST.FNAM after QOBJ is the objective's flag word
 flag,qust_objective_flags,,kind,
 flag,qust_objective_flags,0,set,ORed With Previous
-# catalog-engine: VMAD names (the catalogue's inline enums, build-db and skqeedit read them)
+# catalog-engine: VMAD names (the catalogue's inline enums, build-db and skqe-w read them)
 enum,vmad_script_status,0,set,Added locally
 enum,vmad_script_status,1,set,Inherited and edited locally
 enum,vmad_script_status,2,set,Inherited from parent

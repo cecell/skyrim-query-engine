@@ -187,7 +187,7 @@ void TestPersistNoEmptyCellCopy() {
 void TestNoInternalDocNumbers() {
     // L1: the repository's text names no internal document ("doc 3NN").
     const std::filesystem::path root = std::filesystem::path(g_testDataDir).parent_path().parent_path();
-    std::vector<std::filesystem::path> files = {root / L"README.md", root / L"SKQEEDIT_REFERENCE.md"};
+    std::vector<std::filesystem::path> files = {root / L"README.md", root / L"SKQE_W_REFERENCE.md"};
     for (const wchar_t* sub : {L"src", L"tools", L"data"}) {
         std::error_code ec;
         for (auto it = std::filesystem::recursive_directory_iterator(root / sub, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {

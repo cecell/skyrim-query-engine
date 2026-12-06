@@ -1,5 +1,5 @@
-// ESLification phase 5: `skqeedit eslify scan` (read only: what still uses the old IDs of the compacted plugins in the catalog) and
-// `skqeedit eslify patch` (a patch installed later, renumbered against every compacted master it names, in one run). Included
+// ESLification phase 5: `skqe-w eslify scan` (read only: what still uses the old IDs of the compacted plugins in the catalog) and
+// `skqe-w eslify patch` (a patch installed later, renumbered against every compacted master it names, in one run). Included
 // after test_eslify6.inc.
 
 namespace eslify8 {
@@ -268,11 +268,11 @@ void TestPatch() {
 
     // verify fails (a test-only fault restores the unpatched bytes into the staged patch): nothing is written
     {
-        _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
-        _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_CORRUPT", L"1");
+        _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
+        _wputenv_s(L"SKQE_W_ESLIFY_PATCH_CORRUPT", L"1");
         out = E4RunBoth(PatchArgs(temp, o, L"Both.esp"), &rc);
-        _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_CORRUPT", L"");
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
+        _wputenv_s(L"SKQE_W_ESLIFY_PATCH_CORRUPT", L"");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
         CHECK(rc == 2 && Has(out, "FAIL") && Has(out, "FAILED: nothing was written"));
         CHECK(!std::filesystem::exists(o / L"Both.esp"));
         for (const auto& [rel, sha] : E4Tree(o)) CHECK(rel.rfind("eslification\\projects\\", 0) == 0 || rel == "eslification\\run.lock");

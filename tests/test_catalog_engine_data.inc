@@ -181,7 +181,7 @@ void TestSelectorFields() {
     CHECK(FieldJson(OneOf("WEAP", {{"EDID", Str("W")}, {"CRDT", crdt}}), "CRDT").find(R"("flags":1,)") != std::string::npos);
 }
 
-// VMAD's script status, property status and type names (the CK's), in the decoded value and in skqeedit's ops,
+// VMAD's script status, property status and type names (the CK's), in the decoded value and in skqe-w's ops,
 // which still take the earlier names.
 void TestVmadNames() {
     Bytes arr = Join({U32Bytes(2), U32Bytes(7), U32Bytes(8)});

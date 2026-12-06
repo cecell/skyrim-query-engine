@@ -1,11 +1,11 @@
-// ESLification phase 2: the catalog map text (the catalog's own format), file stamps, `skqeedit eslify plan` and
-// `skqeedit eslify verify`. Fixtures are hand-built plugins in a scratch Data folder.
+// ESLification phase 2: the catalog map text (the catalog's own format), file stamps, `skqe-w eslify plan` and
+// `skqe-w eslify verify`. Fixtures are hand-built plugins in a scratch Data folder.
 
-// skqeedit with its exit code (RunSkqeedit gives the output only).
+// skqe-w with its exit code (RunSkqeedit gives the output only).
 std::string RunSkqeeditRc(const std::wstring& args, int* rc) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqeedit.exe";
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
     *rc = -1;
     if (!std::filesystem::exists(p)) return {};
     std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>nul\"";

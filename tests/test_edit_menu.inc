@@ -1,4 +1,4 @@
-// skqeedit edit: the terminal edit menu, driven by a script of inputs on stdin (plain output, no console). Every
+// skqe-w edit: the terminal edit menu, driven by a script of inputs on stdin (plain output, no console). Every
 // change goes through set; the tests read the saved plugins and the menu's text.
 
 struct MenuRun {
@@ -8,7 +8,7 @@ struct MenuRun {
 
 std::wstring WideOf(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
-// Runs `exe` (default: skqeedit.exe next to this test exe) with `args`, `input` on stdin; stdout and stderr captured.
+// Runs `exe` (default: skqe-w.exe next to this test exe) with `args`, `input` on stdin; stdout and stderr captured.
 MenuRun RunMenuWith(const std::filesystem::path& exe, const std::wstring& args, const std::string& input) {
     static int n = 0;
     const std::filesystem::path base = TestTemp() / (L"menu_run_" + std::to_wstring(++n));
@@ -46,7 +46,7 @@ MenuRun RunMenuWith(const std::filesystem::path& exe, const std::wstring& args, 
 std::filesystem::path EditExe() {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    return std::filesystem::path(self).parent_path() / L"skqeedit.exe";
+    return std::filesystem::path(self).parent_path() / L"skqe-w.exe";
 }
 
 MenuRun RunMenu(const std::wstring& args, const std::string& input) { return RunMenuWith(EditExe(), args, input); }
@@ -459,17 +459,17 @@ void TestMenuSaveRefusals() {
 }
 
 void TestMenuFindWithoutSkqe() {
-    // skqeedit.exe alone in a folder (its data files beside it), no skqe.exe there: /find says so and the menu goes on.
+    // skqe-w.exe alone in a folder (its data files beside it), no skqe.exe there: /find says so and the menu goes on.
     auto temp = MenuTemp(L"menu_find");
     const auto dir = temp / L"alone";
     std::filesystem::create_directories(dir);
     std::error_code ec;
-    std::filesystem::copy_file(EditExe(), dir / L"skqeedit.exe", ec);
+    std::filesystem::copy_file(EditExe(), dir / L"skqe-w.exe", ec);
     for (const wchar_t* f : {L"patterns.json", L"field_order.csv", L"catalog_open.csv", L"ut_reference.sql"})
         std::filesystem::copy_file(std::filesystem::path(g_testDataDir) / f, dir / f, ec);
     const auto in = temp / L"Test.esp";
     WriteBytes(in, FlagPlugin());
-    MenuRun r = RunMenuWith(dir / L"skqeedit.exe", L"edit " + Q(in) + L" --form Test.esp:000800 --keep-going", "/find npcs in Test.esp\n/help\n/exit\n");
+    MenuRun r = RunMenuWith(dir / L"skqe-w.exe", L"edit " + Q(in) + L" --form Test.esp:000800 --keep-going", "/find npcs in Test.esp\n/help\n/exit\n");
     CHECK(r.code == 0);
     CHECK(Has(r.out, "skqe.exe") && Has(r.out, "not found"));
     CHECK(Has(r.out, "/find"));  // the help after it: the menu went on

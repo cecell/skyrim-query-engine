@@ -206,7 +206,7 @@ void TestRunNoStartGameQuest() {
 
 // ---- the review's low findings ------------------------------------------------------------------------------------------------
 
-// N1: the fault hooks do nothing unless SKQEEDIT_TEST_HOOKS is 1, and a hook's value is digits only.
+// N1: the fault hooks do nothing unless SKQE_W_TEST_HOOKS is 1, and a hook's value is digits only.
 void TestHooksInert() {
     auto temp = TestTemp() / L"skqeedit_eslify10_hooks";
     std::error_code ec;
@@ -217,19 +217,19 @@ void TestHooksInert() {
     auto o = temp / L"out";
     std::filesystem::create_directories(o / L"ESLification");
     std::filesystem::copy_file(data / L"Act.esp", o / L"Act.esp", ec);
-    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"1");  // no SKQEEDIT_TEST_HOOKS: ignored
+    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"1");  // no SKQE_W_TEST_HOOKS: ignored
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
-    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"");
+    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
     CHECK(rc == 0 && out.find("rolled back") == std::string::npos);
     for (const wchar_t* bad : {L"1x", L"0x1", L" 1", L"-1", L"12345678901234567890"}) {
         std::filesystem::remove_all(temp / L"out2", ec);
         std::filesystem::create_directories(temp / L"out2" / L"ESLification");
         std::filesystem::copy_file(data / L"Act.esp", temp / L"out2" / L"Act.esp", ec);
-        _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
-        _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", bad);
+        _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
+        _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", bad);
         out = E4RunBoth(E4Run(temp, temp / L"out2"), &rc);
-        _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"");
-        _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
+        _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
+        _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
         CHECK(rc == 0);
     }
     std::filesystem::remove_all(temp, ec);
@@ -655,21 +655,21 @@ void TestPatchCommit() {
     std::filesystem::create_directories(o / L"ESLification");
     std::filesystem::copy_file(data / L"Both.esp", o / L"Both.esp", std::filesystem::copy_options::overwrite_existing, ec);
     const auto dataTree = E4Tree(data);
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"1");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
+    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"1");
     std::string out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp"), &rc);
-    _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"");
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
+    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("changed while it was being renumbered") != std::string::npos);
     CHECK(E4Tree(data) == dataTree);
     std::filesystem::remove(o / L"Both.esp", ec);
     std::filesystem::remove_all(o, ec);
     // the same hook with Data's copy as the patch: inert, Data untouched
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"1");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
+    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"1");
     out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp", L"--dry-run"), &rc);
-    _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"");
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
+    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(out.find("changed while it was being renumbered") == std::string::npos && E4Tree(data) == dataTree);
     std::filesystem::remove_all(o, ec);
     // M6: one master at a time
@@ -695,11 +695,11 @@ void TestPatchCommit() {
     std::filesystem::create_directories(o / L"ESLification");
     std::filesystem::copy_file(data / L"Both.esp", o / L"Both.esp", ec);
     const std::string before = ShaOf(o / L"Both.esp");
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"0");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
+    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"0");
     out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp"), &rc);
-    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"");
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
+    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("rolled back") != std::string::npos);
     CHECK(ShaOf(o / L"Both.esp") == before);
     CHECK(StrAt(ReadJsonFile(E4Project(o, false, L"Both.esp") / L"out_manifest.json"), "state") == "rolled_back");

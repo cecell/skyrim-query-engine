@@ -65,7 +65,7 @@ struct MapDocument {
 };
 
 // A file named by a record's FormID (FaceGen of an NPC_, voice files of an INFO) or holding FormIDs (the seq file
-// of start-game-enabled quests): renumbering the record leaves it behind. skqeedit never renames or rewrites them;
+// of start-game-enabled quests): renumbering the record leaves it behind. skqe-w never renames or rewrites them;
 // the result and the map document list them.
 struct FileNamedById {
     std::string type;     // NPC_, INFO, QUST

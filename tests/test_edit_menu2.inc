@@ -1,4 +1,4 @@
-// skqeedit edit, second round: ops that move nothing are never asked; move-ref and new references are asked; a
+// skqe-w edit, second round: ops that move nothing are never asked; move-ref and new references are asked; a
 // failed save onto the input keeps the session; scripts stop at a refusal; /find opens a row only in the plugin the
 // row names; the output guard, the state folder, hard links, --confirm spacing and a BOM.
 

@@ -12,7 +12,7 @@
 // mods' records the plugin overrides ("patch-like": records of two or more non-Bethesda masters), the bash tags
 // (bash_tags.h) with their evidence, and a rule-based category (profile_category in profile.cpp).
 //
-// The bash tag engine as a library call (linked by skqe and skqeedit): load the tag table once
+// The bash tag engine as a library call (linked by skqe and skqe-w): load the tag table once
 // (bashtags::Table::LoadData reads data/bash_tags.csv by the lookup rules of patterns.json), then
 //   Options o; o.dataDirs = {Data}; o.tags = &table; o.loadOrder = LoadOrder(...);   // skqe::LoadOrder (db_build.h) for the game's order;
 //   // without it the masters' own list order picks the copy a plugin overrides. o.evidencePerTag = N for evidence; o.itm stays false.

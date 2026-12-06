@@ -1,4 +1,4 @@
-// Tests of the operation journal and `skqeedit log` (edit/journal.h): included by test_edit.cpp inside its namespace.
+// Tests of the operation journal and `skqe-w log` (edit/journal.h): included by test_edit.cpp inside its namespace.
 
 namespace jn {
 
@@ -200,7 +200,7 @@ void TestJournalRipple() {
     const std::string id = StrAt(h, "op_id");
     if (getenv("JN_DEBUG")) printf("%s", Query(dir, {L"--raw"}).out.c_str());
     CHECK(!id.empty() && StrAt(h, "op_name") == "set" && StrAt(h, "how") == "apply");
-    CHECK(!StrAt(h, "time").empty() && StrAt(h, "time").back() == 'Z' && StrAt(h, "skqeedit") == "test");
+    CHECK(!StrAt(h, "time").empty() && StrAt(h, "time").back() == 'Z' && StrAt(h, "skqe_w") == "test");
     CHECK(StrAt(h, "input_sha256") == JournalSha256(in.data(), in.size()) && StrAt(h, "output_sha256") == JournalSha256(s.out.data(), s.out.size()));
     CHECK(StrAt(*h.Find("op"), "field") == "CTDA[0].run_on");  // the op exactly as given
     const Value* asked = Entry(g[0], "value", "CTDA.run_on");
@@ -654,16 +654,16 @@ void TestJournalConcurrentAppends() {
     WriteText(dir / L"ops.json", R"([{"op":"set","form":"Test.esp:000800","field":"FULL","value":"Zed"},{"op":"add-sub","form":"Test.esp:000800","sig":"KWDA","raw":"01090001"},{"op":"add-record","type":"KYWD","edid":"Conc"}])");
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto skqeedit = std::filesystem::path(exe).parent_path() / L"skqeedit.exe";
-    if (!std::filesystem::exists(skqeedit)) {
-        printf("FAILED: skqeedit.exe not found next to the tests\n");
+    const auto skqeW = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
+    if (!std::filesystem::exists(skqeW)) {
+        printf("FAILED: skqe-w.exe not found next to the tests\n");
         ++g_failed;
         return;
     }
     const int kRuns = 12;
     std::vector<PROCESS_INFORMATION> procs;
     for (const wchar_t* tag : {L"A", L"B"}) {
-        std::wstring bat = L"@echo off\r\nfor /L %%i in (1,1," + std::to_wstring(kRuns) + L") do \"" + skqeedit.wstring() + L"\" apply " + Q(dir / L"Test.esp") + L" --ops " +
+        std::wstring bat = L"@echo off\r\nfor /L %%i in (1,1," + std::to_wstring(kRuns) + L") do \"" + skqeW.wstring() + L"\" apply " + Q(dir / L"Test.esp") + L" --ops " +
                            Q(dir / L"ops.json") + L" --out \"" + (dir / (std::wstring(L"out_") + tag + L"_%%i.esp")).wstring() + L"\" --journal " + Q(dir / L"journal") +
                            L" >nul 2>nul\r\n";
         std::ofstream b(dir / (std::wstring(L"run_") + tag + L".bat"), std::ios::binary);
@@ -783,20 +783,20 @@ void TestJournalEntryPoints() {
     // the environment names the folder when --journal does not
     {
         auto envDir = Folder("entrypoints_env");
-        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", (envDir / L"viaenv").c_str());
+        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", (envDir / L"viaenv").c_str());
         r = RunJson(L"set " + Q(dir / L"Test.esp") + L" --form Test.esp:000800 --field FULL --value Env --out " + Q(envDir / L"o.esp"));
-        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", nullptr);
+        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
         CHECK(OkOf(r));
         std::error_code ec;
         CHECK(std::filesystem::exists(envDir / L"viaenv", ec));
         Log l;
         std::vector<std::wstring> args = {L"--json"};
-        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", (envDir / L"viaenv").c_str());
+        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", (envDir / L"viaenv").c_str());
         l.rc = JournalLogCommand(args, &l.out, &l.err);
-        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", nullptr);
+        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
         CHECK(l.rc == 0 && Json(l.out).Items().size() == 1);
     }
-    // `skqeedit log` itself
+    // `skqe-w log` itself
     {
         Log l;
         std::string out = RunSkqeedit(L"log " + j + L" --op set --json");
@@ -805,12 +805,12 @@ void TestJournalEntryPoints() {
     }
 }
 
-// The other tests run skqeedit.exe and the edit menu with the default journal folder (under the tests' own %LOCALAPPDATA%): the
+// The other tests run skqe-w.exe and the edit menu with the default journal folder (under the tests' own %LOCALAPPDATA%): the
 // saves of eslify run / patch, the navmesh patch ops, regenerate and the menu are in it, with the way each was run. Only in a full run.
 void TestJournalLeftByOtherTests() {
     using namespace jn;
     JournalConfig().folder.clear();
-    SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", nullptr);
+    SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
     std::string out, err;
     if (JournalLogCommand({L"--csv"}, &out, &err) != 0) {
         printf("  (no journal left by the other tests: a partial run)\n");

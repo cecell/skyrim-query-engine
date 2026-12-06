@@ -36,7 +36,7 @@ FetchContent_Declare(asset_metadata
     GIT_TAG ${SKQE_ASSET_METADATA_TAG})
 FetchContent_MakeAvailable(asset_metadata)
 
-# mimalloc (MIT, github.com/microsoft/mimalloc): the executables' operator new / delete, so the worker threads of a scan (skqeedit profile,
+# mimalloc (MIT, github.com/microsoft/mimalloc): the executables' operator new / delete, so the worker threads of a scan (skqe-w profile,
 # skqe bash-tags) do not queue on the process heap's lock. Pinned to the commit of tag v2.2.4; built static, for the static CRT (/MT), with
 # no malloc override (only C++ allocations go through it: src/alloc_override.cpp), so the exes still import no CRT DLL.
 #   SKQE_MIMALLOC=AUTO (default) use it when it can be fetched; otherwise say so in a warning and build without it
@@ -229,7 +229,7 @@ if(WIN32)
 endif()
 target_compile_definitions(skqe PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
 
-# The terminal look shared by skqe dbq and skqeedit's edit menu (src/console.h):
+# The terminal look shared by skqe dbq and skqe-w's edit menu (src/console.h):
 # no database, no plugin writer.
 add_library(skqe_console STATIC src/console.cpp)
 target_include_directories(skqe_console PUBLIC src)
@@ -299,7 +299,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json)
 add_custom_target(skqe_dbq_families ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json)
-# skqe bash-tags' tag tables (and skqeedit profile's), next to the exes.
+# skqe bash-tags' tag tables (and skqe-w profile's), next to the exes.
 foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
@@ -322,7 +322,7 @@ add_dependencies(skqe_tests skqe_cli)  # the snapshot tests run skqe.exe
 add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json)
 
 # The plugin writer: an editable model over a plugin's bytes, field edits, and
-# skqeedit.exe. A separate library and exe, so skqe.exe stays read-only and
+# skqe-w.exe. A separate library and exe, so skqe.exe stays read-only and
 # whoever links `skqe` gets neither it nor zlib. Built when this is the top-level
 # project, or on request (-DSKQE_EDIT=ON).
 # Not ported beyond Windows yet: on other systems it is off unless asked for.
@@ -486,12 +486,12 @@ if(SKQE_EDIT)
         target_link_libraries(skqe_edit PUBLIC nif_ffi kernel32 ntdll userenv ws2_32 dbghelp)
     endif()
 
-    add_executable(skqeedit tools/skqeedit.cpp tools/edit_menu.cpp)
-    target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
-    skqe_use_allocator(skqeedit)
-    target_compile_definitions(skqeedit PRIVATE SKQE_VERSION="${PROJECT_VERSION}" SKQE_GIT_COMMIT="${SKQE_GIT_COMMIT}")
-    add_dependencies(skqeedit skqe_patterns)
-    # skqeedit.exe also reads these next to itself.
+    add_executable(skqe-w tools/skqeedit.cpp tools/edit_menu.cpp)
+    target_link_libraries(skqe-w PRIVATE skqe_edit skqe_console)
+    skqe_use_allocator(skqe-w)
+    target_compile_definitions(skqe-w PRIVATE SKQE_VERSION="${PROJECT_VERSION}" SKQE_GIT_COMMIT="${SKQE_GIT_COMMIT}")
+    add_dependencies(skqe-w skqe_patterns)
+    # skqe-w.exe also reads these next to itself.
     foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}

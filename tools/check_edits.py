@@ -22,7 +22,7 @@ ap.add_argument("--mod", action="append", default=[])
 a = ap.parse_args()
 
 BUILD = Path(a.build)
-SKQEEDIT, SKQE = str(BUILD / "skqeedit.exe"), str(BUILD / "skqe.exe")
+SKQEEDIT, SKQE = str(BUILD / "skqe-w.exe"), str(BUILD / "skqe.exe")
 WORK = Path(a.work)
 if WORK.exists():
     shutil.rmtree(WORK)

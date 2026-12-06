@@ -1,4 +1,4 @@
-// ESLification phase 3: `skqeedit eslify run` (plugins only here: --no-scripts, and the fixtures have no outside files; test_eslify6.inc has the outside files), the out
+// ESLification phase 3: `skqe-w eslify run` (plugins only here: --no-scripts, and the fixtures have no outside files; test_eslify6.inc has the outside files), the out
 // folder rules, the project folder, backup, manifest, dry-run and the plan it leaves, the overlay of an earlier run.
 
 std::string E4Narrow(const std::wstring& w) {
@@ -9,11 +9,11 @@ std::wstring E4Widen(const std::string& s) {
     return platform::FromUtf8(s);
 }
 
-// skqeedit with its exit code and stdout + stderr together.
+// skqe-w with its exit code and stdout + stderr together.
 std::string E4RunBoth(const std::wstring& args, int* rc) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqeedit.exe";
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
     *rc = -1;
     if (!std::filesystem::exists(p)) return {};
     std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>&1\"";
@@ -645,11 +645,11 @@ void TestEslifyRunJournalAndRollback() {
     const auto before = E4OutsideProjects(o);
     int rc = 0;
     // A failure on the second move: the first replaced file is restored, nothing new is left behind.
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"1");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
+    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"1");
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
-    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"");
-    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
+    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
+    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("rolled back") != std::string::npos && out.find("nothing was written") == std::string::npos);
     CHECK(E4OutsideProjects(o) == before);
     {

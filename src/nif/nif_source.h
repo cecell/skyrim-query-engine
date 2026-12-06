@@ -61,7 +61,7 @@ struct ReadOptions {
     bool gameWinner = false;  // several archives hold it: take the one the game loads last, instead of refusing
 };
 
-// A mesh named the way `skqeedit nif inspect` takes it:
+// A mesh named the way `skqe-w nif inspect` takes it:
 //   <archive>.bsa:<path in the archive>   the archive named (under dataDir or a full path)
 //   <file>                                a file; a relative one is looked for under the current folder and
 //                                         under dataDir: both having it is Ambiguous

@@ -272,7 +272,7 @@ struct Rebuilder::Impl {
             const std::string dml = one("SELECT dml_version FROM skqe_version");
             if (schema != std::to_string(DbSchemaVersion()) || dml != std::to_string(DbDmlVersion())) {
                 *error = "the database has schema " + (schema.empty() ? std::string("?") : schema) + " / dml " +
-                         (dml.empty() ? std::string("?") : dml) + "; this skqeedit reads schema " +
+                         (dml.empty() ? std::string("?") : dml) + "; this skqe-w reads schema " +
                          std::to_string(DbSchemaVersion()) + " / dml " + std::to_string(DbDmlVersion()) +
                          ": build the database again with this version's skqe build-db";
                 return false;

@@ -1,4 +1,4 @@
-// skqeedit patch-decisions: per field of every override record of patch-like plugins, what the patch's author decided
+// skqe-w patch-decisions: per field of every override record of patch-like plugins, what the patch's author decided
 // (src/patch_decisions.h). Included in skqeedit.cpp.
 
 // patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc Skyrim.ccc] --db out.db [--csv-dir dir]
@@ -6,7 +6,7 @@
 int CmdPatchDecisions(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files, dirs;
     std::wstring dbPath, csvDir, loadOrder, ccc;
-    std::string slice, cmdLine = "skqeedit patch-decisions";
+    std::string slice, cmdLine = "skqe-w patch-decisions";
     bool all = false, append = false;
     int shard = 0, shards = 1;
     unsigned threads = 0;
@@ -67,7 +67,7 @@ int CmdPatchDecisions(const std::vector<std::wstring>& args) {
             for (const auto& n : ordered) files.push_back((fs::path(dirs[0]) / Widen(n)).wstring());
     }
     if (files.empty() || dbPath.empty()) {
-        fprintf(stderr, "usage: skqeedit patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>\n"
+        fprintf(stderr, "usage: skqe-w patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>\n"
                         "                        [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]\n");
         return 2;
     }

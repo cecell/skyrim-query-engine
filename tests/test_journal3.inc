@@ -39,7 +39,7 @@ void TestJournalRefusedOp() {
     CHECK(StrAt(h, "status") == "refused" && StrAt(h, "code") == "bad_value" && !StrAt(h, "message").empty());
     CHECK(StrAt(h, "op_name") == "set" && StrAt(*h.Find("op"), "field") == "CNAM[1]" && h.Find("op")->Find("value")->AsInt() == 256);  // the op as given
     CHECK(StrAt(h, "input_sha256") == JournalSha256(c.in.data(), c.in.size()) && StrAt(h, "plugin") == "Test.esp");
-    CHECK(StrAt(h, "how") == "apply" && !StrAt(h, "batch").empty() && !StrAt(h, "time").empty() && StrAt(h, "skqeedit").size() > 0);
+    CHECK(StrAt(h, "how") == "apply" && !StrAt(h, "batch").empty() && !StrAt(h, "time").empty() && StrAt(h, "skqe_w").size() > 0);
     CHECK(h.Find("seq")->AsInt() == 1 && h.Find("batch_size")->AsInt() == 1);
     CHECK(h.Find("not_saved") && h.Find("not_saved")->Items().empty());
     CHECK(!h.Find("dry_run") && !h.Find("output") && !h.Find("output_sha256"));

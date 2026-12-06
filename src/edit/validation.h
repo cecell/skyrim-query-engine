@@ -1,4 +1,4 @@
-// The validation layer of `skqeedit check`: is each value one the Creation Kit and the game can use?
+// The validation layer of `skqe-w check`: is each value one the Creation Kit and the game can use?
 //
 // Rules are data (validation_rules.csv next to the exe): a rule names its fields (RT.SIG keys), where the value
 // sits in the field (a path through the catalog's pattern, and a member id), a condition written as a small

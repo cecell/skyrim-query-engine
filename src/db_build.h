@@ -83,7 +83,7 @@ std::vector<std::string> LoadOrder(const BuildOptions& opt, const std::vector<st
                                    std::string* error, std::vector<std::string>* missing = nullptr);
 
 // The plugins a plugins.txt makes active, in file order: the starred lines only (the SSE format; a line without a star
-// is inactive, and a list with no star has no active plugin). The one reader of plugins.txt: LoadOrder, skqeedit's
+// is inactive, and a list with no star has no active plugin). The one reader of plugins.txt: LoadOrder, skqe-w's
 // check --load-order, why --load-order and the dependents commands all go through it.
 bool ReadPluginsTxt(const std::wstring& path, std::vector<std::string>* active, std::string* error);
 

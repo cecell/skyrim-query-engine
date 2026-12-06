@@ -1,5 +1,5 @@
-// skqeedit eslify rollback <project> / eslify finish <project> (included by skqeedit_eslify_run.inc inside its namespace eslify; the
-// commands are defined at the end of skqeedit_eslify_run.inc). Doc: SKQEEDIT_REFERENCE.md.
+// skqe-w eslify rollback <project> / eslify finish <project> (included by skqeedit_eslify_run.inc inside its namespace eslify; the
+// commands are defined at the end of skqeedit_eslify_run.inc). Doc: SKQE_W_REFERENCE.md.
 //
 // A run that died while writing leaves out_manifest.json in state "committing", and the next run into that out folder refuses to
 // start. `rollback` finishes the undo from the manifest (every replaced file put back from the project's backup folder, every new file

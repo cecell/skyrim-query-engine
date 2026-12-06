@@ -43,7 +43,7 @@ jobs:
             build/ut_reference.sql
 
   # Linux (DRAFT, linux-port): the library and skqe with GCC 13 on Ubuntu 24.04, and the unit tests. Every
-  # dependency is vendored or fetched by CMake (no system libraries); skqeedit is Windows-only for now.
+  # dependency is vendored or fetched by CMake (no system libraries); skqe-w is Windows-only for now.
   linux:
     runs-on: ubuntu-24.04
     steps:

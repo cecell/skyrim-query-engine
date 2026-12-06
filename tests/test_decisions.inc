@@ -514,7 +514,7 @@ void TestDecisionCli() {
     RunSkqeedit(base + L" --db " + Q(game / L"Data" / L"g.db"));
     CHECK(!std::filesystem::exists(game / L"Data" / L"g.db"));
     const std::string help = RunSkqeedit(L"help");
-    CHECK(help.find("skqeedit patch-decisions") != std::string::npos && help.find("--max-value-bytes") != std::string::npos);
+    CHECK(help.find("skqe-w patch-decisions") != std::string::npos && help.find("--max-value-bytes") != std::string::npos);
 }
 
 // The review round: multisets, the base rule, derived counts, unread text, placements, statuses, batches.

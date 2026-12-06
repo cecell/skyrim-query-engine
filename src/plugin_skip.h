@@ -1,4 +1,4 @@
-// Which plugins a scan (`skqeedit profile`, `skqe bash-tags`) does not read as subjects, and why. Read only.
+// Which plugins a scan (`skqe-w profile`, `skqe bash-tags`) does not read as subjects, and why. Read only.
 //
 //   1. The 80 Bethesda plugins (the 5 base masters and the Creation Club plugins), by file name against the data file
 //      bethesda_plugins.txt (lower case, one per line; looked up like the other data files, see data_files.h). They stay

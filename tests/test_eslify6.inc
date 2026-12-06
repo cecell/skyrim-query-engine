@@ -1,4 +1,4 @@
-// ESLification: `skqeedit eslify run` with the files outside the plugins: FaceGen and voice renames, config files (a Tilde file,
+// ESLification: `skqe-w eslify run` with the files outside the plugins: FaceGen and voice renames, config files (a Tilde file,
 // a SkyPatcher file, one supplied by an archive, one an earlier run left in the out folder), the dry-run inventory, a run whose
 // outside pass fails, --no-scripts, the pex state file, the manifest and the re-read check. Included after test_eslify5.inc.
 

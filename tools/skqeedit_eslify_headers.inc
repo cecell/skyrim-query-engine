@@ -1,4 +1,4 @@
-// skqeedit eslify check-headers (included by skqeedit_eslify.inc, before CmdEslify). Read only.
+// skqe-w eslify check-headers (included by skqeedit_eslify.inc, before CmdEslify). Read only.
 
 namespace eslify {
 
@@ -28,7 +28,7 @@ std::string StatusText(const HeaderValue& v) {
 
 }  // namespace eslify
 
-// skqeedit eslify check-headers --data <Data> [--load-order plugins.txt] [--all-plugins] [--csv <file>]
+// skqe-w eslify check-headers --data <Data> [--load-order plugins.txt] [--all-plugins] [--csv <file>]
 int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
     using namespace eslify;
     std::wstring data, loadOrder, csvPath;
@@ -45,7 +45,7 @@ int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
         }
     }
     if (data.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify check-headers --data <Data> [--load-order plugins.txt] [--all-plugins] [--csv <file>]\n");
+        fprintf(stderr, "usage: skqe-w eslify check-headers --data <Data> [--load-order plugins.txt] [--all-plugins] [--csv <file>]\n");
         return 2;
     }
     if (!GuardedOutput("--csv", csvPath)) return 2;
@@ -53,7 +53,7 @@ int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
     {
         std::string text, err;
         if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !cat.Load(text, &err)) {
-            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqeedit.exe" : err.c_str());
+            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqe-w.exe" : err.c_str());
             return 2;
         }
     }

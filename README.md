@@ -7,7 +7,7 @@ people and for AI assistants, so nobody has to parse plugin bytes by hand.
 It only reads: `skqe` never changes a plugin. It decodes every subrecord with a catalog of 2,010
 patterns across 134 record types, and it handles compressed records, master-relative FormIDs,
 localized strings (loose or in BSAs) and fields whose layout depends on context. Its companion,
-`skqeedit`, writes plugins.
+`skqe-w`, writes plugins.
 
 **The documentation is on the [wiki](https://github.com/cecell/skyrim-query-engine/wiki).** Start with
 [I want to ...](https://github.com/cecell/skyrim-query-engine/wiki/I-Want-To) (one line per task) or the
@@ -26,7 +26,7 @@ needs nothing else.
   `skqe-<version>-linux-x86_64.zip` (Nexus and GitHub) or `.tar.gz` (GitHub) and run `./skqe`. Paths, where it finds the game under Proton, and
   what's different: [Linux](https://github.com/cecell/skyrim-query-engine/wiki/Linux).
 
-`skqeedit` isn't in the downloads yet. Build it from source (Windows only for now).
+`skqe-w` isn't in the downloads yet. Build it from source (Windows only for now).
 
 ## Quick start
 
@@ -60,7 +60,7 @@ structure the game uses, so that localized text can be found. More in
 | [`skqe dump-strings`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-dump-strings) | A plugin's text, to translate or normalize. |
 | [`skqe invalid-refs`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-invalid-refs), [`bash-tags`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-bash-tags) | References to forms that don't exist; Wrye Bash tags as a CSV. |
 | [`skqe staging`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-staging), [`settings`](https://github.com/cecell/skyrim-query-engine/wiki/Snapshots-and-Settings) | Where Vortex or MO2 keeps the mods; skqe's own settings. |
-| [`skqeedit`](https://github.com/cecell/skyrim-query-engine/wiki/skqeedit-Overview) | Writes plugins: change values, add or clean masters, copy records, clean ITMs, compact to ESL, check a plugin for errors. Unedited bytes are copied as they are, and it never writes into your Data folder. |
+| [`skqe-w`](https://github.com/cecell/skyrim-query-engine/wiki/skqeedit-Overview) | Writes plugins: change values, add or clean masters, copy records, clean ITMs, compact to ESL, check a plugin for errors. Unedited bytes are copied as they are, and it never writes into your Data folder. |
 
 ## How far to trust it
 
@@ -73,7 +73,7 @@ in batches. Damaged and hostile files are refused or kept raw, never trusted. De
 ## Building
 
 - **Windows:** Visual Studio 2026 with the MSVC 14.44 toolset, CMake and Ninja. Run `build.cmd`. The output is
-  `build\skqe.exe` and `build\skqeedit.exe`, with their data files next to them.
+  `build\skqe.exe` and `build\skqe-w.exe`, with their data files next to them.
 - **Linux:** GCC 13 or newer, CMake and Ninja. See [BUILDING-LINUX.md](BUILDING-LINUX.md).
 
 The first configure downloads bsa-reader, beth-asset-metadata and mimalloc from GitHub, pinned to commits in
@@ -89,8 +89,8 @@ The pattern catalog's format is on [Pattern Catalog](https://github.com/cecell/s
   table and comparison rules, and was checked against its output. MPL 2.0.
 - **puff**, by Mark Adler: the inflate code is altered from it.
 - **SQLite**, by D. Richard Hipp and the SQLite developers: public domain.
-- **zlib**, by Jean-loup Gailly and Mark Adler: `skqeedit`'s compression.
-- **mimalloc**, by Microsoft Corporation and Daan Leijen: the allocator of `skqe.exe` and `skqeedit.exe`. MIT.
+- **zlib**, by Jean-loup Gailly and Mark Adler: `skqe-w`'s compression.
+- **mimalloc**, by Microsoft Corporation and Daan Leijen: the allocator of `skqe.exe` and `skqe-w.exe`. MIT.
 
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) has the full notices and says which files each one
 covers. The Elder Scrolls and Skyrim are trademarks of ZeniMax Media Inc. or its affiliates; this

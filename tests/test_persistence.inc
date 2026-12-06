@@ -1,5 +1,5 @@
 // Persistence: every reason the Creation Kit keeps a placed reference persistent (persistence.h), found for one
-// reference (skqeedit why, text and JSON), in the scopes plugin + masters, load order and build-db database; the
+// reference (skqe-w why, text and JSON), in the scopes plugin + masters, load order and build-db database; the
 // check rules (temporary with a reason, P-090 persistent with no land, P-091 persistent with no reason); and the
 // questions persistence_needed and make_persistent.
 
@@ -71,7 +71,7 @@ const Case kSelfCases[] = {
     {"P-021", 0x01000835}, {"P-022", 0x01000836}, {"", 0x01000837}, {"", 0x01000838}, {"P-021", 0x01000839},
 };
 
-// Links made by records built here (B) or by skqeedit ops (O, see LinkOps).
+// Links made by records built here (B) or by skqe-w ops (O, see LinkOps).
 const Case kLinkCases[] = {
     {"P-030", 0x01000840}, {"P-031", 0x01000841}, {"P-032", 0x01000842}, {"P-033", 0x01000834}, {"P-034", 0x01000843},
     {"P-035", 0x01000844}, {"P-036", 0x01000845}, {"P-037", 0x01000846}, {"P-038", 0x01000847}, {"P-039", 0x01000848},
@@ -129,7 +129,7 @@ Bytes ReasonPluginBase() {
     return Join({tes4, bases, Interior(0x01000810, temp, pers)});
 }
 
-// The X* links, written by skqeedit's own ops (add-sub, raw bytes).
+// The X* links, written by skqe-w's own ops (add-sub, raw bytes).
 const char* const kLinkOps[] = {
     R"({"op":"add-sub","form":"Test.esp:000850","sig":"XLKR","raw":"0000000040080001","force":true})",
     R"({"op":"add-sub","form":"Test.esp:000851","sig":"XESP","raw":"4108000100000000","force":true})",

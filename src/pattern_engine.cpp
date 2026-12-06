@@ -1273,7 +1273,7 @@ std::optional<Value> ExecNode(const Pattern& p, Cursor& cur, Scope& scope) {
             // conflicts, diff) must see every byte.
             const uint32_t rest = Unnamed(p, raw);
             if (rest) m.Set(kUnnamedBits, Value::Int(rest));
-            // A leaf even when they are 0 (and so not in the value): skqeedit can set them, and an edit that clears
+            // A leaf even when they are 0 (and so not in the value): skqe-w can set them, and an edit that clears
             // or sets them keeps the subrecord's list of leaves.
             if (scope.trace && p.rest) {
                 scope.trace->push_back({kUnnamedBits, start, cur.pos - start, p.rest.get(), Value::Int(rest), false});

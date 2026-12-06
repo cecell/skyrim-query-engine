@@ -1261,7 +1261,7 @@ void TestNavOpsBoxOnlyOnlyWhenTaken() {
 }
 
 // A cell holding a navmesh of two disconnected parts (every edge consistent, or with an inconsistent edge) that the finalize of the drop would write: multi-part navmeshes
-// are ignored by the ops (user decision), so the drop succeeds with no refusal and no multi-part warning, the neighbour 000804 written as it is. skqeedit does not split.
+// are ignored by the ops (user decision), so the drop succeeds with no refusal and no multi-part warning, the neighbour 000804 written as it is. skqe-w does not split.
 void TestNavOpsIgnoresMultiPart() {
     for (int dirty = 0; dirty < 2; ++dirty) {
         const std::wstring tag = dirty ? L"d" : L"c";

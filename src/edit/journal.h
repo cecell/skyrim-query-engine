@@ -46,14 +46,14 @@
 namespace skqe::edit {
 
 struct JournalSettings {
-    std::wstring folder;  // empty: SKQEEDIT_JOURNAL, else %LOCALAPPDATA%\skqeedit\journal
+    std::wstring folder;  // empty: SKQE_W_JOURNAL, else %LOCALAPPDATA%\skqe-w\journal
     bool enabled = true;  // --no-journal
-    std::string version, commit;  // of skqeedit, written into every group
+    std::string version, commit;  // of skqe-w, written into every group
     size_t recordLevelAbove = 2000;  // an op that changes more records than this is journaled record by record (see above)
 };
 JournalSettings& JournalConfig();
 
-// The folder in use (the setting, else SKQEEDIT_JOURNAL, else the default). Empty: none can be found.
+// The folder in use (the setting, else SKQE_W_JOURNAL, else the default). Empty: none can be found.
 std::wstring JournalFolder();
 
 // Two field paths name the same value or one holds the other: "SPIT" and "SPIT.cast_type", "KWDA[2]" and "KWDA". An occurrence of
@@ -137,7 +137,7 @@ std::string JournalRefused(const JournalRefusal& r);
 // A group's header names another output (the file the staged one was moved to).
 void SetJournalOutput(JournalGroup* g, const std::wstring& output);
 
-// skqeedit log: the query. args are the words after "log". Text, JSON, CSV or a rollback plan into *out; messages for
+// skqe-w log: the query. args are the words after "log". Text, JSON, CSV or a rollback plan into *out; messages for
 // the user into *err. Returns the exit code (0 found, 1 nothing found, 2 usage).
 int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, std::string* err);
 const char* JournalLogHelp();

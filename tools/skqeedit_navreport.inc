@@ -1,4 +1,4 @@
-// skqeedit navmesh-report and navmesh-world: the navmesh scans (src/edit/nav_report.h, nav_scan.h). Included in skqeedit.cpp.
+// skqe-w navmesh-report and navmesh-world: the navmesh scans (src/edit/nav_report.h, nav_scan.h). Included in skqeedit.cpp.
 
 // Loads the catalog the way check does.
 bool LoadCatalogOnly(skqe::PatternCatalog* cat) {
@@ -42,7 +42,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
         else Collect(a, &files);
     }
     if (files.empty() || out.empty() || shards < 1 || shard < 0 || shard >= shards) {
-        fprintf(stderr, "usage: skqeedit navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]\n");
+        fprintf(stderr, "usage: skqe-w navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]\n");
         return 2;
     }
     if (!GuardedOutput("navmesh-report --out", out)) return 2;
@@ -109,7 +109,7 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
         }
     }
     if (list.empty() || csvPath.empty()) {
-        fprintf(stderr, "usage: skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]\n");
+        fprintf(stderr, "usage: skqe-w navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]\n");
         return 2;
     }
     if (!GuardedOutput("navmesh-world --csv", csvPath)) return 2;

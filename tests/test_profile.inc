@@ -1093,7 +1093,7 @@ std::string RunSkqe(const std::wstring& args) {
     return out;
 }
 
-// What the profile engine gives for these files: the header and BashTagsCsvRow of each, the way skqeedit profile writes them.
+// What the profile engine gives for these files: the header and BashTagsCsvRow of each, the way skqe-w profile writes them.
 std::string ExpectedTagsCsv(const std::vector<std::filesystem::path>& files, const std::filesystem::path& data, bool analyzer) {
     bt::Table t;
     std::string err;
@@ -1623,7 +1623,7 @@ void TestRunProfilesOrder() {
     CHECK(seen == 12 && sinkErr.find("table full") != std::string::npos);
 }
 
-// skqeedit profile --threads and --list: the tables do not depend on the thread count.
+// skqe-w profile --threads and --list: the tables do not depend on the thread count.
 void TestProfileThreadsCli() {
     auto data = g_profDir;
     std::error_code ec;
@@ -1892,7 +1892,7 @@ void TestSkipsEndToEnd() {
         BashTagsResult inc;
         CHECK(RunBashTags(g_catalog, r, &inc) && inc.skipped == 3 && inc.read == 5);
     }
-    // skqeedit profile --out: the plugins table says why, the tags table has the author's tags, the summary counts them.
+    // skqe-w profile --out: the plugins table says why, the tags table has the author's tags, the summary counts them.
     {
         auto out = TestTemp() / L"skips_tables";
         std::filesystem::remove_all(out, ec);
@@ -2080,7 +2080,7 @@ void TestDescriptionSplitTags() {
         CHECK(res.csv.find("\"Dep.esp\",\"Names\"\r\n") != std::string::npos);
         CHECK(res.descTags.splitPlugins == 8 && res.descTags.deprecatedPlugins == 2 && res.descTags.splits["Invent"].found["Invent.Add"] == 5);
     }
-    // skqeedit profile --out: the new columns, the tag source, the summary
+    // skqe-w profile --out: the new columns, the tag source, the summary
     {
         auto out = TestTemp() / L"desc_split_tables";
         std::filesystem::remove_all(out, ec);

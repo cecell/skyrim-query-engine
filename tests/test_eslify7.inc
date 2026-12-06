@@ -1,4 +1,4 @@
-// ESLification phase 5: `skqeedit eslify check-headers`: plugins with HEDR below 1.709 whose FormID values below 0x800 sit
+// ESLification phase 5: `skqe-w eslify check-headers`: plugins with HEDR below 1.709 whose FormID values below 0x800 sit
 // under an index that is not Skyrim.esm's (the game reads them as Skyrim.esm forms), the BROKEN ones, --csv, the active
 // filter.
 

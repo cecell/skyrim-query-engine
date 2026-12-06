@@ -781,12 +781,12 @@ void TestConditionKeyKinds() {
 
 // ---- the flag form reaches every op the editor knows ---------------------------------------------------------
 
-// skqeedit.exe (next to this test exe) with `args`: its exit code and what it printed (stdout and stderr), -1 if it did not start.
+// skqe-w.exe (next to this test exe) with `args`: its exit code and what it printed (stdout and stderr), -1 if it did not start.
 int RunToolCapture(const std::wstring& args, std::string* text) {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     const std::filesystem::path capture = TestTemp() / L"flagform_out.txt";
-    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqeedit.exe").wstring() + L"\" " + args;
+    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqe-w.exe").wstring() + L"\" " + args;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE out = CreateFileW(capture.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, nullptr);
     STARTUPINFOW si{};

@@ -1,4 +1,4 @@
-// skqeedit log: reads the journal (journal.h) back: filters, text / JSON / CSV, and the rollback plan.
+// skqe-w log: reads the journal (journal.h) back: filters, text / JSON / CSV, and the rollback plan.
 #include <windows.h>
 
 #include <algorithm>
@@ -538,7 +538,7 @@ bool PlanOpOf(const Group& g, const std::wstring& snapshotFolder, bool force, Va
 }  // namespace
 
 const char* JournalLogHelp() {
-    return R"(skqeedit log [filters] [output]      what the ops saved so far changed, from the journal
+    return R"(skqe-w log [filters] [output]      what the ops saved so far changed, from the journal
 
 The journal: every op that changed a plugin is written once its save succeeded (not a successful dry run), one group per op: the op as given, the files with SHA-256, and one entry per changed value: form, type, editor ID, field (as set
 takes it), the value before and after, "cause" asked (the field the op named) or ripple (anything else it changed: a count
@@ -551,8 +551,8 @@ SHA-256, "dry_run":true when the call was a dry run, and "not_saved": the ops of
 its first refusal and saves nothing). A refused save is one with status "save_refused" and every op of the call in not_saved.
 They have no entries (nothing changed) and no output; log shows them with REFUSED, JSON and CSV have status and code, and
 --rollback-plan ignores them (nothing to undo). A group from before the status field was added reads as saved.
-Files: JSON Lines, one per month, in %LOCALAPPDATA%\skqeedit\journal (or SKQEEDIT_JOURNAL, or --journal <folder>). Every
-skqeedit command that saves takes --journal <folder> and --no-journal. Every group ends with a commit line: one without it
+Files: JSON Lines, one per month, in %LOCALAPPDATA%\skqe-w\journal (or SKQE_W_JOURNAL, or --journal <folder>). Every
+skqe-w command that saves takes --journal <folder> and --no-journal. Every group ends with a commit line: one without it
 (a crash in the middle of the write) is listed as TORN, and never planned.
 
 Filters (combinable: all of them must hold; a filter given twice takes either value):
@@ -581,7 +581,7 @@ Output:
                         an `apply` ops file that puts back the before bytes of the selected ops, last first: one `restore` op
                         per journaled op (changed records back whole, added ones removed, removed ones inserted again, the
                         order of children and group headers back; or the snapshot of an op that changed many records). It is
-                        never applied by itself: run it by hand: skqeedit apply <the output> --ops plan.json --out <restored>.
+                        never applied by itself: run it by hand: skqe-w apply <the output> --ops plan.json --out <restored>.
                         It is refused unless the output file is the one the last selected op wrote (SHA-256), the selected ops
                         are the latest of that file in the journal with no other op between them, none is torn, and they
                         wrote one file. The plan carries the SHA-256s too: `apply` refuses a file that is not as the journal
@@ -595,7 +595,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
     bool json = false, csv = false, entriesOnly = false, raw = false, plan = false, overwrite = false, force = false;
     std::wstring folder = JournalFolder(), planOut;
     auto bad = [&](const std::string& m) {
-        *err += "log: " + m + " (skqeedit log --help)\n";
+        *err += "log: " + m + " (skqe-w log --help)\n";
         return 2;
     };
     for (size_t i = 0; i < args.size(); ++i) {
@@ -654,7 +654,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
         }
     }
     if (static_cast<int>(json) + static_cast<int>(csv) + static_cast<int>(plan) > 1) return bad("--json, --csv and --rollback-plan are one output each");
-    if (folder.empty()) return bad("no journal folder (give --journal, or set SKQEEDIT_JOURNAL or LOCALAPPDATA)");
+    if (folder.empty()) return bad("no journal folder (give --journal, or set SKQE_W_JOURNAL or LOCALAPPDATA)");
 
     std::vector<Group> all;
     std::vector<std::string> skipped;
@@ -747,7 +747,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
                 warnings.push_back(why + " (forced)");
                 return false;
             }
-            *err += "log: " + why + " (--force plans it anyway; skqeedit log --help)\n";
+            *err += "log: " + why + " (--force plans it anyway; skqe-w log --help)\n";
             return true;
         };
         // the ops selected are the latest of that file in the journal, with none of its other ops between them

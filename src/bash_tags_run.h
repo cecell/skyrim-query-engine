@@ -1,5 +1,5 @@
 // `skqe bash-tags`: the bash tags of plugins as a BashTags.csv, a thin wrapper over the profile engine (profile.h): the same
-// Profiler, tag table and CSV writer `skqeedit profile --bash-tags-csv` uses, so the output is the same bytes. Read only.
+// Profiler, tag table and CSV writer `skqe-w profile --bash-tags-csv` uses, so the output is the same bytes. Read only.
 //
 // The input is one of:
 //   1. a plugin path (.esp / .esm / .esl);
@@ -66,7 +66,7 @@ using ProfileSink = std::function<void(size_t index, Profile& profile, bool ok, 
 
 // Profiles `files` with one Profiler per thread (threads 0: one per core, at most 16; always 1 when opt.itm, which uses a process-wide masters
 // folder) and hands the results to `sink` in input order. Returns the masters found as two different files ("name: a (used) and b differ").
-// Both RunBashTags and `skqeedit profile` go through it. The biggest files (by size on disk) are started first, so the long
+// Both RunBashTags and `skqe-w profile` go through it. The biggest files (by size on disk) are started first, so the long
 // ones do not end up last; the sink still gets the results in input order. Finished profiles wait for the ones before them; their estimated
 // bytes (EstimateBytes) are bounded by Options::maxPendingBytes (1.5 GiB): at the bound the workers start only the file the sink needs next (when
 // not started), else wait for it (it is running, so the wait ends); RunStats::maxPendingBytes reports the most held. No worker waits for a file nobody is running. All workers share one master cache (master_cache.h:

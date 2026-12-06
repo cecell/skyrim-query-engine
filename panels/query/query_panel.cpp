@@ -1246,7 +1246,7 @@ private:
         m_trayUndo->setText(t("panel.skqe.query.changes.undo", "Undo"));
         m_trayUndo->setAccessibleName(t("panel.skqe.query.a11y.changes.undo", "Undo the last staged change"));
         m_trayLabel->setText(t("panel.skqe.query.changes.label",
-                                 "Changes (staged, nothing written yet): 0. Editing comes from skqeedit and is not wired into this preview."));
+                                 "Changes (staged, nothing written yet): 0. Editing comes from skqe-w and is not wired into this preview."));
         for (QWidget *w : m_viewParts) {
             const QString on = w->objectName();
             if (on.endsWith(QLatin1String(".corner"))) w->setAccessibleName(t("panel.skqe.query.a11y.select_all", "Select all rows"));

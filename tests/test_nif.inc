@@ -1043,11 +1043,11 @@ void RunNifVanillaTests() {
 
 // ---- the exe: exit codes, what is printed, which file is read ------------------------------------------------------
 
-// Runs skqeedit.exe: stdout returned, stderr in *err, the exit code in *rc (-1 when it could not be run).
+// Runs skqe-w.exe: stdout returned, stderr in *err, the exit code in *rc (-1 when it could not be run).
 std::string RunSkqeeditRc(const std::wstring& args, int* rc, std::string* err) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqeedit.exe";
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
     *rc = -1;
     if (err) err->clear();
     if (!std::filesystem::exists(p)) return {};
@@ -1080,11 +1080,11 @@ bool NifRequired() {
 #endif
 }
 
-// The exe's own folder holds skqeedit.exe (the same project builds both): a missing one is a failure.
+// The exe's own folder holds skqe-w.exe (the same project builds both): a missing one is a failure.
 std::filesystem::path SkqeeditExe() {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    return std::filesystem::path(exe).parent_path() / L"skqeedit.exe";
+    return std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
 }
 
 // The DLLs a PE file imports (names as stored, lower case). *ok is false when the file is not readable PE32+.
@@ -1135,7 +1135,7 @@ std::vector<std::string> PeImports(const std::filesystem::path& file, bool* ok) 
 void TestNoCrtDll() {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    // skqeedit.exe, this test exe and skqe.exe (all three link the static CRT and the allocator)
+    // skqe-w.exe, this test exe and skqe.exe (all three link the static CRT and the allocator)
     for (const std::filesystem::path& exe : {SkqeeditExe(), std::filesystem::path(self), SkqeeditExe().parent_path() / L"skqe.exe"}) {
         bool ok = false;
         CHECK(std::filesystem::exists(exe));
@@ -1203,7 +1203,7 @@ struct CwdGuard {
     CwdGuard& operator=(const CwdGuard&) = delete;
 };
 
-// skqeedit nif inspect and the version line, through the exe: exit codes, stdout, stderr.
+// skqe-w nif inspect and the version line, through the exe: exit codes, stdout, stderr.
 void TestNifCli() {
     namespace fs = std::filesystem;
     CHECK(fs::exists(SkqeeditExe()));  // built by the same project: not there is a failure, not a skip
@@ -1223,7 +1223,7 @@ void TestNifCli() {
     int rc = 0;
     std::string err;
     std::string out = RunSkqeeditRc(L"--version", &rc, &err);
-    CHECK(rc == 0 && out.find("skqeedit ") == 0);
+    CHECK(rc == 0 && out.find("skqe-w ") == 0);
     if (!Built()) {
         CHECK(Contains(out, "NIF support not built"));
         out = RunSkqeeditRc(L"nif inspect " + Q(cube), &rc, &err);

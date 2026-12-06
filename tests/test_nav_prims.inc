@@ -1,5 +1,5 @@
 // Primitive navmesh ops: add-triangles, remove-triangles, flip-triangle, set-navmesh-geometry, add-navmesh, trim-navi, remove-navi, move-record,
-// the analysis of a navmesh into its disconnected parts (skqeedit never splits: finalize-navmesh refuses a clean one), and the plain functions
+// the analysis of a navmesh into its disconnected parts (skqe-w never splits: finalize-navmesh refuses a clean one), and the plain functions
 // underneath (nav_prims.h).
 // The test mesh of test_nav_geometry.inc (Grid(): 3 x 2 points, four triangles, one edge link on t2 edge 0, one door link on t3):
 //
@@ -290,7 +290,7 @@ Mesh TwoQuads() {
     return m;
 }
 
-// The analysis the refusal rests on (skqeedit does not split): the disconnected parts of a navmesh and the gate that says whether the Creation Kit would split it.
+// The analysis the refusal rests on (skqe-w does not split): the disconnected parts of a navmesh and the gate that says whether the Creation Kit would split it.
 void TestPrimsSplit() {
     navfin::Nav n = NavOfMesh(TwoQuads());
     n.tris[0].word |= 1, n.tris[0].slot[0] = 0;

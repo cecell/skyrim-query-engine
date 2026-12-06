@@ -1,4 +1,4 @@
-// The validation layer of `skqeedit check`. See validation.h.
+// The validation layer of `skqe-w check`. See validation.h.
 #include "edit/nav_scan.h"
 #include "edit/crash_rules.h"
 #include "edit/persistence.h"

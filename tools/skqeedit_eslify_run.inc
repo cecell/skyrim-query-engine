@@ -1,5 +1,5 @@
-// skqeedit eslify run (included by skqeedit.cpp inside its anonymous namespace, after skqeedit_eslify.inc). Doc:
-// SKQEEDIT_REFERENCE.md.
+// skqe-w eslify run (included by skqeedit.cpp inside its anonymous namespace, after skqeedit_eslify.inc). Doc:
+// SKQE_W_REFERENCE.md.
 //
 // plan (overlay = the out folder) or a given plan, then: the target and every dependent that needs an update are
 // renumbered into <project>\staging with apply-map, the staged plugins are verified against the plan, the outside files
@@ -135,15 +135,15 @@ std::string WinErrorText(DWORD code) {
     return Narrow(w) + " (error " + std::to_string(code) + ")";
 }
 
-// Test-only fault hooks (SKQEEDIT_ESLIFY_FAIL_MOVE, SKQEEDIT_ESLIFY_PATCH_CORRUPT, SKQEEDIT_ESLIFY_PATCH_TOUCH). They are compiled into every build (the tests run
-// the release skqeedit.exe), so they are inert unless SKQEEDIT_TEST_HOOKS is exactly "1", and a hook's own value is read strictly: 1 to 9
+// Test-only fault hooks (SKQE_W_ESLIFY_FAIL_MOVE, SKQE_W_ESLIFY_PATCH_CORRUPT, SKQE_W_ESLIFY_PATCH_TOUCH). They are compiled into every build (the tests run
+// the release skqe-w.exe), so they are inert unless SKQE_W_TEST_HOOKS is exactly "1", and a hook's own value is read strictly: 1 to 9
 // digits and nothing else, with the return value of GetEnvironmentVariableW checked against the buffer.
 bool TestHookNumber(const wchar_t* name, long* out) {
     wchar_t on[4];
-    const DWORD n1 = GetEnvironmentVariableW(L"SKQEEDIT_TEST_HOOKS", on, static_cast<DWORD>(std::size(on)));
+    const DWORD n1 = skqe::edit::SkqeWEnv(L"SKQE_W_TEST_HOOKS", on, static_cast<DWORD>(std::size(on)));
     if (n1 != 1 || on[0] != L'1') return false;
     wchar_t v[16];
-    const DWORD n = GetEnvironmentVariableW(name, v, static_cast<DWORD>(std::size(v)));
+    const DWORD n = skqe::edit::SkqeWEnv(name, v, static_cast<DWORD>(std::size(v)));
     if (n == 0 || n >= std::size(v) || n > 9) return false;  // unset, empty, or longer than the buffer
     for (DWORD i = 0; i < n; ++i)
         if (v[i] < L'0' || v[i] > L'9') return false;
@@ -262,7 +262,7 @@ int LockOutFolder(const char* who, const fs::path& outDir, RunLock* lock) {
         if (!skqe::ParseJson(mt, &mv, &e3) || StrOf(mv, "state") != "committing") continue;
         fprintf(stderr,
                 "%s: %ls has an out_manifest.json in state \"committing\": an earlier run stopped while it was writing into %ls, so some files there may be half done.\n"
-                "  to recover, either run  skqeedit eslify rollback \"%ls\"  or by hand, for every file the manifest lists:\n"
+                "  to recover, either run  skqe-w eslify rollback \"%ls\"  or by hand, for every file the manifest lists:\n"
                 "    - with a replaced_sha256: if %ls\\backup\\<path> exists, put it back over the file in the out folder; if there is no backup, the file there must already\n"
                 "      match replaced_sha256 (the commit never touched it): leave it\n"
                 "    - with no replaced_sha256: it is a new file; delete it from the out folder if it is there\n"
@@ -278,7 +278,7 @@ int LockOutFolder(const char* who, const fs::path& outDir, RunLock* lock) {
 
 }  // namespace eslify
 
-// skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [...]  |  eslify run <plan dir> --out <folder> [...]
+// skqe-w eslify run --data <Data> --plugin X.esp --out <folder> [...]  |  eslify run <plan dir> --out <folder> [...]
 int CmdEslifyRun(const std::vector<std::wstring>& args) {
     using namespace eslify;
     std::wstring planArg, data, plugin, loadOrder, out, pex;
@@ -323,8 +323,8 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         return 2;
     }
     if (planArg.empty() && (data.empty() || plugin.empty())) {
-        fprintf(stderr, "usage: skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--replace-catalog-map]\n"
-                        "       skqeedit eslify run <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]\n");
+        fprintf(stderr, "usage: skqe-w eslify run --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--replace-catalog-map]\n"
+                        "       skqe-w eslify run <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]\n");
         return 2;
     }
 
@@ -385,7 +385,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     {
         std::string t, e2;
         if (!ReadFileText(ExeFolder() + L"patterns.json", &t) || !cat.Load(t, &e2)) {
-            fprintf(stderr, "patterns.json: %s\n", e2.empty() ? "cannot read it next to skqeedit.exe" : e2.c_str());
+            fprintf(stderr, "patterns.json: %s\n", e2.empty() ? "cannot read it next to skqe-w.exe" : e2.c_str());
             return 2;
         }
     }
@@ -450,7 +450,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         WriteTextFile(project / L"run.txt", runText);
         return rc;
     };
-    Say("skqeedit eslify run  %s\n", IsoUtcNow().c_str());
+    Say("skqe-w eslify run  %s\n", IsoUtcNow().c_str());
     Say("  out %s\n  project %s\n", Narrow(outDir.wstring()).c_str(), Narrow(project.wstring()).c_str());
 
     if (planArg.empty()) {
@@ -904,10 +904,10 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     return finish(0);
 }
 
-// skqeedit eslify rollback <project>  |  eslify finish <project>
+// skqe-w eslify rollback <project>  |  eslify finish <project>
 int CmdEslifyRecover(bool rollback, const std::vector<std::wstring>& args) {
     if (args.size() != 1 || args[0].rfind(L"--", 0) == 0) {
-        fprintf(stderr, "usage: skqeedit eslify %s <project folder>   (the folder of a run whose out_manifest.json says \"committing\")\n", rollback ? "rollback" : "finish");
+        fprintf(stderr, "usage: skqe-w eslify %s <project folder>   (the folder of a run whose out_manifest.json says \"committing\")\n", rollback ? "rollback" : "finish");
         return 2;
     }
     return eslify::RecoverProject(rollback, fs::path(args[0]));

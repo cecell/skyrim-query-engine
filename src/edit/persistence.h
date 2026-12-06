@@ -83,7 +83,7 @@ struct PersistenceResult {
 PersistenceResult PersistenceReasons(Editor& ed, const std::string& form, const PersistenceScope& scope);
 PersistenceResult PersistenceReasonsOf(Editor& ed, uint32_t stored, const PersistenceScope& scope);
 
-// The result as JSON (skqeedit why --json; documented in SKQEEDIT_REFERENCE.md) and as text for a person.
+// The result as JSON (skqe-w why --json; documented in SKQE_W_REFERENCE.md) and as text for a person.
 Value PersistenceJson(const PersistenceResult& r);
 std::string PersistenceReport(const PersistenceResult& r);
 

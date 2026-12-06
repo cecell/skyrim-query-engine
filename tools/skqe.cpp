@@ -840,7 +840,7 @@ skqe --bash-tags <input> ...     (the same)
 
 The Wrye Bash tags of plugins, computed from their records, as a BashTags.csv:
 the columns "Plugin","Bash Tags", one row per plugin that has tags, the tags in
-one quoted cell separated by ", ". It only reads. skqeedit profile
+one quoted cell separated by ", ". It only reads. skqe-w profile
 --bash-tags-csv is the same engine and writes the same bytes; this command is a
 thin wrapper over it.
 
@@ -945,7 +945,7 @@ OPTIONS
                            unless --load-order or --plugins is given.
   --language <name>        strings language (default english).
   --with m1,m2             build optional modules too (see MODULES). rebuild adds
-                           what skqeedit rebuild needs to write each plugin back
+                           what skqe-w rebuild needs to write each plugin back
                            from the database alone (rb_* tables) and builds every
                            module with it.
   --skip e1,e2             leave out extras built by default (see EXTRAS).

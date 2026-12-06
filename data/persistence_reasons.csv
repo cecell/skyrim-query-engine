@@ -1,4 +1,4 @@
-# skqeedit: why a placed reference must be persistent. One row per reason. kind: base_object, extra_data,
+# skqe-w: why a placed reference must be persistent. One row per reason. kind: base_object, extra_data,
 # referenced_by, location (links that do not need persistence; never reported as a reason), setting.
 # severity: the check's severity for a temporary reference with this reason (may be edited here).
 # why_steps: steps separated by " | ". Placeholders: {ref} {referrer} {referrer_type} {field} {base}.

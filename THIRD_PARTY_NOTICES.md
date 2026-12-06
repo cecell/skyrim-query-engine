@@ -54,7 +54,7 @@ Mark Adler    madler@alumni.caltech.edu
 
 ## zlib
 
-Used for compression by `skqeedit`, which is built from source and isn't in the release zip. The build
+Used for compression by `skqe-w`, which is built from source and isn't in the release zip. The build
 downloads zlib 1.3.1 from <https://github.com/madler/zlib>; its source isn't kept in this repository.
 
 ```
@@ -87,7 +87,7 @@ jloup@gzip.org          madler@alumni.caltech.edu
 
 ## mimalloc
 
-`skqe.exe` and `skqeedit.exe` are built with mimalloc, by Microsoft Corporation and Daan Leijen, as their `operator new` / `operator delete`
+`skqe.exe` and `skqe-w.exe` are built with mimalloc, by Microsoft Corporation and Daan Leijen, as their `operator new` / `operator delete`
 (CMake option `SKQE_MIMALLOC`: AUTO by default, which uses it when it can be fetched; OFF builds use the system allocator). The build downloads v2.2.4 from
 <https://github.com/microsoft/mimalloc> and links it statically; its source isn't kept in this repository. MIT licence:
 

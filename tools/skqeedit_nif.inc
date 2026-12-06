@@ -1,6 +1,6 @@
-// skqeedit nif ...: the NIF library's facts about a mesh (included by skqeedit.cpp).
+// skqe-w nif ...: the NIF library's facts about a mesh (included by skqeedit.cpp).
 
-// skqeedit nif inspect <mesh> [--what header,bounds,...] [--data <folder>] [--load-order <plugins.txt>] [--game-winner]
+// skqe-w nif inspect <mesh> [--what header,bounds,...] [--data <folder>] [--load-order <plugins.txt>] [--game-winner]
 // The library's JSON for the sections asked, on stdout; the file it was read from ("source: ...") on stderr. Exit 0
 // ok, 1 the mesh was refused (not found, ambiguous, unreadable, damaged, unsupported version) or NIF support is not
 // built, 2 usage.
@@ -34,7 +34,7 @@ int CmdNifInspect(const std::vector<std::wstring>& args) {
     std::string err;
     if (mesh.empty() || !skqe::nif::ParseWhat(what, &flags, &err)) {
         if (!err.empty()) fprintf(stderr, "--what: %s\n", err.c_str());
-        fprintf(stderr, "usage: skqeedit nif inspect <mesh path or archive.bsa:path> [--what header,bounds,textures,strings,skin,extra,collision|all] "
+        fprintf(stderr, "usage: skqe-w nif inspect <mesh path or archive.bsa:path> [--what header,bounds,textures,strings,skin,extra,collision|all] "
                         "[--data <Data folder>] [--load-order <plugins.txt>] [--game-winner]\n");
         return 2;
     }
@@ -69,6 +69,6 @@ int CmdNif(const std::vector<std::wstring>& args) {
         puts(skqe::nif::VersionLine().c_str());
         return skqe::nif::Built() ? 0 : 1;
     }
-    fprintf(stderr, "usage: skqeedit nif inspect <mesh> [--what ...] [--data <Data folder>] [--load-order <plugins.txt>] [--game-winner] | skqeedit nif version\n");
+    fprintf(stderr, "usage: skqe-w nif inspect <mesh> [--what ...] [--data <Data folder>] [--load-order <plugins.txt>] [--game-winner] | skqe-w nif version\n");
     return 2;
 }

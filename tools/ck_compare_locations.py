@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare skqeedit regenerate-locations with the Creation Kit's own saves.
 
-usage: ck_compare_locations.py <item folder> <skqeedit.exe> <game Data folder> [--scratch DIR] [--only v1,v2]
+usage: ck_compare_locations.py <item folder> <skqe-w.exe> <game Data folder> [--scratch DIR] [--only v1,v2]
 
 The item folder holds inputs\\<v>.esp and outputs\\<v>.plain.esp (the Creation Kit's save of the input).
 For each input: skqeedit regenerate-locations <input> --data <Data> --out <scratch>\\<v>.esp, then every

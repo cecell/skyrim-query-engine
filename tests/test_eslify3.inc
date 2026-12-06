@@ -252,14 +252,14 @@ void TestEslifyReview() {
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::filesystem::path folder = std::filesystem::path(exe).parent_path();
         std::vector<std::string> problems;
-        CHECK(PlanCheck(pv, (temp / L"plan").wstring(), (folder / L"skqeedit.exe").wstring(), (folder / L"patterns.json").wstring(), &problems));
+        CHECK(PlanCheck(pv, (temp / L"plan").wstring(), (folder / L"skqe-w.exe").wstring(), (folder / L"patterns.json").wstring(), &problems));
         WriteText(temp / L"patterns_other.json", "{}");
         problems.clear();
-        CHECK(!PlanCheck(pv, (temp / L"plan").wstring(), (folder / L"skqeedit.exe").wstring(), (temp / L"patterns_other.json").wstring(), &problems) && problems.size() == 1 &&
+        CHECK(!PlanCheck(pv, (temp / L"plan").wstring(), (folder / L"skqe-w.exe").wstring(), (temp / L"patterns_other.json").wstring(), &problems) && problems.size() == 1 &&
               problems[0].find("patterns.json changed") != std::string::npos);
         problems.clear();
         CHECK(!PlanCheck(pv, (temp / L"plan").wstring(), (temp / L"patterns_other.json").wstring(), (folder / L"patterns.json").wstring(), &problems) && problems.size() == 1 &&
-              problems[0].find("skqeedit itself") != std::string::npos);
+              problems[0].find("skqe-w itself") != std::string::npos);
     }
     std::filesystem::remove_all(temp, ec);
 }

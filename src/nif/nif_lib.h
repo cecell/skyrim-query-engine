@@ -30,7 +30,7 @@ bool Built();
 const char* PinnedCommit();
 // nif_version() of the linked library, "nif-ffi 1.5.0" ("" when not built).
 std::string LibraryVersion();
-// One line for `skqeedit --version`.
+// One line for `skqe-w --version`.
 std::string VersionLine();
 
 // ---- Errors ----

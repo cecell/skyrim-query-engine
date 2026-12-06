@@ -28,7 +28,7 @@ using skqe::dbq::CliState;
 using skqe::dbq::Engine;
 using skqe::dbq::Interpretation;
 
-// The look shared with skqeedit's edit menu: src/console.h.
+// The look shared with skqe-w's edit menu: src/console.h.
 namespace con = skqe::console;
 using con::Box;
 using con::Cols;

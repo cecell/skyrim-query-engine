@@ -9112,7 +9112,7 @@ struct Editor::Impl {
         applied->renumbering = "change-formid";
         MapDocument& m = applied->source;
         m.plugin = doc.name();
-        m.mapSource = "skqeedit change-formid";
+        m.mapSource = "skqe-w change-formid";
         std::vector<const Node*> records;
         std::function<void(const Node&)> walk = [&](const Node& n) {
             for (const auto& c : n.children) {
@@ -10268,7 +10268,7 @@ struct Editor::Impl {
             if (!files.empty()) {
                 for (const auto& f : files) res.filesToRename.push_back(f.oldPath + " -> " + f.newPath);
                 Warn(std::to_string(overridden.size()) + " override(s) of renumbered NPC_/INFO records of " + target +
-                     ": FaceGen or voice files this plugin's mod ships for them are named by the old IDs; rename them (skqeedit does not). Listed in files_to_rename.");
+                     ": FaceGen or voice files this plugin's mod ships for them are named by the old IDs; rename them (skqe-w does not). Listed in files_to_rename.");
             }
         }
 
@@ -10414,7 +10414,7 @@ struct Editor::Impl {
                 }
                 Warn(std::to_string(npc / 2) + " NPC_ (FaceGen), " + std::to_string(info) + " INFO (voice files)" + (seq ? " and QUST (the seq file)" : "") +
                      " renumbered: files named by the old IDs must be renamed" + (seq ? " and the seq file regenerated" : "") +
-                     "; skqeedit does not. Listed in files_to_rename (and in the map document, when one is written).");
+                     "; skqe-w does not. Listed in files_to_rename (and in the map document, when one is written).");
             }
         }
         size_t n = isTarget ? renum.size() : applied->used.size();
@@ -10609,7 +10609,7 @@ struct Editor::Impl {
     // alone and not counted, and start is at least 0x800; with HEDR 1.71 and a master every record counts. Records
     // already at start through start + N keep their IDs; the rest, lowest old ID first, take the free IDs (neither
     // kept nor reserved) from start upward. start + N - 1 must not pass 0xFFFFFF, or 0xFFF in a light plugin. Applied
-    // as apply-map does; the map's rows say "skqeedit renumber" (a map that may go past 0xFFF).
+    // as apply-map does; the map's rows say "skqe-w renumber" (a map that may go past 0xFFF).
     bool OpRenumber(const Value& op) {
         const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
         const bool forcePossible = BoolOr(op, "force-possible", false);
@@ -10662,7 +10662,7 @@ struct Editor::Impl {
         auto applied = std::make_shared<MapApplied>();
         MapDocument& m = applied->source;
         m.plugin = doc.name();
-        m.mapSource = "skqeedit renumber";
+        m.mapSource = "skqe-w renumber";
         uint32_t next = start;
         size_t moved = 0;
         for (const auto& [id, f] : own) {
@@ -10676,7 +10676,7 @@ struct Editor::Impl {
                 while (next <= ceiling && taken.count(next)) ++next;
                 if (next > ceiling) return Fail("too_many_records", "no free ID left for record " + Hex6(id) + " up to " + Hex6(ceiling));
                 r.newId = next++;
-                r.how = "skqeedit renumber";
+                r.how = "skqe-w renumber";
                 ++moved;
             }
             m.rows.push_back(std::move(r));
@@ -10860,7 +10860,7 @@ struct Editor::Impl {
                         return 1;
                     }
                     r.newId = got;
-                    r.how = "skqeedit compact-light";
+                    r.how = "skqe-w compact-light";
                     ++moved;
                     if (f.first == "NAVM") ++navm;
                 }
@@ -10889,7 +10889,7 @@ struct Editor::Impl {
         auto applied = std::make_shared<MapApplied>();
         MapDocument& m = applied->source;
         m.plugin = doc.name();
-        m.mapSource = "skqeedit compact-light";
+        m.mapSource = "skqe-w compact-light";
         m.rows = rows;
         if (navm) {
             std::function<bool(const Node&)> anyNavi = [&](const Node& n) {
@@ -12049,7 +12049,7 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
     for (const auto& [temp, final_] : moves) {
         if (GetFileAttributesW(final_.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         // Per process: two runs saving beside one another (a shared map document) never take the same backup name.
-        std::wstring bak = final_ + L".skqeedit.bak" + std::to_wstring(GetCurrentProcessId());
+        std::wstring bak = final_ + L".skqe-w.bak" + std::to_wstring(GetCurrentProcessId());
         DeleteFileW(bak.c_str());
         if (!MoveRetrying(final_, bak, MOVEFILE_WRITE_THROUGH)) {
             if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;  // gone since (another run moved it): nothing to keep
@@ -12341,7 +12341,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         return true;
     };
     // Per process: two runs never share a temp name.
-    const std::wstring tmpTag = L".skqeedit.tmp" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring tmpTag = L".skqe-w.tmp" + std::to_wstring(GetCurrentProcessId());
     std::wstring temp = LongForm(full) + tmpTag;
     std::vector<std::wstring> temps;
     auto dropTemps = [&] {
@@ -12656,7 +12656,7 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& cat) {
 }
 
 const char* OpHelp() {
-    return R"(Ops (JSON objects; `skqeedit apply` takes a list of them):
+    return R"(Ops (JSON objects; `skqe-w apply` takes a list of them):
 
   {"op":"set","form":F,"field":"DATA.damage","value":9}
   {"op":"set","form":F,"field":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
@@ -12664,7 +12664,7 @@ const char* OpHelp() {
       position. Each is set with all the checks of a single set; one failure
       stops the whole op.
       One value. Field paths are skqe's: DATA.damage, CTDA[2].func_idx, EDID, KWDA[0]
-      ("skqeedit show" lists every path of a record with its bytes); one
+      ("skqe-w show" lists every path of a record with its bytes); one
       component of a colour: CNAM[2] (or CNAM.[2]). A FormID value is
       Owner.esm:XXXXXX: the record must exist, and be of the kind the field
       holds where that is known (form_missing, wrong_type); a master's form is
@@ -12706,7 +12706,7 @@ const char* OpHelp() {
       gives records / changed / unchanged (and without_field: records with
       no such subrecord, listed in skipped). The first failure stops it and
       nothing changes. From the command line:
-        skqeedit set X.esp --type NPC_ --field ACBS.flags --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
+        skqe-w set X.esp --type NPC_ --field ACBS.flags --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
       A whole subrecord's bytes; the catalog is not involved.
   {"op":"set","form":F,"field":"FULL","value":"Name"[,"language":"english"][,"string_id":"new"|"keep"]}
@@ -13018,7 +13018,7 @@ const char* OpHelp() {
   A localized plugin with text where an ID belongs (a subrecord not 4 bytes,
   or 4 bytes of text that are no ID of its table: what a Creation Kit save of a
   localized plugin leaves) refuses every op; force lets an op that touches no
-  text through. skqeedit selfcheck reports it.
+  text through. skqe-w selfcheck reports it.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
       Persistent on a placed reference moves it, and its ONAM entry follows.
       Interior: to its cell's persistent or temporary group. In a world: a
@@ -13134,7 +13134,7 @@ const char* OpHelp() {
       filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
       clockwise triangles are listed ("clockwise":"rewind" turns over the cases the Creation Kit's output shows),
-      disconnected parts (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them; skqeedit never splits them and never refuses or warns about a multi-part navmesh: it is written as it is, clean or not (the data stays in the report); a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
+      disconnected parts (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them; skqe-w never splits them and never refuses or warns about a multi-part navmesh: it is written as it is, clean or not (the data stays in the report); a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
       record and removes the links to it, as the Creation Kit does, keep leaves it; only an override the output plugin holds is
       deleted: one held by another plugin is left alone with a warning; one the output plugin made is not saved at all, as the Creation Kit
       does, and its info entry goes (in a neighbour cell only with delete; otherwise a warning)), and the navmesh info entries of the cell's and of the
@@ -13297,7 +13297,7 @@ const char* OpHelp() {
       The record header's form version only, for tests; the body is not converted.
   {"op":"restore","actions":[{"do":"replace-record","id":"0A001234","hex":".."},{"do":"remove-node","parent":["0:57454150"],"key":"r:0A001234"},
                              {"do":"insert-node","parent":["0:57454150"],"at":0,"hex":".."}]}
-      What `skqeedit log --rollback-plan` writes, one op for each journaled op: records (and groups) put back as the
+      What `skqe-w log --rollback-plan` writes, one op for each journaled op: records (and groups) put back as the
       journal kept their bytes, what the op added taken out, what it removed inserted again. Nothing follows (no
       count, no header), and no edit rule is checked: it restores a state that was whole once. Not for writing by hand.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true,"nextObjectId":"0x000900"}
@@ -13459,7 +13459,7 @@ const char* OpHelp() {
       at start through start + N keep their IDs; the rest, lowest old ID first,
       take the free IDs from start upward. start + N - 1 must not pass
       0xFFFFFF (0xFFF in a light plugin). Applied and written as apply-map
-      does (map source "skqeedit renumber", so new IDs may pass 0xFFF). With
+      does (map source "skqe-w renumber", so new IDs may pass 0xFFF). With
       --dependents, IDs patches inject into the plugin are reserved.
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among

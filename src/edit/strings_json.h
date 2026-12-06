@@ -1,4 +1,4 @@
-// String tables (.STRINGS / .DLSTRINGS / .ILSTRINGS) to an editable JSON file and back (skqeedit strings).
+// String tables (.STRINGS / .DLSTRINGS / .ILSTRINGS) to an editable JSON file and back (skqe-w strings).
 //
 //   {"plugin":"Name.esp" or null, "language":"english",
 //    "tables":{"strings":{"1":"text",...}, "dlstrings":{...}, "ilstrings":{...}},

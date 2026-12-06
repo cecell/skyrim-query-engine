@@ -1037,7 +1037,7 @@
             }
             rep.Set("splits", std::move(sp));
             Value isl = Value::List();
-            // The disconnected parts of the navmeshes written (data only, no refusal and no warning: skqeedit does not split). What each part holds: the part with triangle 0, and the others in the order of their lowest triangle.
+            // The disconnected parts of the navmeshes written (data only, no refusal and no warning: skqe-w does not split). What each part holds: the part with triangle 0, and the others in the order of their lowest triangle.
             uint32_t newCount = 0;  // what the Creation Kit would number the parts it splits off (reported for the analysis only)
             auto idList = [](const std::vector<uint32_t>& v) {
                 Value l = Value::List();
@@ -1066,7 +1066,7 @@
                         be.Items().push_back(std::move(x));
                     }
                     m.Set("blocking_edges", std::move(be));
-                    m.Set("note", Value::Str("the Creation Kit writes this navmesh back as it is, disconnected parts kept, while any of these edges stays; skqeedit never splits"));
+                    m.Set("note", Value::Str("the Creation Kit writes this navmesh back as it is, disconnected parts kept, while any of these edges stays; skqe-w never splits"));
                 }
                 Value stay = Value::Map();
                 stay.Set("triangles", idList(ir.pieces[0]));

@@ -1,5 +1,5 @@
 // Primitive navmesh edits on a navmesh read into plain data (navfin::Nav): triangles added and removed, a triangle turned over,
-// a whole geometry built from numbers, the header of a new navmesh (and nothing that splits a navmesh: skqeedit does not do that).
+// a whole geometry built from numbers, the header of a new navmesh (and nothing that splits a navmesh: skqe-w does not do that).
 // Nothing here reads a plugin or an op: ops_navprims.inc reads the NVNM, calls these and writes the bytes back.
 //
 // A navmesh, a cell and a door are named by a navfin::Handle, as in nav_finalize.h.

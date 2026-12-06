@@ -1,4 +1,4 @@
-// skqeedit eslify scan (included by skqeedit.cpp inside its anonymous namespace, after skqeedit_eslify_run.inc). Doc: SKQEEDIT_REFERENCE.md.
+// skqe-w eslify scan (included by skqeedit.cpp inside its anonymous namespace, after skqeedit_eslify_run.inc). Doc: SKQE_W_REFERENCE.md.
 //
 // Read only. For every compaction map of the catalog (<Data>\ESLification, and the out folder's) whose compacted plugin is what the
 // out folder / Data holds: which plugins still use the old IDs, which patches inject records, which references no record answers,
@@ -71,7 +71,7 @@ struct MapScan {
 
 }  // namespace eslify
 
-// skqeedit eslify scan --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
+// skqe-w eslify scan --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
 int CmdEslifyScan(const std::vector<std::wstring>& args) {
     using namespace eslify;
     std::wstring data, plugin, loadOrder, out, report, pex;
@@ -95,7 +95,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         }
     }
     if (data.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify scan --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]\n");
+        fprintf(stderr, "usage: skqe-w eslify scan --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]\n");
         return 2;
     }
     std::error_code ec;
@@ -110,7 +110,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     {
         std::string text, err;
         if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !cat.Load(text, &err)) {
-            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqeedit.exe" : err.c_str());
+            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqe-w.exe" : err.c_str());
             return 2;
         }
     }
@@ -141,7 +141,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     size_t unreadablePlugins = 0;
     for (const auto& p : plugins) unreadablePlugins += !p.readable;
 
-    Say("skqeedit eslify scan  (read only: nothing is changed)\n");
+    Say("skqe-w eslify scan  (read only: nothing is changed)\n");
     Say("  data %s; load order %s; out %s\n", Narrow(data).c_str(), loadOrder.empty() ? "(none: every plugin counts as active)" : Narrow(loadOrder).c_str(),
         outDir.empty() ? "(none)" : Narrow(outDir).c_str());
     Say("  catalog: %zu compaction map(s)%s\n", maps.size(), allPlugins ? "; every plugin counts, inactive ones are marked" : "; active plugins are scanned");

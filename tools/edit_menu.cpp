@@ -1,8 +1,8 @@
-// skqeedit edit: a terminal menu over one record of a plugin.
+// skqe-w edit: a terminal menu over one record of a plugin.
 //
 // The record's values come from the field model (Editor::DescribeFields, the same LeafSpecs `describe` prints),
 // numbered 1..N and grouped by subrecord. A number opens a value: an enum's options, a flag list to toggle, or a
-// prompt with the valid range. Every change is a `set` op sent through Editor::Apply, as `skqeedit apply` sends it:
+// prompt with the valid range. Every change is a `set` op sent through Editor::Apply, as `skqe-w apply` sends it:
 // the menu has no edit rules of its own, and /ops prints the ops that reproduce the session. A refusal that is a
 // question (OpResult::confirm, ConfirmKinds) is asked here; the answer goes back into the op's "confirm" list.
 //
@@ -439,7 +439,7 @@ private:
 bool Menu::Open(std::string* error) {
     std::string text, err;
     if (!ReadText(fs::path(ExeFolder()) / L"patterns.json", &text) || !catalog_.Load(text, &err)) {
-        *error = "patterns.json: " + (err.empty() ? std::string("cannot read it next to skqeedit.exe") : err);
+        *error = "patterns.json: " + (err.empty() ? std::string("cannot read it next to skqe-w.exe") : err);
         return false;
     }
     if (!LoadEditData(ExeFolder() + L"\\", &catalog_, &data_, &err)) {
@@ -889,7 +889,7 @@ void Menu::Help() {
   /undo         take back the last change
   /diff         the changes so far
   /check        run check on the plugin as it is now (in memory)
-  /ops [file]   the JSON op list that reproduces the session (for skqeedit apply), or into <file>
+  /ops [file]   the JSON op list that reproduces the session (for skqe-w apply), or into <file>
   /find <q>     ask skqe dbq "<q>" and open one of its records
   /prompts      the questions (cell_crossing, ...) and the answers kept for them; /prompts reset [kind]
   /clear        clear the screen and show the record again
@@ -1135,7 +1135,7 @@ void Menu::Ops(const std::string& arg, bool* eof) {
     f << text;
     f.close();
     if (f.fail()) Refuse("could not write " + arg, eof);
-    else Good(std::to_string(log_.size()) + " op(s) written to " + arg + " (skqeedit apply " + N(fs::path(o_.plugin).filename().wstring()) +
+    else Good(std::to_string(log_.size()) + " op(s) written to " + arg + " (skqe-w apply " + N(fs::path(o_.plugin).filename().wstring()) +
               " --ops " + arg + " --out <file>)");
 }
 
@@ -1178,7 +1178,7 @@ bool IsPluginName(const std::string& s) {
     return ext == ".esp" || ext == ".esm" || ext == ".esl";
 }
 
-// /find: skqe dbq "<question>" --json (skqe.exe beside skqeedit.exe), its rows numbered; a number opens one.
+// /find: skqe dbq "<question>" --json (skqe.exe beside skqe-w.exe), its rows numbered; a number opens one.
 // Which record a row is (fields of dbq's --json answer this relies on):
 //   the form: the column "form" (Owner.esm:XXXXXX), else the question's one slot of kind "form";
 //   the plugin: the first of the columns in_plugin, plugin, winner_in, winning_plugin, winner whose value in this
@@ -1192,7 +1192,7 @@ void Menu::Find(const std::string& question, bool* eof) {
     const fs::path skqe = fs::path(ExeFolder()) / L"skqe.exe";
     std::error_code ec;
     if (!fs::exists(skqe, ec)) {
-        Refuse("/find: skqe.exe not found next to skqeedit.exe (" + N(ExeFolder()) + "); /find runs skqe dbq", eof);
+        Refuse("/find: skqe.exe not found next to skqe-w.exe (" + N(ExeFolder()) + "); /find runs skqe dbq", eof);
         return;
     }
     std::wstring cmd = Quote(skqe.wstring()) + L" dbq " + Quote(Wd(question)) + L" --json";
@@ -1299,7 +1299,7 @@ void Menu::Find(const std::string& question, bool* eof) {
     }
 }
 
-// Opens a record dbq named in `plugin`: in this session when that is this plugin, else in a new menu (skqeedit edit,
+// Opens a record dbq named in `plugin`: in this session when that is this plugin, else in a new menu (skqe-w edit,
 // the same console) on that plugin's file from --data or beside this one. True when something opened.
 bool Menu::OpenRow(const std::string& form, const std::string& plugin, bool* eof) {
     const std::string mine = N(fs::path(o_.plugin).filename().wstring());
@@ -1329,7 +1329,7 @@ bool Menu::OpenRow(const std::string& form, const std::string& plugin, bool* eof
         Refuse(plugin + " was not found in --data or beside " + mine + ": nothing opened", eof);
         return false;
     }
-    std::wstring cmd = Quote(fs::path(ExeFolder()) / L"skqeedit.exe") + L" edit " + Quote(file.wstring()) + L" --form " + Wd(form);
+    std::wstring cmd = Quote(fs::path(ExeFolder()) / L"skqe-w.exe") + L" edit " + Quote(file.wstring()) + L" --form " + Wd(form);
     if (!o_.data.empty()) cmd += L" --data " + Quote(o_.data);
     if (!o_.loadOrder.empty()) cmd += L" --load-order " + Quote(o_.loadOrder);
     for (const auto& db : o_.dbs) cmd += L" --db " + Quote(db);
@@ -1453,7 +1453,7 @@ int Menu::Run() {
             unsaved = "; the changes since the last /save were not saved" +
                       (f.fail() ? std::string() : " (their ops: " + N(rec) + ")");
         }
-        fprintf(stderr, "skqeedit edit: script stopped at %s; nothing after it ran%s. A script stops at the first refusal; --keep-going runs it as a person would.\n",
+        fprintf(stderr, "skqe-w edit: script stopped at %s; nothing after it ran%s. A script stops at the first refusal; --keep-going runs it as a person would.\n",
                 stop_.c_str(), unsaved.c_str());
         return 1;
     }
@@ -1502,7 +1502,7 @@ int CmdEdit(const std::vector<std::wstring>& args) {
     }
     if (o.plugin.empty() || o.form.empty()) {
         fprintf(stderr,
-                "usage: skqeedit edit <plugin> --form <Owner.esm:XXXXXX> [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. "
+                "usage: skqe-w edit <plugin> --form <Owner.esm:XXXXXX> [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. "
                 "[--overwrite] [--confirm KIND[,KIND]] [--script] [--keep-going] [--ascii] [--no-color]\n");
         return 2;
     }

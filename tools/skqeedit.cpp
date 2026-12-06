@@ -1,4 +1,4 @@
-// skqeedit: writes and edits Skyrim SE plugins. `skqeedit help` lists the commands.
+// skqe-w: writes and edits Skyrim SE plugins. `skqe-w help` lists the commands.
 #include <windows.h>
 
 #include <algorithm>
@@ -21,6 +21,7 @@
 #include "db_build.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
+#include "edit/env_names.h"
 #include "edit/eslify.h"
 #include "edit/eslify_files.h"
 #include "edit/eslmap.h"
@@ -445,7 +446,7 @@ struct Session {
 bool OpenSession(const std::wstring& plugin, Session* s) {
     std::string text, err;
     if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !s->catalog.Load(text, &err)) {
-        fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqeedit.exe" : err.c_str());
+        fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqe-w.exe" : err.c_str());
         return false;
     }
     if (!LoadEditData(ExeFolder(), &s->catalog, &s->data, &err)) {
@@ -631,7 +632,7 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             docOut.original = before;
             docOut.compacted = after;
             docOut.nextObjectId = a.source.nextObjectId;
-            docOut.mapSource = a.source.mapSource.empty() ? "skqeedit apply-map" : a.source.mapSource;
+            docOut.mapSource = a.source.mapSource.empty() ? "skqe-w apply-map" : a.source.mapSource;
         } else {
             std::string name = Narrow(std::filesystem::path(o.out).filename().wstring());
             std::string inName = Narrow(std::filesystem::path(input).filename().wstring());
@@ -933,7 +934,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         }
     }
     if (o.noMapDoc) {
-        json += ",\"note\":" + str("--no-map-doc: no FormID map document was written. Not recommended: without it, later skqeedit runs (apply-map on "
+        json += ",\"note\":" + str("--no-map-doc: no FormID map document was written. Not recommended: without it, later skqe-w runs (apply-map on "
                                    "dependents, --dependents updates, undo) can't follow a renumbering of this plugin.");
     }
     if (ok && !r->mapDoc.empty()) {
@@ -1066,7 +1067,7 @@ bool DependentsJson(const OutputArgs& o, const std::string& target, std::string*
     return true;
 }
 
-// skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]: the plugins that have it as a master.
+// skqe-w list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]: the plugins that have it as a master.
 int CmdListDependents(const std::vector<std::wstring>& args) {
     std::wstring plugin;
     OutputArgs o;
@@ -1079,7 +1080,7 @@ int CmdListDependents(const std::vector<std::wstring>& args) {
         } else plugin = args[i];
     }
     if (plugin.empty() || o.loadOrder.empty()) {
-        fprintf(stderr, "usage: skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]\n");
+        fprintf(stderr, "usage: skqe-w list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]\n");
         return 2;
     }
     if (o.data.empty()) o.data = std::filesystem::path(plugin).parent_path().wstring();
@@ -1598,7 +1599,7 @@ int CmdApply(const std::vector<std::wstring>& args) {
     }
     std::string text, err;
     if (plugin.empty() || opsPath.empty() || !ReadFileText(opsPath, &text)) {
-        fprintf(stderr, "usage: skqeedit apply <plugin> --ops ops.json [--data <masters folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]\n");
+        fprintf(stderr, "usage: skqe-w apply <plugin> --ops ops.json [--data <masters folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]\n");
         return 2;
     }
     skqe::Value list;
@@ -1639,7 +1640,7 @@ std::vector<uint8_t> EmptyPluginBytes() {
     return file;
 }
 
-// skqeedit <op> <plugin> --key value ...: one op built from flags.
+// skqe-w <op> <plugin> --key value ...: one op built from flags.
 int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) {
     std::wstring plugin, pluginOpt;
     OutputArgs o;
@@ -1785,13 +1786,13 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
         }
     }
     if (plugin.empty()) {
-        fprintf(stderr, "give the plugin (skqeedit help)\n");
+        fprintf(stderr, "give the plugin (skqe-w help)\n");
         return 2;
     }
     return RunOps(plugin, {op}, o);
 }
 
-// skqeedit generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]: the plugin's .seq file (its
+// skqe-w generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]: the plugin's .seq file (its
 // Start Game Enabled quests, see edit/seq.h). --out-dir writes <folder>\seq\<plugin name without extension>.seq.
 int CmdGenerateSeq(const std::vector<std::wstring>& args) {
     std::wstring plugin, out, outDir;
@@ -1806,7 +1807,7 @@ int CmdGenerateSeq(const std::vector<std::wstring>& args) {
         } else plugin = args[i];
     }
     if (plugin.empty() || (out.empty() == outDir.empty())) {
-        fprintf(stderr, "usage: skqeedit generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]\n");
+        fprintf(stderr, "usage: skqe-w generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]\n");
         return 2;
     }
     std::string err;
@@ -1829,7 +1830,7 @@ int CmdGenerateSeq(const std::vector<std::wstring>& args) {
     return 0;
 }
 
-// skqeedit new-plugin <file>: a new, empty plugin with a header as the Creation Kit writes one: TES4 at form version
+// skqe-w new-plugin <file>: a new, empty plugin with a header as the Creation Kit writes one: TES4 at form version
 // 44, HEDR (1.71, or 1.70 with --version 1.70; record count 0; next object ID 0x800, or 0x001 for a light plugin with
 // HEDR 1.71 and a master), CNAM (the author, else "DEFAULT" as the CK writes) / SNAM when given (UTF-8), the masters with their DATA, INTV 1. Flags: --esm, --esl,
 // --localized. Masters (--master, repeatable) are added by add-master: placed by the load order rules from their files
@@ -1870,7 +1871,7 @@ int CmdNewPlugin(const std::vector<std::wstring>& args) {
         }
     }
     if (o.out.empty()) {
-        fprintf(stderr, "usage: skqeedit new-plugin <file> [--version 1.70] [--master X.esm].. [--esm] [--esl] [--localized] [--author T] "
+        fprintf(stderr, "usage: skqe-w new-plugin <file> [--version 1.70] [--master X.esm].. [--esm] [--esl] [--localized] [--author T] "
                         "[--description T] [--data <folder>] [--load-order <plugins.txt>] [--overwrite]\n");
         return 2;
     }
@@ -1940,12 +1941,12 @@ int CmdNewPlugin(const std::vector<std::wstring>& args) {
     return code;
 }
 
-// skqeedit placement-proof <layouts.tsv> <out.tsv>: for each line (records <TAB> type <TAB> signatures <TAB> indexes),
+// skqe-w placement-proof <layouts.tsv> <out.tsv>: for each line (records <TAB> type <TAB> signatures <TAB> indexes),
 // each listed signature is taken out and placed again by add-sub's rule (no after / before); one line out per test:
 // records, type, index, signature, the place it got (or -1 and the refusal). Read-only.
 int CmdPlacementProof(const std::vector<std::wstring>& args) {
     if (args.size() != 2) {
-        fprintf(stderr, "usage: skqeedit placement-proof <layouts.tsv> <out.tsv>\n");
+        fprintf(stderr, "usage: skqe-w placement-proof <layouts.tsv> <out.tsv>\n");
         return 2;
     }
     if (!GuardedOutput("placement-proof", args[1])) return 2;
@@ -2009,7 +2010,7 @@ int CmdPlacementProof(const std::vector<std::wstring>& args) {
     return 0;
 }
 
-// skqeedit tree: the group and record skeleton, one line each, from the editor's own reading of the file.
+// skqe-w tree: the group and record skeleton, one line each, from the editor's own reading of the file.
 void PrintTree(const Node& n, int depth) {
     for (const auto& c : n.children) {
         std::string pad(static_cast<size_t>(depth) * 2, ' ');
@@ -2031,7 +2032,7 @@ void PrintTree(const Node& n, int depth) {
 
 int CmdTree(const std::vector<std::wstring>& args) {
     if (args.size() != 1) {
-        fprintf(stderr, "usage: skqeedit tree <plugin>\n");
+        fprintf(stderr, "usage: skqe-w tree <plugin>\n");
         return 2;
     }
     std::string err;
@@ -2057,7 +2058,7 @@ bool IsRuleCode(const std::string& c) { return c.size() > 2 && c[1] == '-' && st
 bool LoadRules(const skqe::PatternCatalog& cat, skqe::edit::RuleSet* rules, std::string* err) {
     std::string text;
     if (!ReadFileText(ExeFolder() + L"validation_rules.csv", &text)) {
-        *err = "validation_rules.csv is not next to skqeedit.exe";
+        *err = "validation_rules.csv is not next to skqe-w.exe";
         return false;
     }
     if (!rules->Load(text, err)) {
@@ -2068,14 +2069,14 @@ bool LoadRules(const skqe::PatternCatalog& cat, skqe::edit::RuleSet* rules, std:
     return true;
 }
 
-// skqeedit rules: the validation rules, how each is checked, and where it is placed.
+// skqe-w rules: the validation rules, how each is checked, and where it is placed.
 int CmdRules(const std::vector<std::wstring>& args) {
     bool json = false, all = false;
     for (const auto& a : args) {
         if (a == L"--json") json = true;
         else if (a == L"--all") all = true;
         else {
-            fprintf(stderr, "usage: skqeedit rules [--all] [--json]\n");
+            fprintf(stderr, "usage: skqe-w rules [--all] [--json]\n");
             return 2;
         }
     }
@@ -2139,7 +2140,7 @@ int CmdRules(const std::vector<std::wstring>& args) {
     return 0;
 }
 
-// skqeedit check: scan and advise; --fix runs the fixes into --out.
+// skqe-w check: scan and advise; --fix runs the fixes into --out.
 int CmdCheck(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     std::wstring csvPath, out, loadOrderPath;
@@ -2199,9 +2200,9 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     }
     if ((files.empty() && loadOrderPath.empty()) || (fix && (files.size() != 1 || (out.empty() && !dryRun)))) {
         fprintf(stderr,
-                "usage: skqeedit check <plugin|folder>... [--data <folder>] [--json] [--csv out.csv] [--summary]\n"
+                "usage: skqe-w check <plugin|folder>... [--data <folder>] [--json] [--csv out.csv] [--summary]\n"
                 "       [--validation error|warning|info|off] [--no-validation] [--rule ID,PREFIX*,..] [--strict]\n"
-                "       skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite] [--data <folder>]\n");
+                "       skqe-w check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite] [--data <folder>]\n");
         return 2;
     }
     // Rule ids (A-CAMS-001, ...) name validation findings: they have no automatic fix.
@@ -2414,7 +2415,7 @@ int CmdShow(const std::vector<std::wstring>& args) {
         else plugin = args[i];
     }
     if (plugin.empty()) {
-        fprintf(stderr, "usage: skqeedit show <plugin> [--form F]\n");
+        fprintf(stderr, "usage: skqe-w show <plugin> [--form F]\n");
         return 2;
     }
     Session s;
@@ -2429,7 +2430,7 @@ int CmdShow(const std::vector<std::wstring>& args) {
     return 0;
 }
 
-// skqeedit why <plugin> --form F [--data D] [--load-order P] [--db x.db] [--json]: every reason the reference must be
+// skqe-w why <plugin> --form F [--data D] [--load-order P] [--db x.db] [--json]: every reason the reference must be
 // persistent, each with its short reason, the steps that explain it and the fix (persistence.h).
 int CmdWhy(const std::vector<std::wstring>& args) {
     std::wstring plugin, data;
@@ -2443,7 +2444,7 @@ int CmdWhy(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--db" && i + 1 < args.size()) scope.db = args[++i];
         else if (args[i] == L"--json") json = true;
         else if (args[i] == L"--help") {
-            puts("skqeedit why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]\n"
+            puts("skqe-w why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]\n"
                  "  Every reason the Creation Kit has to keep the placed reference F persistent: its base object, its own\n"
                  "  data, and every form that points at it, each with a short reason, numbered steps and the fix.\n"
                  "  Searched: the plugin and its masters (--data; default the plugin's folder). --load-order: every active\n"
@@ -2458,7 +2459,7 @@ int CmdWhy(const std::vector<std::wstring>& args) {
         } else plugin = args[i];
     }
     if (plugin.empty() || form.empty() || (!scope.loadOrder.empty() && !scope.db.empty())) {
-        fprintf(stderr, "usage: skqeedit why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]\n");
+        fprintf(stderr, "usage: skqe-w why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]\n");
         return 2;
     }
     if (!scope.db.empty() && !fs::exists(scope.db)) {
@@ -2482,7 +2483,7 @@ int CmdWhy(const std::vector<std::wstring>& args) {
     return r.ok ? 0 : 1;
 }
 
-// skqeedit describe <plugin> --form F [--field P] [--json] [--full] [--data D], or describe --type T --field P [--json]:
+// skqe-w describe <plugin> --form F [--field P] [--json] [--full] [--data D], or describe --type T --field P [--json]:
 // what each value is, holds and takes (the field model), from the plugin's record or from the catalogue alone.
 int CmdDescribe(const std::vector<std::wstring>& args) {
     std::wstring plugin, data;
@@ -2516,19 +2517,19 @@ int CmdDescribe(const std::vector<std::wstring>& args) {
     std::string text;
     if (plugin.empty()) {
         if (type.empty()) {
-            fprintf(stderr, "usage: skqeedit describe <plugin> --form F [--field P] [--json] [--full] | describe --type T --field P [--json]\n");
+            fprintf(stderr, "usage: skqe-w describe <plugin> --form F [--field P] [--json] [--full] | describe --type T --field P [--json]\n");
             return 2;
         }
         Session s;
         std::string err;
         if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !s.catalog.Load(text, &err)) {
-            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqeedit.exe" : err.c_str());
+            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqe-w.exe" : err.c_str());
             return 2;
         }
         if (!Editor::DescribeTypeField(s.catalog, type, field, full, &out, &text, &err)) return fail("not_found", err);
     } else {
         if (form.empty()) {
-            fprintf(stderr, "usage: skqeedit describe <plugin> --form F [--field P] [--json] [--full]\n");
+            fprintf(stderr, "usage: skqe-w describe <plugin> --form F [--field P] [--json] [--full]\n");
             return 2;
         }
         Session s;
@@ -2548,17 +2549,17 @@ int CmdDescribe(const std::vector<std::wstring>& args) {
 }
 
 void Help() {
-    puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a game
+    puts(R"(skqe-w: writes and edits Skyrim SE plugins. Never writes into a game
 Data folder or the game's folder itself (beside SkyrimSE.exe), never replaces its input, and leaves every byte it
 was not asked to change as it was.
 
-  skqeedit generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]
+  skqe-w generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]
       The plugin's .seq file: the FormIDs (as the plugin stores them, (masters << 24) | object ID, u32 little-endian,
       no header) of its own new quests with Start Game Enabled (DNAM bit 0x1), not deleted, in the order the plugin
       holds them; overrides of a master's quests are never listed; no such quest: a 0-byte file. --out-dir writes
       <folder>\seq\<plugin without extension>.seq (Ambriel.esp -> seq\Ambriel.seq). Never into a game Data folder; an existing file is kept unless --overwrite.
-  skqeedit strings decompile <plugin | table file> --out <file.json> [--language english] [--overwrite]
-  skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]
+  skqe-w strings decompile <plugin | table file> --out <file.json> [--language english] [--overwrite]
+  skqe-w strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]
       Localized string tables as an editable file and back. decompile finds a plugin's .STRINGS / .DLSTRINGS /
       .ILSTRINGS the way the game does (loose Strings\<name>_<language>.<EXT> beside the plugin, then <name>.bsa,
       then "Skyrim - Interface.bsa"), or reads one table file, and writes JSON: "plugin", "language", "tables"
@@ -2567,9 +2568,9 @@ was not asked to change as it was.
       bytes are {"hex":"..."}, so compile gives the same bytes back. compile writes <folder>\Strings\<name>_<language>.<EXT>
       for each table present (name from "plugin" without its extension, or --name). It refuses a non-numeric ID,
       ID 0, text with a NUL, and an existing file unless --overwrite; never into a game Data folder.
-  skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
+  skqe-w apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
-  skqeedit log [--last N] [--since T] [--until T] [--op NAME] [--op-id ID] [--batch ID] [--plugin P] [--form F] [--edid E]
+  skqe-w log [--last N] [--since T] [--until T] [--op NAME] [--op-id ID] [--batch ID] [--plugin P] [--form F] [--edid E]
                [--type T] [--field F] [--cause asked|ripple] [--status refused|saved] [--code C] [--json | --csv] [--entries] [--raw] [--rollback-plan [--out <file>]]
       The operation journal. Every op that changed a plugin is written down once its save has succeeded (not a successful
       dry run): one group per op, with the op as given, the files with their SHA-256, and an entry per
@@ -2578,20 +2579,20 @@ was not asked to change as it was.
       without saying so is there too, tagged ripple (a count kept in sync, a reference cleared, ONAM, header counts,
       FormIDs renumbered); what the op was asked to change is asked. Filters combine (all must hold; one given twice
       takes either value); times are shown in local time. --rollback-plan writes an apply ops file that puts the before
-      bytes of the selected ops back, last first; it is never applied by itself. `skqeedit log --help` has the rest.
-      The journal is in %LOCALAPPDATA%\skqeedit\journal (one file a month); SKQEEDIT_JOURNAL or --journal <folder>
+      bytes of the selected ops back, last first; it is never applied by itself. `skqe-w log --help` has the rest.
+      The journal is in %LOCALAPPDATA%\skqe-w\journal (one file a month); SKQE_W_JOURNAL or --journal <folder>
       name another; --no-journal (on any command that saves) writes nothing for that call. A journal that cannot be
       written is a warning in the result, never a failed save. An op that changes more than 2000 records
-      (--journal-records N, SKQEEDIT_JOURNAL_RECORDS) is kept record by record with a snapshot of the file before it.
+      (--journal-records N, SKQE_W_JOURNAL_RECORDS) is kept record by record with a snapshot of the file before it.
       A refused op and a refused save are journaled as groups of their own (status refused / save_refused, the refusal
       code and message, the ops of the call that were not saved; "dry_run": true for a dry run), with no entries; filter
       them with --status and --code; --rollback-plan ignores them.
       A group without its commit line (a crash) is listed as torn and never planned; a plan is made only for the latest
       ops of a file, on the file as they left it (SHA-256), unless --force. rebuild, generate-seq and bashed-patch write
       no edited plugin and are not journaled.
-  skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
-      One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
-      --value 9 --out Y.esp. Every op that apply accepts works so (skqeedit ops
+  skqe-w <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
+      One op from flags: skqe-w set X.esp --form X.esp:000800 --field DATA.damage
+      --value 9 --out Y.esp. Every op that apply accepts works so (skqe-w ops
       lists them). --text gives a value that is text even if it looks like a
       number. Numbers and JSON parse as JSON: a nested value (a condition, a
       property value) is JSON text after the flag: --condition '{"func_idx":72,...}'. A refusal that is a
@@ -2603,13 +2604,13 @@ was not asked to change as it was.
       with a warning) passes with --confirm KIND[,KIND]
       ("confirm":["cell_crossing"] in an op). set --type T in place of
       --form: every record of type T, e.g. clear the chargen preset flag on
-      every NPC_: skqeedit set X.esp --type NPC_ --field ACBS.flags
+      every NPC_: skqe-w set X.esp --type NPC_ --field ACBS.flags
       --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
       apply-map also takes --dependents (with --load-order, --data, --out;
       --allow-missing, --accept-injections <patch>), --target-file <the
       compacted plugin> (checked before a dependent is updated; --data serves
       too), --force-identity, --force-possible, --map-doc, --no-map-doc
-      (skqeedit ops: apply-map; --no-map-doc is not recommended: without the
+      (skqe-w ops: apply-map; --no-map-doc is not recommended: without the
       map document later runs - apply-map on dependents, --dependents
       updates, undo - can't follow the renumbering). compact-light and renumber (--start <hex>)
       take the same options but --target-file; renumber takes no
@@ -2624,20 +2625,20 @@ was not asked to change as it was.
       ID below 0x800 refuses the run: resave it in the Creation Kit. With --load-order and --data but no --dependents,
       the result lists the plugins that have the renumbered one as a master
       (dependents_not_updated): they still point at the old IDs.
-  skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]
+  skqe-w list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]
       Read-only. The plugins of the load order that have <plugin> as a master
       (--data defaults to the plugin's folder), with how many of their records
       carry its index: overrides of its records, and injected ones. The load
       order is the game's: the five base masters, Skyrim.ccc (beside the Data
       folder), then plugins.txt.
-  skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]
+  skqe-w navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]
       The navmesh rules (C-NAVM-018 to 055) over a load order given as a list of plugin paths: the findings of the last
       plugin, of plugin N or of every plugin, judged against the winners of the whole list (the road path rules
       C-NAVM-050 to 054: each plugin's own NAVI against it and its masters, through their own; a plugin with no
       path list of its own is judged for the navmeshes it holds a record of, against the list that wins among it
       and its masters; one whose master is not in the list before it is not judged for these rules, and it is said).
 )");
-    puts(R"(  skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
+    puts(R"(  skqe-w profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
                    [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--pending-mb N] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
       Read-only: what each plugin does, from its records. New and override records per type, new placed references and
       the cells and worlds they are in, the record type histogram (a type over 50 / 75 / 90 percent), for each overridden
@@ -2653,7 +2654,7 @@ was not asked to change as it was.
       them), a Bashed Patch (TES4 author "BASHED PATCH"), and a plugin whose description holds a {{BASH:Tag1,Tag2}} block
       (the author's tags win; reason "tags in description"; removed Wrye Bash tags are dropped, the names it split into several tags are
       not carried but scanned for: only the successors the plugin's records call for are tags). A skipped plugin is still usable as a master.
-  skqeedit patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
+  skqe-w patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
                    [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]
       Read-only: for every override record of a patch-like plugin (two or more mod masters; --all: every plugin), per field,
       what the patch's author decided: kept the winner, took one master's value, went back to the vanilla value, merged lists,
@@ -2664,15 +2665,15 @@ was not asked to change as it was.
       changed the field and the winner does not hold it) and, for records with a missing master, incomplete. The Bethesda plugins (and the
       Creation Club plugins --ccc / Skyrim.ccc lists) and Bashed Patches are not scanned; a plugin with a {{BASH:}} description
       is scanned and marked desc_tags. An existing --db is refused unless --append. The output may not be in a game folder.
-  skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
+  skqe-w bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
       Read-only: predicts a bashed patch from the load order and the bash tags applied to each plugin (config.json: loadOrder,
       tags per plugin, importers with their sources, excluded plugins), then compares the prediction with the real patch record
       by record and field by field: slots.csv (one row per record and field where the prediction or the patch differs from the
       winning copy, with the state match / differs / not_in_patch / patch_only / record_missing) and records.csv.
-  skqeedit navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]
+  skqe-w navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]
       Tables for many plugins: navmesh connections across cells that do not touch, empty navmeshes, navmeshes in several
       pieces, navmeshes lying on one another, and the counts of every navmesh rule.
-  skqeedit check <plugin|folder>... [--data <masters folder>] [--json] [--csv out.csv] [--summary]
+  skqe-w check <plugin|folder>... [--data <masters folder>] [--json] [--csv out.csv] [--summary]
       Scan and advise: reads each plugin, changes nothing, and lists every
       finding with a code, a severity (error: the game or the Creation Kit
       crashes or data is lost; warning: it reads something other than what was
@@ -2713,11 +2714,11 @@ was not asked to change as it was.
       do not change it unless --strict is given (then an error-severity rule
       finding counts too). --fix fixes structural findings only (rule
       findings have no automatic fix) and exits on what it could not fix.
-  skqeedit rules [--all] [--json]
+  skqe-w rules [--all] [--json]
       The validation rules: how each is checked (an expression, in code, or
       not, and why), and the fields it is placed on. Without --all only the
       rules that are not plain expressions are listed, then the counts.
-)" R"(  skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite]
+)" R"(  skqe-w check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite]
       Runs the fixes of the findings (the errors, or those codes of any
       severity), each listed with its before and after, saves to --out and
       checks the result. What can't be fixed safely is listed as not fixed:
@@ -2728,15 +2729,15 @@ was not asked to change as it was.
       not fixed and the other fixes are still saved. A code
       no check has is refused (exit code 2, nothing done). Exit code 1 when
       errors are left in the saved result.
-  skqeedit show <plugin> [--form F]
+  skqe-w show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
-  skqeedit describe <plugin> --form F [--field P] [--json] [--full]
-  skqeedit describe --type T --field P [--json]
+  skqe-w describe <plugin> --form F [--field P] [--json] [--full]
+  skqe-w describe --type T --field P [--json]
       Read-only. What each value is, holds and takes: kind, value, range,
       options or flag names (with --field or --full), FormID target types,
       read-only and why, rules (cell_crossing, unknown_area). --type: from
-      the catalogue and the dictionary alone. See SKQEEDIT_REFERENCE.md.
-  skqeedit why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]
+      the catalogue and the dictionary alone. See SKQE_W_REFERENCE.md.
+  skqe-w why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]
       Read-only. Why a placed reference (REFR, ACHR, P***) must be
       persistent: every reason the Creation Kit has (its base object, its
       own data, and every form that points at it: linked references,
@@ -2747,25 +2748,25 @@ was not asked to change as it was.
       folder); --load-order: also every active plugin of the load order;
       --db: a skqe build-db database (its form_refs: every plugin it holds;
       navmesh door links are not in it, and the result says so).
-      --json: the shape the edit panel reads (SKQEEDIT_REFERENCE.md).
-  skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--keep-going] [--ascii] [--no-color]
+      --json: the shape the edit panel reads (SKQE_W_REFERENCE.md).
+  skqe-w edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--keep-going] [--ascii] [--no-color]
       A terminal menu over one record: its values numbered, grouped by
       subrecord; a number edits one (enum: pick an option; flags: toggle;
       others: a value checked against its range). Every change is a set op.
       A question (cell_crossing, unknown_area) is asked: yes / no, either
       kept with "don't show this again" (/prompts lists and resets them).
       /save <file> /undo /diff /check /ops [file] /find <question> (skqe dbq,
-      skqe.exe beside skqeedit.exe) /prompts /clear /help /exit. Never saves
+      skqe.exe beside skqe-w.exe) /prompts /clear /help /exit. Never saves
       into the game's folder or its Data; onto the input only with
       --overwrite. A /command at any prompt leaves the prompt and runs. Reads a
       script of inputs from stdin too: it stops at the first refusal (exit 1)
       unless --keep-going, and answers a question with "<kind> <1-4>".
       Exit code 0: saved or quit.
-  skqeedit tree <plugin>
+  skqe-w tree <plugin>
       Read-only. Groups and records, one line each: group type and label;
       record type, stored FormID, flags, form version and the header's
       version-control bytes, in file order.
-  skqeedit new-plugin <file> [--version 1.70] [--master X.esm].. [--esm]
+  skqe-w new-plugin <file> [--version 1.70] [--master X.esm].. [--esm]
       [--esl] [--localized] [--author T] [--description T] [--data <folder>]
       [--load-order <plugins.txt>] [--overwrite]
       A new, empty plugin with the header the Creation Kit writes: HEDR 1.71
@@ -2774,12 +2775,12 @@ was not asked to change as it was.
       the load order rules from their files with --data, which also gives each
       master's DATA its file size; else in the order given), INTV 1. An
       existing file is kept unless --overwrite (or --force).
-  skqeedit placement-proof <layouts.tsv> <out.tsv>
+  skqe-w placement-proof <layouts.tsv> <out.tsv>
       Read-only check of where add-sub places new subrecords: each input line
       (records, type, signatures, indexes) has each listed subrecord taken out
       and placed again; one line out per test (records, type, index,
       signature, the place it got or -1 and the refusal).
-  skqeedit nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <folder>]
+  skqe-w nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <folder>]
       [--load-order <plugins.txt>] [--game-winner]
       Read-only. The NIF library's facts about one mesh, as its JSON on stdout
       (default sections: header, bounds, textures); the file it came from is
@@ -2794,9 +2795,9 @@ was not asked to change as it was.
       the mesh's own space (the root node's transform excluded), with the
       variants that include it or leave hidden shapes out. Exit 1 when the
       mesh is refused (not found, ambiguous, over 64 MiB, damaged, not Skyrim
-      LE/SE) or this build has no NIF support, 2 usage; skqeedit nif version,
+      LE/SE) or this build has no NIF support, 2 usage; skqe-w nif version,
       or --version, names the library.
-  skqeedit ops
+  skqe-w ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, copy-as-new, duplicate,
       change-formid, delete-record, remove-override, add-master,
@@ -2814,29 +2815,29 @@ was not asked to change as it was.
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
       masters that don't depend on one another as in that plugins.txt.
-  skqeedit rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N]
+  skqe-w rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N]
                    [--csv out.csv] [--keep-all] [--no-compare] [--patterns patterns.json]
       Plugins written back from a skqe build-db --with rebuild database, smallest
       first (--smallest N of them, skipping --offset N; --name for one), each
       compared with its original at three levels. A rebuild identical in bytes is
       deleted unless --keep-all; --no-compare only writes. Refuses a game Data
       folder.
-  skqeedit mastercheck <plugin|folder>... [--csv out.csv]
+  skqe-w mastercheck <plugin|folder>... [--csv out.csv]
       Read-only. add-master on each plugin in memory, then every record compared
       with the original by decoded values and what its FormIDs point at.
-  skqeedit selfcheck <plugin|folder>... [--threads n]
+  skqe-w selfcheck <plugin|folder>... [--threads n]
       Read-only. The tracer against the decoder on every subrecord, every value
       encoded back and compared, group placement against the writer's rules. A
       localized plugin's text fields are checked against its english tables:
       a subrecord that is no 4-byte ID or an ID that is text bytes is damage
       (text written inline under the flag), and fails the check.
-  skqeedit roundtrip <plugin|folder>... [--csv out.csv] [--recompress] [--threads n]
+  skqe-w roundtrip <plugin|folder>... [--csv out.csv] [--recompress] [--threads n]
       Read each plugin, write it back in memory at three levels, compare with the
       input. Writes nothing except --csv.
 
 Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)");
     puts(R"(
-  skqeedit eslify plan --data <Data> --plugin X.esp [--load-order <plugins.txt>] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
+  skqe-w eslify plan --data <Data> --plugin X.esp [--load-order <plugins.txt>] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
       Read-only on Data. Is the plugin eligible for ESL compaction, and what would it touch? Eligibility: not
       already light (already_light), its own records fit a light range (too_many_records: 2,048 or fewer take
       0x800-0xFFF, up to 4,095 need HEDR 1.71 and a master), no record names a master index past its master list
@@ -2852,8 +2853,8 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       runs): a plugin that is in the folder is read from there instead of Data (the target and the dependents alike;
       the dependents are the plugins of both folders); each stamp in plan.json records the path read, and plan-check,
       verify and run use it.
-  skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
-  skqeedit eslify run <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+  skqe-w eslify run --data <Data> --plugin X.esp --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
+  skqe-w eslify run <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
       Compacts the plugin into <folder>, the out folder, which is a mod of its own: <folder>\X.esp and every dependent
       that needed an update, <folder>\ESLification\X.esp_FormIDMap.txt (the catalog map) and X.esp.json / .csv (the map
       document), and a project folder <folder>\ESLification\projects\X.esp_<yyyymmdd_hhmmss>\ (plan.json, verify.txt,
@@ -2871,7 +2872,7 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       the inventory of everything a run would write (would_write.txt, plan.json outside_files), nothing outside the
       project folder. `eslify run <plan dir> --out <folder>` runs the plan a dry run left, after plan-check (a plan
       made for another out folder is refused). --pex and --no-scripts are for the outside-files pass.
-  skqeedit eslify scan --data <Data> [--plugin X.esp] [--load-order <plugins.txt>] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
+  skqe-w eslify scan --data <Data> [--plugin X.esp] [--load-order <plugins.txt>] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
       Read-only. For every compaction map of the catalog (<Data>\ESLification\*_FormIDMap.txt, and the out folder's; the
       out folder's map wins for a plugin) or only --plugin's: does it fit the compacted plugin the out folder / Data holds?
       Fits: no moved old ID is an own record of it, and every moved new ID is. Not fitting maps are listed with the reason
@@ -2883,7 +2884,7 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       name and no new-named twin; config files with pairs still on old IDs. --out is an overlay (its plugins and maps count,
       its files win). --report: the same as tagged lines (MAP, PLUGIN, ANOMALOUS, CRITICAL, SCRIPT, FACEGEN, VOICE, CONFIG,
       NOTEFFECT, ABSENT, UNREADABLE, SUMMARY). Exit 0 always, 2 when it cannot run.
-  skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
+  skqe-w eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
       A patch installed later. Every master of the patch that has a catalog map in effect and on which the patch still has
       old IDs is applied in one run, in master order (apply-map per master from the JSON map document beside the catalog
       map when it holds the same renumbering, else the text map with the compacted plugin's own records, so overrides of
@@ -2895,7 +2896,7 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       byte-identical. --mod <folder>: the patch mod's own folder; its FaceGen, voice, config and script files for those
       masters' forms are renumbered too (the same pass as eslify run, with that folder as the source). --dry-run does
       everything but the commit.
-  skqeedit eslify verify <plan dir> --compacted <folder>
+  skqe-w eslify verify <plan dir> --compacted <folder>
       Read-only. First plan-check (below). Then the plugins of <folder> (made with compact-light --esl
       --dependents --out) against the originals the plan stamped in Data: a record twice is a failure; records the
       plan did not list byte-identical (header too); listed ones have the same header (flags, form version),
@@ -2907,11 +2908,11 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       plugin the plan stamped is accounted for: dependents that need no change (or are anomalous) must be
       byte-identical when present, a plugin in the folder the plan does not name fails, a Strings file must equal
       Data's. Writes <plan dir>\verify.txt; exit 0 passed, 2 failed.
-  skqeedit eslify plan-check <plan dir>
+  skqe-w eslify plan-check <plan dir>
       Read-only. Does the plan still describe Data? Every stamped plugin, the listing of Data's plugins (a plugin
       added since may name the target as a master), plugins.txt, patterns.json, this exe and the plan's own map
       files are checked against the plan; exit 0 yes, 2 with what changed. `eslify run` (phase 3) calls it first.
-  skqeedit eslify check-headers --data <Data> [--load-order <plugins.txt>] [--all-plugins] [--csv <file>]
+  skqe-w eslify check-headers --data <Data> [--load-order <plugins.txt>] [--all-plugins] [--csv <file>]
       Read-only. Every plugin whose HEDR is below 1.709 reads each object ID below 0x800 as a Skyrim.esm form, whatever
       index the FormID carries. Lists those plugins' FormID values (record FormIDs and decoded fields) that are below
       0x800 under an index other than Skyrim.esm's (another master, or the plugin itself), grouped per plugin with the
@@ -2919,7 +2920,7 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       record of its own at that ID (the value was meant for it and lands on Skyrim.esm). Else "reads as Skyrim.esm's
       TYPE EDID" when Skyrim.esm has that ID, or "points at nothing either way". With --load-order only the active
       plugins are checked (--all-plugins: every plugin of Data); with neither, every plugin. A plugin with no master is not checked. --csv: one row per value.
-  skqeedit apply-map also reads the catalog's own map text (<plugin>_FormIDMap.txt, with the !PLUGIN header lines
+  skqe-w apply-map also reads the catalog's own map text (<plugin>_FormIDMap.txt, with the !PLUGIN header lines
       and OLD|NEW rows): --map X.esp_FormIDMap.txt. Merge, version and rename maps are read, not applied.)");
 }
 
@@ -2929,7 +2930,7 @@ std::wstring ExeDir() {
     return fs::path(buf).parent_path().wstring();
 }
 
-// skqeedit rebuild: plugins from a database, smallest first, each compared with its original.
+// skqe-w rebuild: plugins from a database, smallest first, each compared with its original.
 int CmdRebuild(const std::vector<std::wstring>& args) {
     std::wstring db, patterns, outDir, csvPath;
     std::string only;
@@ -2953,7 +2954,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         }
     }
     if (db.empty() || outDir.empty()) {
-        fprintf(stderr, "usage: skqeedit rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N] [--csv out.csv] [--keep-all] [--no-compare]\n");
+        fprintf(stderr, "usage: skqe-w rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N] [--csv out.csv] [--keep-all] [--no-compare]\n");
         return 2;
     }
     if (patterns.empty()) patterns = ExeDir() + L"\\patterns.json";
@@ -3079,7 +3080,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::wstring cmd = argv[1];
     if (cmd == L"--version" || cmd == L"version") {
-        printf("skqeedit %s\n%s\n", SKQE_VERSION, skqe::nif::VersionLine().c_str());
+        printf("skqe-w %s\n%s\n", SKQE_VERSION, skqe::nif::VersionLine().c_str());
         return 0;
     }
     std::vector<std::wstring> args(argv + 2, argv + argc);
@@ -3089,7 +3090,7 @@ int wmain(int argc, wchar_t** argv) {
         jc.version = SKQE_VERSION;
         jc.commit = SKQE_GIT_COMMIT;
         wchar_t envRecords[32];
-        if (GetEnvironmentVariableW(L"SKQEEDIT_JOURNAL_RECORDS", envRecords, 32) && envRecords[0]) jc.recordLevelAbove = static_cast<size_t>(_wtoi64(envRecords));
+        if (skqe::edit::SkqeWEnv(L"SKQE_W_JOURNAL_RECORDS", envRecords, 32) && envRecords[0]) jc.recordLevelAbove = static_cast<size_t>(_wtoi64(envRecords));
         // A journal option is an option, not the value of a flag that takes any text (--author --no-journal).
         static const std::set<std::wstring> kTextFlags = {L"--value", L"--text", L"--author", L"--description", L"--name", L"--edid", L"--item", L"--raw", L"--condition", L"--master"};
         std::vector<std::wstring> rest;
@@ -3124,7 +3125,7 @@ int wmain(int argc, wchar_t** argv) {
         if (jc.enabled && jc.folder.empty() && cmd != L"log") {
             const std::wstring f = skqe::edit::JournalFolder();
             if (!f.empty() && skqe::edit::InGameFolder(f)) {
-                fprintf(stderr, "SKQEEDIT_JOURNAL: %s\n", skqe::edit::kGameFolderRefusal);
+                fprintf(stderr, "SKQE_W_JOURNAL: %s\n", skqe::edit::kGameFolderRefusal);
                 return 2;
             }
         }
@@ -3169,6 +3170,6 @@ int wmain(int argc, wchar_t** argv) {
     for (const std::string& op : skqe::edit::EditOpNames()) {
         if (cmd == Widen(op)) return CmdOneOp(cmd, args);
     }
-    fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());
+    fprintf(stderr, "unknown command: %ls (try: skqe-w help)\n", cmd.c_str());
     return 2;
 }

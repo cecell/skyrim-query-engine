@@ -441,7 +441,7 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
     const auto files = FilesNamedByIds(doc.plugin, doc.rows);
     if (!files.empty()) {
         Value fv = Value::Map();
-        fv.Set("note", Value::Str("files named by the old IDs (FaceGen, voice) or holding them (seq): rename or regenerate them; skqeedit "
+        fv.Set("note", Value::Str("files named by the old IDs (FaceGen, voice) or holding them (seq): rename or regenerate them; skqe-w "
                                   "does not. * stands for any voice type folder or text."));
         Value list = Value::List();
         for (const auto& f : files) {

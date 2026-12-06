@@ -2098,7 +2098,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         pex = FindPexExe(ctx.pexExe, ctx.exeDir);
         std::error_code e2;
         if (pex.empty()) {
-            if (!ctx.scanMode) return fail("pex.exe not found (give --pex, put it next to skqeedit.exe or on PATH), or run with --no-scripts");
+            if (!ctx.scanMode) return fail("pex.exe not found (give --pex, put it next to skqe-w.exe or on PATH), or run with --no-scripts");
             out->notes.push_back("scripts: not checked (pex.exe not found: give --pex, or --no-scripts)");
             scriptsOn = false;
         } else if (ctx.catalogMapPath.empty() || !fs::is_regular_file(LongPathOf(fs::path(ctx.catalogMapPath)), e2)) {

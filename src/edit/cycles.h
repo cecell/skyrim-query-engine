@@ -48,7 +48,7 @@ struct CycleKind {
     const char* family;   // the graph's name: an edge may lead to any record of the same family (the three leveled list
                           // types are one: the game's evaluator of a list recurses into an entry of any of them)
     const char* code;     // the structural finding code (check): an error, so check exits 1
-    const char* rule;     // the validation rule id (skqeedit rules, check --rule)
+    const char* rule;     // the validation rule id (skqe-w rules, check --rule)
     const char* field;    // where the edge is held: LVLO.reference, TPLT, WNAM, PNAM, NNAM
     const char* label;    // for the report's list of what could not be followed
     const char* what;     // plain English: what the graph is

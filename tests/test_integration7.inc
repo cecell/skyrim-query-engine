@@ -438,7 +438,7 @@ size_t SaveLeftovers(const std::filesystem::path& dir) {
     std::error_code ec;
     for (const auto& e : std::filesystem::recursive_directory_iterator(dir, ec)) {
         std::wstring f = e.path().filename().wstring();
-        if (f.find(L".skqeedit.tmp") != std::wstring::npos || f.find(L".skqeedit.bak") != std::wstring::npos || f.find(L".skqeedit-tmp") != std::wstring::npos) ++n;
+        if (f.find(L".skqe-w.tmp") != std::wstring::npos || f.find(L".skqe-w.bak") != std::wstring::npos || f.find(L".skqeedit-tmp") != std::wstring::npos) ++n;
     }
     return n;
 }

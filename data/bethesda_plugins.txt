@@ -1,5 +1,5 @@
 # The 80 Bethesda plugins: the 5 base masters and the Creation Club plugins (file names, lower case, one per line; '#' starts a comment).
-# `skqeedit profile` and `skqe bash-tags` never scan these as subjects (they stay usable as masters). See src/plugin_skip.h.
+# `skqe-w profile` and `skqe bash-tags` never scan these as subjects (they stay usable as masters). See src/plugin_skip.h.
 _resourcepack.esl
 ccafdsse001-dwesanctuary.esm
 ccasvsse001-almsivi.esm

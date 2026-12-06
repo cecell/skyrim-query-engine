@@ -170,7 +170,7 @@ bool EslMapToDocument(const EslMap& m, MapDocument* out, std::string* error) {
 
 std::string EslMapText(const MapDocument& doc, uint32_t ownIndex, const std::vector<std::pair<std::string, std::string>>* extraHeader) {
     char buf[64];
-    std::string s = "\xEF\xBB\xBF# ESLification FormID Map v1 (skqeedit)\r\n";
+    std::string s = "\xEF\xBB\xBF# ESLification FormID Map v1 (skqe-w)\r\n";
     s += "!PLUGIN=" + doc.plugin + "\r\n";
     snprintf(buf, sizeof buf, "!MASTERBYTE=%02X\r\n", ownIndex & 0xFF);
     s += buf;

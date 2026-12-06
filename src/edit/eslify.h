@@ -1,4 +1,4 @@
-// ESLification, plan and verify (skqeedit eslify): what a renumbering of one plugin (the target) has to touch in
+// ESLification, plan and verify (skqe-w eslify): what a renumbering of one plugin (the target) has to touch in
 // every plugin that depends on it, and the check that a compacted set of plugins did exactly that.
 //
 // Read only: nothing here writes a plugin. The numbering itself is compact-light's (ops.cpp); this file takes its map.

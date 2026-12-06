@@ -1,19 +1,24 @@
-# skqeedit reference (compact)
+# skqe-w reference (compact)
 
 A short reference for scripts and assistants. The long version for people is on the wiki: https://github.com/cecell/skyrim-query-engine/wiki/skqeedit-Overview
-This page has no per-field lists on purpose: **ask the tool** (`skqeedit describe`, below) what a field is,
+skqe-w was called skqeedit before. Its environment variables are `SKQE_W_<NAME>` (`SKQE_W_JOURNAL`, `SKQE_W_JOURNAL_RECORDS`, ...); the old
+names `SKQEEDIT_<NAME>` still work for at least one release, and the new name wins when both are set. The default journal folder is
+`%LOCALAPPDATA%\skqe-w\journal`; a journal kept under the old name (`%LOCALAPPDATA%\skqeedit\journal`) is read and kept in use while there
+is no new folder (nothing is moved: copy or move it yourself, or set `SKQE_W_JOURNAL`). Journals written under the old name read as they
+are; a journal group's tool-version key is now `skqe_w` (it was `skqeedit`), and nothing reads it. Rule IDs and the journal format did not change.
+This page has no per-field lists on purpose: **ask the tool** (`skqe-w describe`, below) what a field is,
 holds and takes.
 
 ## Running ops
 
 ```
-skqeedit <op> X.esp --key value ... (--out Y.esp | --dry-run) [--data <masters folder>] [--load-order plugins.txt]
-skqeedit apply X.esp --ops ops.json (--out Y.esp | --dry-run)      a JSON list of ops; the first failure saves nothing
-skqeedit ops                                                       every op with all its arguments
+skqe-w <op> X.esp --key value ... (--out Y.esp | --dry-run) [--data <masters folder>] [--load-order plugins.txt]
+skqe-w apply X.esp --ops ops.json (--out Y.esp | --dry-run)      a JSON list of ops; the first failure saves nothing
+skqe-w ops                                                       every op with all its arguments
 ```
 
 - `--key value` becomes the op's `"key": value`; values parse as JSON (numbers, lists, objects), else text.
-  Every op that `apply` accepts also works in this flag form (`skqeedit ops` lists them), the `vmad-*` ops and
+  Every op that `apply` accepts also works in this flag form (`skqe-w ops` lists them), the `vmad-*` ops and
   `add-condition` / `move-condition` included. A nested value (a condition, a property value, a position such as
   `{"after":"NEXT"}`) is JSON text after the flag, e.g. `--condition '{"type_flags":0,"comp_value":1,"func_idx":72}'`.
   `form`, `field`, `sig` and similar keys are always text. `--text T` gives a value that is text even if it
@@ -60,14 +65,14 @@ skqeedit ops                                                       every op with
 | `trim-navi` / `remove-navi` | `keep` | cut the plugin's NAVI to chosen info entries; remove it |
 | `move-record` | `form`, `before` / `after` / `to` | a record's place within its group |
 | `add-condition` / `move-condition` | `form`, `condition` | CTDA conditions, checked as the Creation Kit does |
-| `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
+| `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqe-w ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
 | `sort-masters` / `clean-masters` | | order masters by load order / drop unneeded ones (rules 1 to 3 and nvpp_route below, step 11) |
 | `restore` | `actions` | puts records and groups back as their bytes were (what `log --rollback-plan` writes; see the journal section) |
 | `set-header` | any of `author`, `description`, `version`, `esm`, `esl`, `nextObjectId` | the TES4 header |
 | `set-form-version` | `form`, `version` | a record's form version |
 | `refresh-header` / `rebuild-onam` | | record count, next object ID, ONAM |
-| `regenerate` | `what` (`world-bounds`, `cell-fields`, `info-chain`, `location-lists`, or `all`; a list or a comma string), `keep_rnam_ofst` (the old `drop_rnam_ofst: true` is accepted and does nothing; `false` is refused) | data the Creation Kit rewrites on every save: a world's NAM0 / NAM9 from its cells (masters' included), exterior and persistent cells' DATA 0x02 (overrides too) and, for the plugin's own new cells only, XCLW / LTMP / persistent XCLC, new-world defaults, every held world's RNAM and OFST dropped (the Creation Kit writes neither, whatever its settings; `keep_rnam_ofst` keeps them), and each topic's INFO order, PNAM chain and TIFC (a PNAM naming an INFO that is not in the chain yet, a later one, another topic's, a missing form or the INFO itself, puts the INFO first, like a PNAM of 0). A child world's bounds cover its own cells only. Masters needed for worlds and topics they own (`--data`; `needs_data` / `master_missing`). `skqeedit regenerate X.esp --what world-bounds,info-chain --data D --out Y.esp`. `location-lists` (also the op `regenerate-locations`): the lists as the Creation Kit writes them, LCID / ACID (Initially Disabled references without XESP, one entry per list entry), LCEP / ACEP (one {ref, parent, flags} entry per list entry of a reference with XESP, unused bytes zero), only the last XLRT of a reference counts and the earlier ones are removed from it, and a master's cell given a new location lists the cell's unoverridden master temporary references (and, for an exterior cell, the world's persistent references that lie in it) in LCSR. Refusals leave the plugin unchanged: `unnamed_form`, `split_info_group` (info-chain), `opaque_record`. `skqeedit regenerate-locations X.esp --data D --out Y.esp` works as a command too |
+| `regenerate` | `what` (`world-bounds`, `cell-fields`, `info-chain`, `location-lists`, or `all`; a list or a comma string), `keep_rnam_ofst` (the old `drop_rnam_ofst: true` is accepted and does nothing; `false` is refused) | data the Creation Kit rewrites on every save: a world's NAM0 / NAM9 from its cells (masters' included), exterior and persistent cells' DATA 0x02 (overrides too) and, for the plugin's own new cells only, XCLW / LTMP / persistent XCLC, new-world defaults, every held world's RNAM and OFST dropped (the Creation Kit writes neither, whatever its settings; `keep_rnam_ofst` keeps them), and each topic's INFO order, PNAM chain and TIFC (a PNAM naming an INFO that is not in the chain yet, a later one, another topic's, a missing form or the INFO itself, puts the INFO first, like a PNAM of 0). A child world's bounds cover its own cells only. Masters needed for worlds and topics they own (`--data`; `needs_data` / `master_missing`). `skqe-w regenerate X.esp --what world-bounds,info-chain --data D --out Y.esp`. `location-lists` (also the op `regenerate-locations`): the lists as the Creation Kit writes them, LCID / ACID (Initially Disabled references without XESP, one entry per list entry), LCEP / ACEP (one {ref, parent, flags} entry per list entry of a reference with XESP, unused bytes zero), only the last XLRT of a reference counts and the earlier ones are removed from it, and a master's cell given a new location lists the cell's unoverridden master temporary references (and, for an exterior cell, the world's persistent references that lie in it) in LCSR. Refusals leave the plugin unchanged: `unnamed_form`, `split_info_group` (info-chain), `opaque_record`. `skqe-w regenerate-locations X.esp --data D --out Y.esp` works as a command too |
 | `localize` / `delocalize` / `convert-text-utf8` | `localize`: `ids` (a `skqe dump-strings` .strings.json) | text into / out of string tables (with `ids`, each text takes its number from the file, shared by equal texts); text to UTF-8 |
 | `undelete-refs` / `clean-itm` / `clean` | | undelete and disable deleted references; drop identical-to-master records |
 | `upgrade-le` | | a Skyrim LE plugin to SE form |
@@ -79,7 +84,7 @@ bit 0x1 (Start Game Enabled), in file order; overrides of a master's quests are 
 0-byte file. The index is the plugin's own place in its master list, whatever its light flag; it does not copy the odd numbering the Creation Kit gave in a test session whose non-base master file was newer than the plugin's (see `seq.h`). `--out-dir` writes `<folder>\seq\<plugin without extension>.seq` (`Ambriel.esp` -> `seq\Ambriel.seq`); `--out` naming the plugin itself is refused. Never into a game Data folder (the same guard as every
 file); library: `src/edit/seq.h` (`SeqEntriesOf`, `SeqBytes`, `WriteSeqFile`, `SeqFileNameOf`).
 
-Every op that saves is journaled (`skqeedit log`, section "The operation journal"); the journal's rollback plan is made of
+Every op that saves is journaled (`skqe-w log`, section "The operation journal"); the journal's rollback plan is made of
 `restore` ops, which are not meant to be written by hand.
 
 Read-only commands: `describe`, `show` (bytes and offsets), `tree`, `check`, `list-dependents`, `selfcheck`,
@@ -322,8 +327,8 @@ on are errors.
 ## Finalize a cell: `finalize-navmesh`
 
 ```
-skqeedit finalize-navmesh --cell Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--plugin out.esp] [--split-tjunctions ask|yes|no] [--empty-navmeshes ask|delete|keep] [--clockwise report|rewind] [--grid ck|safe]
-skqeedit finalize-navmesh X.esp --cell .. --data .. --out Y.esp        on an existing plugin, like any op
+skqe-w finalize-navmesh --cell Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--plugin out.esp] [--split-tjunctions ask|yes|no] [--empty-navmeshes ask|delete|keep] [--clockwise report|rewind] [--grid ck|safe]
+skqe-w finalize-navmesh X.esp --cell .. --data .. --out Y.esp        on an existing plugin, like any op
 {"op":"finalize-navmesh","cell":"Skyrim.esm:008FAA","split-tjunctions":"ask","empty-navmeshes":"ask","clockwise":"report","grid":"ck","plan":false}
 ```
 
@@ -361,7 +366,7 @@ for each door link, clockwise triangles listed (`clockwise_triangles`; the Creat
 whose second part changes: 1 and 2 trade places, cleared when the low nibble is 0 or 1), leaving slot 2 and the other bits; the slots then no longer sit on
 their edges, which is why the default only lists them and warns),
 and its disconnected parts counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
-Creation Kit would make of each; skqeedit never splits them and ignores them in the ops (no refusal, no warning): section "Disconnected parts" below); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
+Creation Kit would make of each; skqe-w never splits them and ignores them in the ops (no refusal, no warning): section "Disconnected parts" below); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
 the island bounds of C and its neighbours (**for a cell whose navmeshes overlap the bounds are the box only, and only for the navmeshes the
 caller names** (`drop-navmesh` names the dropped one; see there): the other entries keep the bounds they had or have none, and a warning
 names each entry when the cell holds a navmesh with no entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` (and the `NVMI` entries the cell's navmeshes are compared with) comes from the plugin's own `NAVI`, else from the `NAVI` that wins among its masters (through their own), never from a plugin that is not a master although the finalize reads the wider load order for navmeshes and doors; it is copied, not recomputed (the paths through a navmesh the run deletes, `empty-navmeshes delete`, are re-routed: section "Road paths (NVPP)"), and no `NVSI`
@@ -412,10 +417,10 @@ with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guard
 ## Drop, undelete and delete a navmesh: `drop-navmesh`, `undelete-navmesh`, `delete-navmesh`
 
 ```
-skqeedit drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] [--door-markers fix|report] [--door-marker-ignore-box-over N] [--door-marker-collision auto|mesh|obnd] (--out-dir <folder> | --out <file>)
-skqeedit drop-navmesh Plugin.esm --navmesh .. --patch no --data .. --out Y.esm       the plugin that holds the navmesh is the document
-skqeedit undelete-navmesh --navmesh ..                                                   the same arguments
-skqeedit delete-navmesh Mine.esp --navmesh Mine.esp:000800 --data <Data> [--load-order ..] --out Y.esp
+skqe-w drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] [--door-markers fix|report] [--door-marker-ignore-box-over N] [--door-marker-collision auto|mesh|obnd] (--out-dir <folder> | --out <file>)
+skqe-w drop-navmesh Plugin.esm --navmesh .. --patch no --data .. --out Y.esm       the plugin that holds the navmesh is the document
+skqe-w undelete-navmesh --navmesh ..                                                   the same arguments
+skqe-w delete-navmesh Mine.esp --navmesh Mine.esp:000800 --data <Data> [--load-order ..] --out Y.esp
 {"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"pair"}
 ```
 
@@ -611,9 +616,9 @@ children with it. G must be in the same group (`not_same_group`). Nothing change
 (`bad_op`): it stays the first thing in the world's children, as the Creation Kit writes it. `position_was` / `position_now` count the records of the group,
 not the groups between them.
 
-**Disconnected parts: skqeedit never splits them.** A group of triangles of one navmesh that shares no edge (no two vertex indices) with the rest is a disconnected
+**Disconnected parts: skqe-w never splits them.** A group of triangles of one navmesh that shares no edge (no two vertex indices) with the rest is a disconnected
 part. When the Creation Kit saves a navmesh with several, and every edge of the navmesh is consistent, it splits them into separate navmeshes with new FormIDs.
-skqeedit does not do that split (there is no `split-disconnected-parts` op and no option for it in `finalize-navmesh`), and it **ignores multi-part navmeshes in
+skqe-w does not do that split (there is no `split-disconnected-parts` op and no option for it in `finalize-navmesh`), and it **ignores multi-part navmeshes in
 the ops, clean and dirty alike** (user decision: they exist in the wild with no known side effects, and the split happens only if someone later re-saves in the Creation Kit, so it is not a clear
 and present danger): `finalize-navmesh`, `drop-navmesh`, `undelete-navmesh` and `delete-navmesh` write every navmesh they write as it is, with no refusal and no warning about
 disconnected parts, for the navmesh being dropped and for every neighbour alike. (The earlier `clean_disconnected_parts` refusal and the multi-part warnings are gone.)
@@ -740,13 +745,13 @@ with two plugins of one file name, is ambiguous only when the bytes differ (a co
 leaves out (flag 0x08, a deleted or empty navmesh, a navmesh listed as deleted by a NAVI) is judged for nothing. A findings list is capped per
 rule and call, and the cap only limits what is listed: the counters in `counts.csv` and the closing row (`N more like these were not listed`, also for the mirrors with `--mirrors`) are exact. A navmesh flagged 0x80000000 is no partner of any overlap or open-edge test (035, 042 to 044).
 
-`skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]` runs these
+`skqe-w navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]` runs these
 rules over a whole load order given as a list of plugin paths (one per line, load order): the findings of the last plugin, of
 plugin N (0 is the first) or of every plugin, with every navmesh, cell and info entry taken from the winner in the whole list (only C-NAVM-034 and 036 look at the order of the files). `--mirrors` keeps a finding that is the same as an
 earlier one seen from the other triangle (C-NAVM-019 and 022 are found from both triangles); `--flip` judges the links of the mesh
 as a Creation Kit save leaves it after it turns every clockwise triangle over (first two vertices, slots and link bits trade places).
 
-`skqeedit navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]`
+`skqe-w navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]`
 writes tables for many plugins, each judged with its masters (searched in the `--data` folders, then the plugin's own folder) and
 counting only the records the plugin holds itself:
 
@@ -770,7 +775,7 @@ counting only the records the plugin holds itself:
 
 ## Mod profile and bash tags: `profile`
 
-`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--pending-mb N] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
+`skqe-w profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--pending-mb N] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
 is read only (it never writes a plugin or a Data folder). Per plugin it answers, from the records:
 
 1. New records (a FormID that names the plugin itself) against overrides, per record type; how many new records are placed references
@@ -887,7 +892,7 @@ Changes no tag covers: a changed path is covered when some rule of the record ty
 below it, or the whole subrecord. `plugins.csv` gives, per plugin, the overrides with at least one uncovered change and those whose
 changes are all uncovered; `uncovered.csv` gives each (type, field) with its record count and an example (record, old, new).
 
-Library (linked by skqe and skqeedit, `src/profile.h`): load the table once with `bashtags::Table::LoadData` (or `LoadAnalyzerData` for the analyzer's rules,
+Library (linked by skqe and skqe-w, `src/profile.h`): load the table once with `bashtags::Table::LoadData` (or `LoadAnalyzerData` for the analyzer's rules,
 `LoadFile`), then
 `Options o; o.dataDirs = {Data}; o.tags = &table; o.loadOrder = LoadOrder(...); o.evidencePerTag = N; Profiler(catalog, o).Run(path, &profile, &err)` (`LoadOrder` is
 `skqe::LoadOrder`, db_build.h: without it the masters' list order picks the copy a plugin overrides, and no FormID is checked against the loaded plugins).
@@ -897,7 +902,7 @@ its record count and evidence (record, field, what, old, new); `BashTagsCsvHeade
 
 ### Bashed patch: `bashed-patch compare`
 
-`skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]`
+`skqe-w bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]`
 is read only. It predicts what a Wrye Bash bashed patch holds from the load order and the bash tags applied to each plugin, then compares the prediction with the real patch record by record
 and field by field. `config.json`: `loadOrder` (the active plugins, in order, the patch not included), `allOrder` (every plugin the load order file lists, active or not: the order the sources are
 read in), `tags` (per plugin: the applied tags), `importers` (per importer, `sources`: the plugins the importer was given; an importer without a list takes every plugin carrying one of its tags),
@@ -921,7 +926,7 @@ Read only. For every override record of a patch-like plugin, per field, what the
 database and, with `--csv-dir`, to summary CSVs.
 
 ```
-skqeedit patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
+skqe-w patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
                          [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]
 ```
 
@@ -1011,8 +1016,8 @@ its rows again and keeps its plugin row with status `error`; the CSVs use only p
 ## The operation journal: `log`
 
 ```
-skqeedit log [filters] [--json | --csv | --entries | --raw | --rollback-plan [--out F [--overwrite]] [--force]]
-skqeedit <any command that saves> ... [--journal <folder>] [--no-journal] [--journal-records N]
+skqe-w log [filters] [--json | --csv | --entries | --raw | --rollback-plan [--out F [--overwrite]] [--force]]
+skqe-w <any command that saves> ... [--journal <folder>] [--no-journal] [--journal-records N]
 ```
 
 Every op that changed a saved plugin is journaled, once the save that holds it has succeeded. A successful dry run writes
@@ -1026,7 +1031,7 @@ with fewer entries than it names, **torn**: it is listed as such (`[TORN]`, `"to
 A journal that cannot be written is a warning in the result (`journal_warning`, naming the op ids that are not in it; the plugin is
 saved all the same), never silent and never a failed save. `--journal` inside a game's Data folder is refused, as every file written.
 
-Where: JSON Lines, one file per month (UTC), `journal-YYYY-MM.jsonl`, in `%LOCALAPPDATA%\skqeedit\journal`; `SKQEEDIT_JOURNAL`
+Where: JSON Lines, one file per month (UTC), `journal-YYYY-MM.jsonl`, in `%LOCALAPPDATA%\skqe-w\journal` (`%LOCALAPPDATA%\skqeedit\journal` while only that exists); `SKQE_W_JOURNAL` (old name `SKQEEDIT_JOURNAL`)
 or `--journal <folder>` name another (the option wins); `--no-journal` writes nothing for that call. `--journal` and
 `--no-journal` are options, not values: `new-plugin X.esp --author --no-journal` has the author `--no-journal`.
 
@@ -1038,7 +1043,7 @@ that was journaled by an earlier save is itself journaled as an op `undo` / `red
 folder, then are written naming the file written there). Not journaled: commands that write no edited plugin (`rebuild`,
 `generate-seq`, `bashed-patch`, reports).
 
-A group's header line (`"line":"op"`): `op_id`, `batch`, `seq` (the op's place in its call), `time` (UTC, ms), `skqeedit`
+A group's header line (`"line":"op"`): `op_id`, `batch`, `seq` (the op's place in its call), `time` (UTC, ms), `skqe-w`
 and `commit`, `how` (`apply`, `flag`, `new-plugin`, `check --fix`, `edit menu`, `eslify run`, `eslify patch`), `op_name`, `op`
 (exactly as given; a restore op's bytes are in the entries), `plugin`, `input` and `input_sha256` (the plugin the call started from),
 `output`, `output_name` and `output_sha256` (the file written; in a batch every op carries the batch's input and output), `status`
@@ -1069,7 +1074,7 @@ of <op>"). A record that only came or went with its group is `asked` when the op
 reason says it (`set CTDA.run_on` away from Reference: the cleared reference and the parameter-3 index). The order is the
 tree's, not the order the op wrote.
 
-**Big ops.** An op that changes more records than the setting (2000; `--journal-records N`, `SKQEEDIT_JOURNAL_RECORDS`) is
+**Big ops.** An op that changes more records than the setting (2000; `--journal-records N`, `SKQE_W_JOURNAL_RECORDS`) is
 journaled at record level, `"mode":"records"`: one `record` entry per changed record (form, type, editor ID, `subs` = the
 signatures that changed, `header` = which header fields, `cause`), the records of added and removed groups likewise, no decoded
 values and no bytes; and the journal keeps a compressed snapshot of the file as it was before the op,
@@ -1094,7 +1099,7 @@ when refused; the target's own refusal is.
 
 ```
 {"line":"op","op_id":"o20261204T101500-4120-1-a3f9","status":"refused","batch":"b20261204T101500-4120-77c1","seq":3,"batch_size":5,
- "time":"2026-12-04T10:15:00.412Z","skqeedit":"0.97","commit":"72cae4e","how":"apply","dry_run":true,"op_name":"set","op":{"op":"set",...},
+ "time":"2026-12-04T10:15:00.412Z","skqe-w":"0.97","commit":"72cae4e","how":"apply","dry_run":true,"op_name":"set","op":{"op":"set",...},
  "code":"bad_value","message":"...","plugin":"X.esp","input":"C:\mods\X.esp","input_sha256":"...",
  "not_saved":[{"op":"set",...},{"op":"set",...}],"entries":0,"asked":0,"ripple":0,"warnings":[]}
 {"line":"end","op_id":"o20261204T101500-4120-1-a3f9","entries":0}
@@ -1126,7 +1131,7 @@ was not saved), in `--json` (their header, `status` on every group, `saved` for 
 `--rollback-plan` ignores refused groups (they changed nothing; a note on stderr counts them, and when only refused groups were
 selected it says so and writes no plan, exit 1). `--last N` counts them before they are left out. It writes an `apply` ops file that restores the before state of the selected ops (whole groups, last first):
 one `restore` op per journaled op, with a `note` that names the op and the SHA-256 the file held after it. It is never
-applied automatically; read it, then `skqeedit apply <the output> --ops plan.json --out <restored>`. It is made only when:
+applied automatically; read it, then `skqe-w apply <the output> --ops plan.json --out <restored>`. It is made only when:
 the output file on disk has the SHA-256 the last selected op left; the selected ops are the latest ops of that file in the
 journal and no other op of it lies between them; none is torn; they wrote one file. `--force` makes each of these a warning
 (and puts `"force":true` in the ops). The plan carries the checks to run time: the first `restore` has `expect_sha256` (the
@@ -1178,7 +1183,7 @@ whole bytes of every changed record (below the record-level threshold), so an op
 | `master_missing` / `master_in_use` / `master_order` | master list problems |
 | `bad_header` | the TES4 header is damaged |
 
-`skqeedit ops` describes every op's own refusals.
+`skqe-w ops` describes every op's own refusals.
 
 ## Persistence: `why`, the questions and the check rules
 
@@ -1196,7 +1201,7 @@ large references, a navmesh's ONAM and a form pointing at itself are not reasons
 `persistence_reasons.csv` next to the exe (ids P-001 to P-062).
 
 ```
-skqeedit why X.esp --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]
+skqe-w why X.esp --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]
 ```
 
 Read-only. Text: the reference, its base, persistent or temporary, what was searched, then each reason: its short
@@ -1249,7 +1254,7 @@ gets "none" (the game makes every temporary reference of a non-master plugin per
   override first; `needs_data` without the masters' files). A link to a persistent reference, or one that is no
   reason, asks nothing.
 
-**Check rules** (`skqeedit check`, validation rows with `status` `code`, ids from `persistence_reasons.csv`):
+**Check rules** (`skqe-w check`, validation rows with `status` `code`, ids from `persistence_reasons.csv`):
 a temporary reference with a reason gives one finding per reason (code = the reason id, severity from the rule row,
 the message its short reason); its own references and its masters' that it points at are judged, and an override it
 made temporary is judged with its masters' referrers. `P-090` (warning): a persistent exterior reference whose grid
@@ -1270,7 +1275,7 @@ well under a second).
   does: codes `LEVELED_CYCLE`, `TEMPLATE_CYCLE`, `WORLD_PARENT_CYCLE`, `LOCATION_PARENT_CYCLE`, `PERK_CHAIN_CYCLE`; so
   `check` exits 1 without `--strict`. Each finding names its rule (`rule` in `--json`): `X-LVLI-CYCLE`, `X-LVLN-CYCLE`,
   `X-LVSP-CYCLE`, `X-NPC_-TPLT-CYCLE`, `X-WRLD-WNAM-CYCLE`, `X-LCTN-PNAM-CYCLE`, `X-PERK-NNAM-CYCLE` (listed by
-  `skqeedit rules`; `--rule` limits the cycle checks to the rules named). A leveled-list cycle the game can't avoid (chance
+  `skqe-w rules`; `--rule` limits the cycle checks to the rules named). A leveled-list cycle the game can't avoid (chance
   none 0, from `LVLD` or a readable `LVLG` global; and every list in it uses all its entries, `LVLF` exactly 0x04, or has
   only entries that lead back into it) is described as a crash; any other is still an error, described as not a certain
   crash; a spell list says no crash was found in the game code and the list can never resolve. An entry
@@ -1289,8 +1294,8 @@ well under a second).
 ## Ask the tool: `describe`
 
 ```
-skqeedit describe X.esp --form F [--field SPIT.cast_type] [--json] [--full] [--data <masters folder>]
-skqeedit describe --type NPC_ --field ACBS.flags [--json]        from the catalogue and lookup tables alone
+skqe-w describe X.esp --form F [--field SPIT.cast_type] [--json] [--full] [--data <masters folder>]
+skqe-w describe --type NPC_ --field ACBS.flags [--json]        from the catalogue and lookup tables alone
 ```
 
 For each value (all of a record's, a subrecord's with `--field SPIT`, or one): `field` (the path `set` takes),
@@ -1299,13 +1304,13 @@ For each value (all of a record's, a subrecord's with `--field SPIT`, or one): `
 Read-only. Example:
 
 ```
-$ skqeedit describe Skyrim.esm --form Skyrim.esm:1076ED --field DATA.casting_type --json
+$ skqe-w describe Skyrim.esm --form Skyrim.esm:1076ED --field DATA.casting_type --json
 {"ok":true,"form":"Skyrim.esm:1076ED","type":"MGEF","edid":"MGR21RestorationEffect","leaves":[
  {"field":"DATA.casting_type","kind":"enum","type":"int32","value":1,"label":"Fire and Forget",
   "range":["-2147483648","2147483647"],"from":"mgef_data_casting_type",
   "options":[[0,"Constant Effect"],[1,"Fire and Forget"],[2,"Concentration"]]}]}
 
-$ skqeedit set Skyrim.esm --form Skyrim.esm:1076ED --field DATA.casting_type --value '"Concentration"' --out Y.esp
+$ skqe-w set Skyrim.esm --form Skyrim.esm:1076ED --field DATA.casting_type --value '"Concentration"' --out Y.esp
 ```
 
 Read-only values say why: a list's count (`KSIZ` follows `KWDA`), a count kept in another value, a computed value,
@@ -1314,7 +1319,7 @@ a marker, a layout the catalogue has in question. Use `set` with `raw` or `force
 ## The edit menu: `edit`
 
 ```
-skqeedit edit X.esp --form F [--data <folder>] [--load-order plugins.txt] [--db x.db].. [--overwrite] [--ascii] [--no-color]
+skqe-w edit X.esp --form F [--data <folder>] [--load-order plugins.txt] [--db x.db].. [--overwrite] [--ascii] [--no-color]
 ```
 
 A terminal menu over one record, for people. Its values are `describe`'s, numbered 1..N and grouped by subrecord.
@@ -1329,8 +1334,8 @@ silently (a dim line) from then on.
 | `/save <file>` | writes the plugin; refused in the game's folder (the one with SkyrimSE.exe) or below it, in the `--data` folder, onto the input unless `--overwrite`, onto another hard link of the input; a failed save keeps the session |
 | `/undo`, `/diff` | take back the last change; the changes so far |
 | `/check` | `check` on the plugin in memory |
-| `/ops [file]` | the op list that reproduces the session (`skqeedit apply X.esp --ops file --out Y.esp`); the same folder rules as `/save` |
-| `/find <question>` | `skqe dbq "<question>" --json` (skqe.exe beside skqeedit.exe; `--db` passed on), its rows numbered; a number opens the row's record in the plugin the row names (another plugin: a new menu), never a guess |
+| `/ops [file]` | the op list that reproduces the session (`skqe-w apply X.esp --ops file --out Y.esp`); the same folder rules as `/save` |
+| `/find <question>` | `skqe dbq "<question>" --json` (skqe.exe beside skqe-w.exe; `--db` passed on), its rows numbered; a number opens the row's record in the plugin the row names (another plugin: a new menu), never a guess |
 | `/prompts [reset [kind]]` | the questions and their kept answers; reset |
 | `/clear`, `/help`, `/exit` | `/exit` asks once when changes are not saved |
 
@@ -1344,15 +1349,15 @@ or quit; anything else is an error, on stderr.
 ## ESLification plan, verify and run: `eslify`
 
 ```
-skqeedit eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
-skqeedit eslify verify <plan dir> --compacted <folder>
-skqeedit eslify plan-check <plan dir>
-skqeedit eslify run    --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
-skqeedit eslify rollback <project folder>
-skqeedit eslify finish   <project folder>
-skqeedit eslify run    <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
-skqeedit eslify scan   --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
-skqeedit eslify patch  --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>] [--master <name>]
+skqe-w eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
+skqe-w eslify verify <plan dir> --compacted <folder>
+skqe-w eslify plan-check <plan dir>
+skqe-w eslify run    --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
+skqe-w eslify rollback <project folder>
+skqe-w eslify finish   <project folder>
+skqe-w eslify run    <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+skqe-w eslify scan   --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
+skqe-w eslify patch  --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>] [--master <name>]
 ```
 
 `plan` is read only on Data (it refuses to write into a game Data folder). It decides whether the plugin can be
@@ -1423,7 +1428,7 @@ path is resolved past junctions and links and refused when it lies inside `--dat
 junction in the out folder that leads into Data is refused). One run at a time per out folder: `<out>\ESLification\run.lock`
 is held open with no sharing for the whole run and goes away with it (a file left by a dead process is no lock; a second
 run says `another eslify run is using ...` only when the file is held open; any other failure gives the Windows error text and the path). A project whose `out_manifest.json` says `"state": "committing"` (a run that
-died while it wrote) refuses the next run and says how to recover: `skqeedit eslify rollback <project>` finishes the undo from the manifest (a replaced file is put back from `backup\` only if a backup exists, else the file there must already match `replaced_sha256`; a new file is removed; `.skqe-part` leftovers are deleted) and marks it `rolled_back`; `skqeedit eslify finish <project>` checks that every listed file is in place with its SHA-256 and marks it `done` (for a run whose last manifest write failed).
+died while it wrote) refuses the next run and says how to recover: `skqe-w eslify rollback <project>` finishes the undo from the manifest (a replaced file is put back from `backup\` only if a backup exists, else the file there must already match `replaced_sha256`; a new file is removed; `.skqe-part` leftovers are deleted) and marks it `rolled_back`; `skqe-w eslify finish <project>` checks that every listed file is in place with its SHA-256 and marks it `done` (for a run whose last manifest write failed).
 
 With `--data` and `--plugin` the plan is made first (as `eslify plan`, with the out folder as `--overlay`: an earlier
 run's output wins over Data's copy, so a dependent of two compacted plugins, compacted one after the other, ends with
@@ -1482,13 +1487,13 @@ belong to the outside-files pass. Exit 0 done, 2 refused or failed.
 Files that name the compacted plugin's records are renumbered into the out folder with the plugins, at their Data-relative
 paths; each is read from the out folder first (an earlier run's output wins), then the loose file in Data, then the archive
 the game loads last. Kinds in the manifest: `script` (compiled scripts patched by pex.exe: `--pex <exe>`, else pex.exe next
-to skqeedit.exe, else on PATH; `--no-scripts` skips them), `config` (runtime config files that hold plugin + FormID pairs,
-found with `eslify_config_formats.txt` next to skqeedit.exe or the built-in formats), `ledger` (`ESLification\X_config_ledger.txt`,
+to skqe-w.exe, else on PATH; `--no-scripts` skips them), `config` (runtime config files that hold plugin + FormID pairs,
+found with `eslify_config_formats.txt` next to skqe-w.exe or the built-in formats), `ledger` (`ESLification\X_config_ledger.txt`,
 the record of the configs written: file, SHA-256 of the map's id pairs, SHA-256 of the input, SHA-256 of the output), `facegen` (FaceGeom meshes and tints of
 moved NPCs, renamed to the new ID, the mesh's tint path rewritten), `voice` (voice files of moved INFO records, renamed),
 and `seq` (the target's `seq\<plugin without extension>.seq`, made from the RENUMBERED target with the same generator as `generate-seq`: written when the target has start-game quests; when it has none and an old file exists in out, Data or an archive, nothing is written and a note says the old file lists quests that no longer need it. An old file is compared through the map and every difference is a warning. The re-read after the commit checks the file equals `SeqBytes` of the written plugin. `eslify patch` does not rewrite the master or the patch's own quests, so it makes no seq file. A seq file of a rewritten dependent that has an entry starting with the target's index in that dependent gets a note: it is not regenerated).
 
-Note on user formats: a `regex` line in `eslify_config_formats.txt` is run by `std::regex` (ECMAScript), which matches recursively. On a large config file a pattern with alternation or nested repeats (for example `(a|b)*`) can overflow the stack and end skqeedit. Keep user regexes simple and anchored on literal text.
+Note on user formats: a `regex` line in `eslify_config_formats.txt` is run by `std::regex` (ECMAScript), which matches recursively. On a large config file a pattern with alternation or nested repeats (for example `(a|b)*`) can overflow the stack and end skqe-w. Keep user regexes simple and anchored on literal text.
 
 A config copy in the out folder that the ledger lists (found by its file and output SHA-256, whatever map made it) is never
 renumbered itself: with the same id pairs it is left as it is (when the original it was made from is unchanged; if the original
@@ -1520,7 +1525,7 @@ dependent overriding an unchanged record of the target is read as injecting it (
 ### `eslify scan`
 
 ```
-skqeedit eslify scan --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
+skqe-w eslify scan --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
 ```
 
 Read only; exit 0 always, 2 when it cannot run. What still uses the old IDs of the compacted plugins in the catalog. The maps are
@@ -1542,7 +1547,7 @@ The summary line is `N eslification(s) in effect, M with something to change, K 
 ### `eslify patch`
 
 ```
-skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
+skqe-w eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
 ```
 
 A patch installed after its masters were compacted. The patch is read from the out folder first, then Data (or the file given as a
@@ -1567,7 +1572,7 @@ form, so staged paths past 260 characters work.
 
 ## String tables: `strings decompile` / `strings compile`
 
-`skqeedit strings decompile <input> --out <file.json> [--language english] [--overwrite]` writes the string tables of a
+`skqe-w strings decompile <input> --out <file.json> [--language english] [--overwrite]` writes the string tables of a
 plugin (.esm / .esp / .esl) or one table file (.STRINGS / .DLSTRINGS / .ILSTRINGS) as JSON. A plugin's tables are found as
 the game finds them: loose `Strings\<name>_<language>.<EXT>` beside the plugin, then `<name>.bsa`, then
 `Skyrim - Interface.bsa`; the first place that has a table wins, whole. The document is
@@ -1579,7 +1584,7 @@ came from (`file`, or `archive|member`); `notes` holds, per table, `damage` (ent
 A table file's language is taken from its name (`<base>_<language>.<EXT>`) unless `--language` is given; its `plugin` is
 null.
 
-`skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]` writes
+`skqe-w strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]` writes
 `<folder>\Strings\<base>_<language>.<EXT>` for each table present, through the same writer the localize ops use (directory
 sorted by ID, one copy of each text), so files written by that writer round-trip byte-identical; a file written by another
 tool reads back to the same texts but may differ in entry order or shared texts. `<base>` is `plugin` without its
@@ -1590,7 +1595,7 @@ Never into the game's folder or a game Data folder. Library: `src/edit/strings_j
 
 ## Meshes: `nif inspect`
 
-`skqeedit nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <Data>]`
+`skqe-w nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <Data>]`
 prints the NIF library's JSON for one Skyrim LE or SE mesh (default sections: header, bounds, textures). `<mesh>`
 is a file, a path under the Data folder (the loose file, else the first archive there that holds it) or
 `<archive>.bsa:<path>`. Read-only. The file it read is printed on stderr (`source: ...`). A name that could mean
@@ -1598,15 +1603,15 @@ two files is refused (exit 1, the choices listed): a relative file under both th
 entry held by several archives; name one (`archive.bsa:path`) or give `--game-winner` (the archive the game loads
 last: its own archives, then plugin archives in load order from the masters, Skyrim.ccc and `--load-order`). A
 mesh over 64 MiB is refused. Exit 0 printed, 1 the mesh was refused (not found, ambiguous, unreadable, damaged, not
-Skyrim LE/SE, or this build has no NIF support), 2 usage. `skqeedit nif version` and `skqeedit --version` name the library
+Skyrim LE/SE, or this build has no NIF support), 2 usage. `skqe-w nif version` and `skqe-w --version` name the library
 (`nif-ffi 1.5.0 (<commit>)`) or say "NIF support not built". Bounds are raw floats in the mesh's own space with
 the root node's own transform excluded (`aabb`), the variant with it (`aabb_root_transform_applied`) and the one
 without hidden shapes (`aabb_visible_only`); no rounding. The library is built from a pinned source checkout
 (`SKQE_NIF_FFI_DIR`, `SKQE_NIF=AUTO|ON|OFF`); a build without it works and skips every NIF feature and test (a
 failure when `SKQE_NIF=ON` or `SKQE_REQUIRE_NIF=1`).
 
-Test-only fault hooks: `SKQEEDIT_ESLIFY_FAIL_MOVE=<n>` (the n-th move of a commit fails) and `SKQEEDIT_ESLIFY_PATCH_CORRUPT=1` are compiled into every build, because the tests run the release skqeedit.exe; they do nothing unless `SKQEEDIT_TEST_HOOKS` is exactly `1`, and their value must be 1 to 9 digits and nothing else.
+Test-only fault hooks: `SKQE_W_ESLIFY_FAIL_MOVE=<n>` (the n-th move of a commit fails) and `SKQE_W_ESLIFY_PATCH_CORRUPT=1` are compiled into every build, because the tests run the release skqe-w.exe; they do nothing unless `SKQE_W_TEST_HOOKS` is exactly `1`, and their value must be 1 to 9 digits and nothing else.
 An option whose value starts with `--` (`--out --dry-run`) is refused as missing its value. `eslify run <plan dir> --replace-catalog-map` is refused (plan again with it). Plugin names in plan.json must be plain file names. The plan stamps the catalog map and map document in the out folder (present or absent); one placed or changed after the plan refuses the run.
 
 Which copy of a compacted master counts (scan and patch): the game loads Data's copy, so that is the one checked; the out folder's copy is what a run wrote there, to be deployed. When both exist and differ, Data's must fit the map, else the state is `out copy not deployed / overridden in Data` (the out copy fits but Data's does not). A copy that is not the file the JSON map document records (size, CRC32) is accepted only when the records at the new IDs have the listed types and EDIDs, else `replaced since eslification`. A copy where some of the map's old IDs are still its records and some are not is `partly renumbered`; `uncompacted` means every moved old ID is its record. `eslify patch` refuses the three states above (exit 2) and `eslify scan` lists them under "Not in effect". `eslify patch --master <name>` patches one master at a time (for a config or script that names two compacted masters; the second run reads the first's result from the out folder).
-Test hooks also include `SKQEEDIT_ESLIFY_PATCH_TOUCH=1` (the patch file changes between reading and the commit). A plugin path of 260 characters or more is opened through the extended-length form (a leading backslash-backslash-question-backslash).
+Test hooks also include `SKQE_W_ESLIFY_PATCH_TOUCH=1` (the patch file changes between reading and the commit). A plugin path of 260 characters or more is opened through the extended-length form (a leading backslash-backslash-question-backslash).

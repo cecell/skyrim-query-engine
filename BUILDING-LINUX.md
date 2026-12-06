@@ -1,7 +1,7 @@
 # Building skqe on Linux
 
 skqe (the library and the `skqe` command) builds on Linux with GCC 13+ or Clang. The
-plugin writer (skqeedit), its tests, the query panel and the GUI are Windows-only for now.
+plugin writer (skqe-w), its tests, the query panel and the GUI are Windows-only for now.
 
 Tested on Ubuntu 24.04 (also under WSL 2): GCC 13.3, CMake 3.28, Ninja 1.11.
 
@@ -33,7 +33,7 @@ the Recycle Bin's size limits) print `skipped: <test>: <reason>` and do not coun
 
 | Option | Linux default | Notes |
 |---|---|---|
-| `SKQE_EDIT` | `OFF` | skqeedit and its tests: not ported yet. |
+| `SKQE_EDIT` | `OFF` | skqe-w and its tests: not ported yet. |
 | `SKQE_MIMALLOC` | `AUTO` | As on Windows. |
 | `SKQE_FUZZ` | — | MSVC only (refused elsewhere). |
 | `SKQE_STATIC_LIBSTDCXX` | `OFF` | Links libstdc++ and libgcc in (release builds): the binary then needs only glibc. |

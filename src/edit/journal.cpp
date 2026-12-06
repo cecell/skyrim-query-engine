@@ -15,6 +15,7 @@
 #include <unordered_set>
 
 #include "edit/counts.h"
+#include "edit/env_names.h"
 #include "edit/eslify.h"
 #include "edit/field_model.h"
 #include "edit/record_body.h"
@@ -220,10 +221,18 @@ std::wstring JournalFolder() {
     const JournalSettings& s = JournalConfig();
     if (!s.folder.empty()) return s.folder;
     wchar_t buf[2048];
-    DWORD n = GetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", buf, 2048);
+    DWORD n = SkqeWEnv(L"SKQE_W_JOURNAL", buf, 2048);
     if (n && n < 2048) return buf;
     n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 2048);
-    if (n && n < 2048) return (std::filesystem::path(buf) / L"skqeedit" / L"journal").wstring();
+    if (n && n < 2048) {
+        // %LOCALAPPDATA%\skqe-w\journal; a journal kept under the old name (skqeedit\journal) is used as it is while there is no new folder:
+        // the user's data is never moved.
+        const std::filesystem::path base(buf);
+        std::error_code ec;
+        const std::filesystem::path fresh = base / L"skqe-w" / L"journal", old = base / L"skqeedit" / L"journal";
+        if (!std::filesystem::exists(fresh, ec) && std::filesystem::exists(old, ec)) return old.wstring();
+        return fresh.wstring();
+    }
     return {};
 }
 
@@ -1218,7 +1227,7 @@ std::vector<JournalGroup> BuildJournalGroups(const Editor& ed, const JournalSave
         h.Set("batch", Value::Str(JournalBatchId()));
         h.Set("seq", Value::Int(static_cast<int64_t>(++seq)));
         h.Set("time", Value::Str(IsoUtcNow(false)));
-        h.Set("skqeedit", Value::Str(cfg.version));
+        h.Set("skqe_w", Value::Str(cfg.version));
         h.Set("commit", Value::Str(cfg.commit));
         h.Set("how", Value::Str(info.how));
         const Value* name = cap->op.Find("op");
@@ -1296,7 +1305,7 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
         return why + "; not in the journal: op " + ids;
     };
     const std::wstring folder = JournalFolder();
-    if (folder.empty()) return notWritten(0, "the journal was not written: no journal folder (give --journal, or set SKQEEDIT_JOURNAL or LOCALAPPDATA)");
+    if (folder.empty()) return notWritten(0, "the journal was not written: no journal folder (give --journal, or set SKQE_W_JOURNAL or LOCALAPPDATA)");
     if (InGameFolder(folder)) return notWritten(0, std::string("the journal was not written: ") + kGameFolderRefusal);
     if (!MakeFolder(folder)) return notWritten(0, "the journal was not written: cannot make the folder " + Utf8Of(folder));
     // One lock for the folder: a group is appended whole, never between the lines of another's.
@@ -1403,7 +1412,7 @@ std::string JournalRefused(const JournalRefusal& r) {
         h.Set("seq", Value::Int(static_cast<int64_t>(r.seq ? r.seq : 1)));
         if (r.batchSize) h.Set("batch_size", Value::Int(static_cast<int64_t>(r.batchSize)));
         h.Set("time", Value::Str(IsoUtcNow(false)));
-        h.Set("skqeedit", Value::Str(cfg.version));
+        h.Set("skqe_w", Value::Str(cfg.version));
         h.Set("commit", Value::Str(cfg.commit));
         h.Set("how", Value::Str(r.how));
         if (r.dryRun) h.Set("dry_run", Value::Bool(true));

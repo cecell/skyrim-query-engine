@@ -595,7 +595,7 @@ void TestJournalStrings() {
 
 void RunJournalTests() {
     // No test writes into a user's journal: the environment names no folder.
-    SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", nullptr);
+    SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
     TestJournalRipple();
     TestJournalCountSync();
     TestJournalAddDelete();

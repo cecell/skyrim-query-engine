@@ -1,4 +1,4 @@
-// A master cache shared by the worker threads of a scan (`skqeedit profile`, `skqe bash-tags`): each master plugin is opened and
+// A master cache shared by the worker threads of a scan (`skqe-w profile`, `skqe bash-tags`): each master plugin is opened and
 // indexed once and every thread reads the same immutable Plugin (all of Plugin's const members are read only, so concurrent reads
 // are safe). Without it every thread's Profiler opened its own copy of Skyrim.esm and the other big masters: 16 threads held 16
 // copies of each index and string table.

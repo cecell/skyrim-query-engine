@@ -1,4 +1,4 @@
-// skqeedit strings decompile / compile (src/edit/strings_json.h), included from test_edit.cpp.
+// skqe-w strings decompile / compile (src/edit/strings_json.h), included from test_edit.cpp.
 
 std::string StringsReadText(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);

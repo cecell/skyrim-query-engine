@@ -1,7 +1,7 @@
-// skqeedit strings ...: localized string tables to an editable JSON file and back (included by skqeedit.cpp).
+// skqe-w strings ...: localized string tables to an editable JSON file and back (included by skqeedit.cpp).
 // The work is in src/edit/strings_json.h.
 
-// skqeedit strings decompile <input> --out <file.json> [--language english] [--overwrite]
+// skqe-w strings decompile <input> --out <file.json> [--language english] [--overwrite]
 int CmdStringsDecompile(const std::vector<std::wstring>& args) {
     std::wstring input, out;
     std::string language;
@@ -20,7 +20,7 @@ int CmdStringsDecompile(const std::vector<std::wstring>& args) {
         }
     }
     if (input.empty() || out.empty()) {
-        fprintf(stderr, "usage: skqeedit strings decompile <plugin or .STRINGS/.DLSTRINGS/.ILSTRINGS file> --out <file.json> [--language english] [--overwrite]\n");
+        fprintf(stderr, "usage: skqe-w strings decompile <plugin or .STRINGS/.DLSTRINGS/.ILSTRINGS file> --out <file.json> [--language english] [--overwrite]\n");
         return 2;
     }
     if (!GuardedOutput("strings decompile --out", out)) return 2;
@@ -38,7 +38,7 @@ int CmdStringsDecompile(const std::vector<std::wstring>& args) {
     return 0;
 }
 
-// skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]
+// skqe-w strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]
 int CmdStringsCompile(const std::vector<std::wstring>& args) {
     std::wstring input, outDir;
     std::string name;
@@ -57,7 +57,7 @@ int CmdStringsCompile(const std::vector<std::wstring>& args) {
         }
     }
     if (input.empty() || outDir.empty()) {
-        fprintf(stderr, "usage: skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]\n");
+        fprintf(stderr, "usage: skqe-w strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]\n");
         return 2;
     }
     std::string text;
@@ -87,7 +87,7 @@ int CmdStringsCompile(const std::vector<std::wstring>& args) {
 int CmdStrings(const std::vector<std::wstring>& args) {
     if (!args.empty() && args[0] == L"decompile") return CmdStringsDecompile(std::vector<std::wstring>(args.begin() + 1, args.end()));
     if (!args.empty() && args[0] == L"compile") return CmdStringsCompile(std::vector<std::wstring>(args.begin() + 1, args.end()));
-    fprintf(stderr, "usage: skqeedit strings decompile <input> --out <file.json> [--language english] [--overwrite]\n"
-                    "       skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]\n");
+    fprintf(stderr, "usage: skqe-w strings decompile <input> --out <file.json> [--language english] [--overwrite]\n"
+                    "       skqe-w strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]\n");
     return 2;
 }

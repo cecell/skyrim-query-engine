@@ -468,7 +468,7 @@ void TestCoedWarnings() {
     std::filesystem::create_directories(temp / L"data");
     auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
     WriteBytes(temp / L"data" / L"Base.esm", PluginWith({}, {{"GLOB", 0x38, edid("G")}, {"NPC_", 0x802, edid("N")}}, 0x803));
-    WriteText(temp / L"low.csv", "# plugin: Base.esm\n# map source: skqeedit renumber\nold_id,new_id\n000038,000900\n");
+    WriteText(temp / L"low.csv", "# plugin: Base.esm\n# map source: skqe-w renumber\nold_id,new_id\n000038,000900\n");
     // owner 000999: no record of Base.esm
     Bytes dep = PluginWith({"Base.esm"}, {{"CONT", 0x01000800, ContWith("DC", {{0x00000999, 0x00000038}}, 0x00000802)}}, 0x801);
     const std::string op = R"({"op":"apply-map","map":")" + JsonPath(temp / L"low.csv") + R"(","check_target":false})";
@@ -551,7 +551,7 @@ void TestCoedUnidentifiedCopy() {
     // N1b: NPC_ owner 000801 -> 000800, its Global 000802 -> 000900; the map names the original's CRC32
     FileIdentity id;
     CHECK(IdentityOf((temp / L"data" / L"Perm.esm").wstring(), &id));
-    WriteText(temp / L"mapb.csv", "# plugin: Perm.esm\n# map source: skqeedit renumber\n# original: size " + std::to_string(id.size) + ", mtime x, crc32 " + id.crc32 +
+    WriteText(temp / L"mapb.csv", "# plugin: Perm.esm\n# map source: skqe-w renumber\n# original: size " + std::to_string(id.size) + ", mtime x, crc32 " + id.crc32 +
                                       "\nold_id,new_id\n000800,000801\n000801,000800\n000802,000900\n");
     Bytes depb = PluginWith({"Perm.esm"}, {{"CONT", 0x01000800, ContWith("DC", {{0x00000801, 0x00000802}}, 0x00000002)}}, 0x801);
     {

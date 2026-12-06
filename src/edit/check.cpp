@@ -836,7 +836,7 @@ struct Checker {
         }
     }
 
-    // What every skqeedit op refuses: a damaged header (bad_header), a localized plugin with text inline under the
+    // What every skqe-w op refuses: a damaged header (bad_header), a localized plugin with text inline under the
     // flag (localized_damage). One finding each, with the list.
     void DamageChecks() {
         auto listOf = [](const std::vector<std::string>& d) {
@@ -848,7 +848,7 @@ struct Checker {
         std::vector<std::string> header = HeaderDamageOf(doc);
         if (!header.empty()) {
             rep.findings.push_back(Make("error", "HEADER_DAMAGED", "", "TES4", "", "the header is damaged: " + listOf(header),
-                                        "what the game and the Creation Kit make of it is not established; every skqeedit op refuses the plugin "
+                                        "what the game and the Creation Kit make of it is not established; every skqe-w op refuses the plugin "
                                         "(bad_header)",
                                         ""));
         }
@@ -858,7 +858,7 @@ struct Checker {
                                         "flagged localized, but " + std::to_string(text.size()) +
                                             " text field(s) hold text where a 4-byte string ID belongs: " + listOf(text),
                                         "under the flag the game reads those bytes as string IDs: the text shows wrong or empty. A Creation Kit "
-                                        "save of a localized plugin leaves it so; skqeedit refuses text ops on it (localized_damage)",
+                                        "save of a localized plugin leaves it so; skqe-w refuses text ops on it (localized_damage)",
                                         ""));
         }
     }
@@ -946,7 +946,7 @@ struct Checker {
             }
             rep.findings.push_back(Make("note", "NEXT_OBJECT_ID_LIGHT", "", "TES4", "HEDR.next",
                                         "next object ID " + Hex(next, 6) + " is past 0xFFF, the last object ID a light plugin holds" + room,
-                                        "a new form would get an ID a light plugin can't hold (skqeedit's add-record refuses it); the game "
+                                        "a new form would get an ID a light plugin can't hold (skqe-w's add-record refuses it); the game "
                                         "does not use the value, and Bethesda's light plugins have such values too",
                                         fix));
         }

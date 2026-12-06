@@ -1,4 +1,4 @@
-// skqeedit profile: what a plugin does, from its records, and its bash tags (src/edit/profile.h). Included in skqeedit.cpp.
+// skqe-w profile: what a plugin does, from its records, and its bash tags (src/edit/profile.h). Included in skqeedit.cpp.
 
 void PrintProfileText(const skqe::profile::Profile& p, bool tagsKnown) {
     using skqe::profile::KindName;
@@ -154,7 +154,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
             for (const auto& n : ordered) files.push_back((fs::path(dirs[0]) / Widen(n)).wstring());
     }
     if (files.empty()) {
-        fprintf(stderr, "usage: skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json|--csv] [--out <folder>]\n"
+        fprintf(stderr, "usage: skqe-w profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json|--csv] [--out <folder>]\n"
                         "                        [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <file>]\n");
         return 2;
     }

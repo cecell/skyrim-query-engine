@@ -186,7 +186,7 @@ Value GatherField(const std::vector<Field>& fields, const std::string& sig, cons
 // quest): the owner's FormID at +0, then at +4 a Global's FormID when the owner
 // is an NPC_ and a faction rank otherwise (both programs decide it by the
 // owner's form type when they load it). A pattern can't say so, so the
-// catalog calls +4 a number; db-build and skqeedit's FormID remap ask this.
+// catalog calls +4 a number; db-build and skqe-w's FormID remap ask this.
 constexpr size_t kCoedOwnerOffset = 0;
 constexpr size_t kCoedGlobalOrRankOffset = 4;
 constexpr const char* kCoedGlobalOrRankPath = "COED.global_variable_or_rank";
