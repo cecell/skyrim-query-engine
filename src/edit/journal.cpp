@@ -1273,7 +1273,7 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
     };
     const std::wstring folder = JournalFolder();
     if (folder.empty()) return notWritten(0, "the journal was not written: no journal folder (give --journal, or set SKQE_W_JOURNAL or LOCALAPPDATA)");
-    if (InGameFolder(folder)) return notWritten(0, std::string("the journal was not written: ") + kGameFolderRefusal);
+    if (InGameFolder((std::filesystem::path(folder) / L"journal.lock").wstring())) return notWritten(0, std::string("the journal was not written: ") + kGameFolderRefusal);
     if (!MakeFolder(folder)) return notWritten(0, "the journal was not written: cannot make the folder " + Utf8Of(folder));
     // One lock for the folder: a group is appended whole, never between the lines of another's.
     skqe::platform::FileLock lock;

@@ -35,7 +35,7 @@ std::vector<std::wstring> PathParts(const fs::path& p) {
     // the path the way the kernel reads it (Linux: backslashes are separators, a link is followed where it is met, so `link/..` is
     // the parent of what the link points to), then past what does not exist yet
     fs::path c = fs::weakly_canonical(fs::path(skqe::platform::KernelPath(p.wstring())), ec);
-    if (ec) c = fs::absolute(p, ec);
+    if (ec) c = fs::path(skqe::platform::KernelPath(p.wstring()));  // (never the raw path: that would be a fail-open guard)
     std::vector<std::wstring> parts;
     for (const auto& x : c) {
         std::wstring w = x.wstring();

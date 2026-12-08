@@ -115,6 +115,30 @@ void TestMenuOverwriteFailureKeepsSession() {
     skqe::platform::SetReadOnly(in, false);
 }
 
+// /save onto an input that another program holds open (no delete sharing): a short wait for a scanner, then the refusal names the file; the
+// session keeps its change and the input is untouched. (Windows: Linux has no sharing modes.)
+void TestMenuSaveOntoHeldInput() {
+#ifdef _WIN32
+    auto temp = MenuTemp(L"menu_held");
+    const auto in = temp / L"Test.esp";
+    WriteBytes(in, FlagPlugin());
+    const Bytes original = ReadBytes(in);
+    const int n = MenuNumber(in, "Test.esp:000800", "ACBS.Level");
+    HANDLE h = CreateFileW(in.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    const uint64_t t0 = TickCount();
+    MenuRun r = RunMenu(L"edit " + Q(in) + L" --form Test.esp:000800 --overwrite --keep-going", Line(n) + "5\n/save " + Line(in) + "/exit\n");
+    const uint64_t took = TickCount() - t0;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    CHECK(r.code == 0);
+    CHECK(Has(r.out, "not saved") && Has(r.out, "Test.esp") && Has(r.out, "could not be replaced") && Has(r.out, "keeps its 1 change"));
+    CHECK(took < 8000);  // (the old wait was ten seconds on top of the run)
+    CHECK(ReadBytes(in) == original);
+#else
+    SKIP_TEST("an input held open without delete sharing is a Windows case");
+#endif
+}
+
 void TestMenuScriptStops() {
     auto temp = MenuTemp(L"menu_script");
     const auto in = temp / L"Test.esp", out = temp / L"Out.esp";
@@ -236,6 +260,7 @@ void RunEditMenu2Tests() {
     TestMoveNothingNotAsked();
     TestMoveRefAsked();
     TestMenuOverwriteFailureKeepsSession();
+    TestMenuSaveOntoHeldInput();
     TestMenuScriptStops();
     TestMenuGuardsAndState();
     TestMenuFindRowPlugin();

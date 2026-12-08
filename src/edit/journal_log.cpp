@@ -804,7 +804,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
             std::error_code ec;
             if (InGameFolder(planOut)) return bad(kGameFolderRefusal);
             if (fs::exists(planOut, ec) && !overwrite) return bad("refused: " + Utf8Of(planOut) + " exists (--overwrite to replace it)");
-            std::ofstream o(fs::path(planOut), std::ios::binary | std::ios::trunc);
+            std::ofstream o(skqe::platform::FsPath(planOut), std::ios::binary | std::ios::trunc);
             o.write(text.data(), static_cast<std::streamsize>(text.size()));
             if (!o) return bad("cannot write " + Utf8Of(planOut));
             *err += "log: rollback plan of " + std::to_string(ops.Items().size()) + " op(s), last first, written to " + Utf8Of(planOut) +

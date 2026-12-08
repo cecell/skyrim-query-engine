@@ -30,7 +30,7 @@ int CmdBashedPatch(const std::vector<std::wstring>& args) {
         fprintf(stderr, "bashed-patch compare: --input, --patch, --data and --out are required\n");
         return 2;
     }
-    if (!GuardedOutput("bashed-patch --out", out)) return 2;
+    if (!GuardedOutputFolder("bashed-patch --out", out)) return 2;
     std::ifstream f(skqe::platform::FsPath(input), std::ios::binary);
     if (!f) {
         fprintf(stderr, "bashed-patch: cannot read %ls\n", PW(input));

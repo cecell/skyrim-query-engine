@@ -92,6 +92,13 @@ bool GuardedOutput(const char* what, const std::wstring& path) {
     return false;
 }
 
+// A FOLDER a command writes into (--out, --csv-dir, ...): guarded as a file name inside it, because the guard looks at a path's parent (a game Data
+// folder named by the option itself would otherwise pass: only its parent, the game folder or a Skyrim Special Edition folder, is looked at).
+bool GuardedOutputFolder(const char* what, const std::wstring& folder) {
+    if (folder.empty()) return true;
+    return GuardedOutput(what, (fs::path(folder) / L"x").wstring());
+}
+
 int CmdRoundTrip(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     std::wstring csvPath;

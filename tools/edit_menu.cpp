@@ -1010,15 +1010,15 @@ void Menu::Save(const std::string& arg, bool* eof) {
     Editor::ForgetFileTypes();
     std::string err;
     uint32_t e = 0;
-    if (!skqe::platform::MoveFileRetrying(fs::path(temp), out, true, &e)) {
+    if (!skqe::platform::MoveFileRetrying(fs::path(temp), out, true, &e, 1500)) {  // (a short wait: a scanner may hold the file for a moment; a program that keeps it is refused)
         if (Reopen(&err)) {
             skqe::platform::RemoveFile(fs::path(temp));
-            Refuse("not saved: the input could not be replaced (error " + std::to_string(e) + ", read-only or in use); the session keeps its " +
+            Refuse("not saved: the input " + N(out.wstring()) + " could not be replaced (error " + std::to_string(e) + ", read-only or in use by another program); the session keeps its " +
                        std::to_string(log_.size()) + " change(s): save to another file",
                    eof);
         } else {
             // The edits are in the temp file: kept there, and said.
-            Refuse("not saved: the input could not be replaced (error " + std::to_string(e) + "), and reopening it failed (" + err +
+            Refuse("not saved: the input " + N(out.wstring()) + " could not be replaced (error " + std::to_string(e) + "), and reopening it failed (" + err +
                        "); the edited plugin is kept as " + N(temp),
                    eof);
             stop_ = stop_.empty() ? "the session could not go on: the edited plugin is kept as " + N(temp) : stop_;

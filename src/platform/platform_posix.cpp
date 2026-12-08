@@ -586,7 +586,7 @@ bool IdentityOf(const fs::path& p, FileIdentity* out) {
 uint32_t LastError() { return static_cast<uint32_t>(errno); }
 bool ErrorIsNotFound(uint32_t err) { return err == ENOENT || err == ENOTDIR; }
 
-bool MoveFileRetrying(const fs::path& from, const fs::path& to, bool replace, uint32_t* err) {
+bool MoveFileRetrying(const fs::path& from, const fs::path& to, bool replace, uint32_t* err, unsigned) {
     const std::string t = Native(to);
     if (!replace) {
         struct stat st {};
@@ -780,7 +780,9 @@ bool MappedFile::Open(const fs::path& p, bool* cannotOpen) {
     }
     struct stat st {};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        const int why = fstat(fd, &st) != 0 ? errno : (S_ISDIR(st.st_mode) ? EISDIR : EINVAL);
         close(fd);
+        errno = why;  // (the error number the caller reports is this one, not what an earlier call left)
         if (cannotOpen) *cannotOpen = true;
         return false;
     }

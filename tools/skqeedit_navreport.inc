@@ -45,7 +45,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
         fprintf(stderr, "usage: skqe-w navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]\n");
         return 2;
     }
-    if (!GuardedOutput("navmesh-report --out", out)) return 2;
+    if (!GuardedOutputFolder("navmesh-report --out", out)) return 2;
     cfg.outDir = out;
     skqe::PatternCatalog cat;
     if (!LoadCatalogOnly(&cat)) return 2;

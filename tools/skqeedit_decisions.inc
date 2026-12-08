@@ -71,7 +71,7 @@ int CmdPatchDecisions(const std::vector<std::wstring>& args) {
                         "                        [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]\n");
         return 2;
     }
-    if (!GuardedOutput("patch-decisions --db", dbPath) || !GuardedOutput("patch-decisions --csv-dir", csvDir)) return 2;
+    if (!GuardedOutput("patch-decisions --db", dbPath) || !GuardedOutputFolder("patch-decisions --csv-dir", csvDir)) return 2;
     skqe::PatternCatalog cat;
     if (!LoadCatalogOnly(&cat)) return 2;
     std::vector<std::wstring> mine;

@@ -349,13 +349,13 @@ bool IdentityOf(const std::filesystem::path& p, FileIdentity* out) {
 uint32_t LastError() { return GetLastError(); }
 bool ErrorIsNotFound(uint32_t err) { return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND; }
 
-bool MoveFileRetrying(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, uint32_t* err) {
+bool MoveFileRetrying(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, uint32_t* err, unsigned maxWaitMs) {
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
     for (int i = 0;; ++i) {
         if (MoveFileExW(from.c_str(), to.c_str(), flags)) return true;
         const DWORD e = GetLastError();
         const bool transient = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED;
-        if (i >= 200 || !transient) {
+        if (i >= static_cast<int>(maxWaitMs / 50) || !transient) {
             if (err) *err = e;
             SetLastError(e);
             return false;

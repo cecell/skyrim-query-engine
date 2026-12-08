@@ -61,7 +61,9 @@ jobs:
           call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=%MSVC_TOOLSET% || exit /b 1
           cl 2>&1 | findstr /C:"Version"
           rem The data files are built into the release exe, so it works on its own.
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON || exit /b 1
+          rem NIF is off on purpose: nif-ffi is built from a checkout of a private repository (see CMakeLists.txt) that this runner cannot clone.
+          rem The release notes say so; the package step checks that skqe-w --version says the same.
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_NIF=OFF || exit /b 1
           cmake --build build || exit /b 1
           ctest --test-dir build --output-on-failure || exit /b 1
           build\skqe.exe --version || exit /b 1
@@ -88,8 +90,11 @@ jobs:
           Copy-Item -Recurse LICENSES $stage
           # The packaged skqe-w, run from its package folder, must find every data file.
           Push-Location $stage
-          .\skqe-w.exe --version
+          $ver = .\skqe-w.exe --version | Out-String
           if ($LASTEXITCODE -ne 0) { throw 'skqe-w --version failed' }
+          $ver
+          # The release notes say the released skqe-w has no NIF support: the build and the note must agree.
+          if ($ver -notmatch 'NIF support not built') { throw 'skqe-w --version does not say NIF support is not built: update release_notes (NIF) and this check' }
           .\skqe-w.exe describe --type WEAP --field EDID | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'the packaged skqe-w does not run (describe)' }
           .\skqe-w.exe rules | Out-Null
@@ -213,6 +218,7 @@ jobs:
           alone/skqe --version | tee alone/version.txt
           if grep -q "NOT FOUND" alone/version.txt; then exit 1; fi
           build/skqe-w --version
+          build/skqe-w --version | grep -q 'NIF support not built'
           # What the binary needs from the system: glibc only, and no newer than the 2.38 the release notes promise.
           for exe in skqe skqe-w; do
             need=$(objdump -T build/$exe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)

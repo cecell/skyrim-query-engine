@@ -232,8 +232,8 @@ uint32_t LastError();
 // Whether an error number from LastError / the functions below says the file or folder is not there.
 bool ErrorIsNotFound(uint32_t err);
 // Move a file; with replace, an existing `to` is replaced. A file another program holds for a moment (a sharing or lock violation,
-// access denied: Windows) is retried for up to ten seconds. False with *err set (LastError's numbering).
-bool MoveFileRetrying(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, uint32_t* err);
+// access denied: Windows) is retried for up to maxWaitMs (ten seconds by default). False with *err set (LastError's numbering).
+bool MoveFileRetrying(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, uint32_t* err, unsigned maxWaitMs = 10000);
 // 0 when the existing file can be opened for writing (a sharing violation is retried for up to ten seconds), else the error number.
 uint32_t ProbeWritable(const std::filesystem::path& p);
 // Write what the file holds out to the disk (FlushFileBuffers / fsync); false when it cannot be opened.

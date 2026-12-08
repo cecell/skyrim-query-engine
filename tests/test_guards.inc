@@ -264,6 +264,52 @@ void TestRunLockMechanism() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// An option that names a FOLDER is guarded as the folder: a game Data folder itself, a subfolder of it and a link into it are all refused for
+// navmesh-report --out, patch-decisions --csv-dir, bashed-patch compare --out and the journal folder (--journal); nothing is written there.
+// (The guard used to look at the option's parent only, so a Data folder known by its name passed.)
+void TestFolderOptionsGuarded() {
+    auto temp = TestTemp() / L"skqeedit_guards_folders";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    auto game = MakeGame(temp);
+    auto safe = temp / L"safe";
+    std::filesystem::create_directories(safe);
+    const bool linked = MakeDirLink(safe / L"link", game);
+    if (!linked) SKIP_TEST("no folder link could be made: the link case of the folder options is not run");
+    const auto plugin = temp / L"x.esp";
+    WriteBytes(plugin, pathsep::Target());
+    WriteText(temp / L"in.json", "{}");
+    std::vector<std::filesystem::path> folders = {game, game / L"sub", game / L"newfolder"};
+    if (linked) {
+        folders.push_back(safe / L"link");
+        folders.push_back(safe / L"link" / L"sub");
+    }
+    for (const auto& folder : folders) {
+        const auto before = E4Tree(temp / L"game");
+        int rc = 0;
+        std::string out = E4RunBoth(L"navmesh-report " + Q(plugin) + L" --out " + Q(folder), &rc);
+        CHECK(rc == 2 && out.find("refused") != std::string::npos);
+        out = E4RunBoth(L"patch-decisions " + Q(plugin) + L" --data " + Q(temp) + L" --db " + Q(temp / L"d.db") + L" --csv-dir " + Q(folder), &rc);
+        CHECK(rc == 2 && out.find("refused") != std::string::npos);
+        out = E4RunBoth(L"bashed-patch compare --input " + Q(temp / L"in.json") + L" --patch " + Q(plugin) + L" --data " + Q(temp) + L" --out " + Q(folder), &rc);
+        CHECK(rc == 2 && out.find("refused") != std::string::npos);
+        // the journal folder: the save goes through, the journal is not written there (and says so)
+        out = E4RunBoth(L"new-plugin " + Q(temp / L"n.esp") + L" --overwrite --journal " + Q(folder), &rc);
+        CHECK(out.find("journal was not written") != std::string::npos || out.find("--journal: never writes") != std::string::npos);
+        CHECK(E4Tree(temp / L"game") == before);
+        CHECK(!std::filesystem::exists(game / L"newfolder"));
+        std::filesystem::remove(temp / L"n.esp", ec);
+    }
+    // the same options into a folder that is no game folder still work (the guard is not a blanket refusal)
+    {
+        int rc = 0;
+        std::string out = E4RunBoth(L"navmesh-report " + Q(plugin) + L" --out " + Q(temp / L"report"), &rc);
+        CHECK(rc == 0 && std::filesystem::exists(temp / L"report"));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
 }  // namespace guards
 
 void TestGuards() {
@@ -273,4 +319,5 @@ void TestGuards() {
     guards::TestMenuSaveInsideDataSubfolder();
     guards::TestNonAsciiPathMessages();
     guards::TestRunLockMechanism();
+    guards::TestFolderOptionsGuarded();
 }
