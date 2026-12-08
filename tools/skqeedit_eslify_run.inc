@@ -145,11 +145,13 @@ struct RunLock {
     uint32_t error = 0;  // the system's error number of a failed Take; kHeld when another run holds the lock
     static constexpr uint32_t kHeld = 0xFFFFFFFFu;
     bool Take(const fs::path& p0) {
-        path = LP(p0);
-        if (!lock.Lock(path, false)) {
-            error = skqe::platform::Exists(path) ? kHeld : skqe::platform::LastError();
+        const fs::path want = LP(p0);
+        if (!lock.Lock(want, false)) {
+            // held by another run when the file is there to be held; a folder (or a path that cannot be opened) is another failure
+            error = skqe::platform::IsFile(want) ? kHeld : skqe::platform::LastError();
             return false;
         }
+        path = want;  // (only a lock taken is removed again)
         const std::string who = "eslify run, process " + std::to_string(skqe::platform::ProcessId()) + "\r\n";
         if (FILE* f = skqe::platform::OpenFile(path, "wb")) {
             fwrite(who.data(), 1, who.size(), f);

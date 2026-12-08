@@ -196,7 +196,8 @@ std::wstring JournalFolder() {
     if (!s.folder.empty()) return s.folder;
     std::wstring env;
     if (SkqeWEnv("SKQE_W_JOURNAL", &env)) return env;
-    const std::wstring local = skqe::platform::LocalAppDataDir();
+    std::wstring local;
+    if (!skqe::platform::GetEnv("LOCALAPPDATA", &local) || local.empty()) local = skqe::platform::LocalAppDataDir();  // (the variable first: a run can point it elsewhere)
     if (!local.empty()) {
         // %LOCALAPPDATA%\skqe-w\journal (Linux: $XDG_DATA_HOME or ~/.local/share, then skqe-w/journal); a journal kept under the old name
         // (skqeedit/journal) is used as it is while there is no new folder: the user's data is never moved.
