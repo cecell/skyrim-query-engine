@@ -359,7 +359,7 @@ void TestPrune(const fs::path& tmp) {
     CHECK(r.orphans.size() == 2);  // the .building (2 h) and the .early (5 h); not the fresh one, not the one in use
 #else
     // Linux cannot see that another program holds a file open (no sharing modes): the journal counts as an orphan.
-    SKIP_TEST("snapshots: an orphan held open by another program (Linux has no sharing modes to see it by)");
+    fprintf(stderr, "skipped: snapshots: an orphan held open by another program (Linux has no sharing modes to see it by)\n");
     seen.clear();
     r = skqe::PruneSnapshots(orph.wstring(), 1, "2026-02-01_000000", fake);
     CHECK(r.orphans.size() == 3);  // the .building, the .early and the journal; not the fresh one
