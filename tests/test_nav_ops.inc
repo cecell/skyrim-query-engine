@@ -2148,7 +2148,7 @@ Bytes ReadAll(const fs::path& p) {
 void TestNavOpsBlackbox17() {
     const std::wstring dataEnv = navfin_tests::FinEnv(L"SKQE_GAME_DATA"), bbEnv = navfin_tests::FinEnv(L"SKQE_NAVOPS_BLACKBOX");
     if (dataEnv.empty() || bbEnv.empty() || !navfin_tests::FinExists(bbEnv) || !navfin_tests::FinExists(dataEnv)) {
-        printf("  (drop / delete / undelete against the Creation Kit skipped: SKQE_NAVOPS_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("drop / delete / undelete against the Creation Kit skipped: SKQE_NAVOPS_BLACKBOX / SKQE_GAME_DATA not set");
         return;
     }
     const fs::path bb(bbEnv), data(dataEnv), lo = bb / L"skqeedit" / L"lo";

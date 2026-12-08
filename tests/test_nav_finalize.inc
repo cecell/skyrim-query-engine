@@ -1459,7 +1459,7 @@ unsigned long long U64c(uint64_t v) { return static_cast<unsigned long long>(v);
 // Every NVNM and every NVMI of the Bethesda masters is read into the plain structures and written back to the same bytes.
 void TestFinRoundTrip() {
     if (!FinExists(kFinMasters)) {
-        printf("  (finalize round trip skipped: %ls not found)\n", PW(kFinMasters));
+        SKIP_TEST("finalize round trip skipped: %ls not found", PW(kFinMasters));
         return;
     }
     uint64_t navs = 0, navBad = 0, infos = 0, infoBad = 0, cwTris = 0, allTris = 0;
@@ -1954,7 +1954,7 @@ void PrintCkTotals(const char* what, uint64_t ran, uint64_t refused, const CkTot
 
 void TestFinCk() {
     if (!FinExists(kFinCkDir) || !FinExists(kFinGameData)) {
-        printf("  (finalize against the Creation Kit skipped: SKQE_FIN_CK_DIR / SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("finalize against the Creation Kit skipped: SKQE_FIN_CK_DIR / SKQE_GAME_DATA not set");
         return;
     }
     CkTotals t;
@@ -2294,7 +2294,7 @@ bool NavmeshOf(const Plugin& p, const Record& r, navfin::Nav* nav) {
 void TestFinBlackbox16() {
     const std::filesystem::path dir = BlackboxItem(L"16-multi-island-navmeshes");
     if (!FinExists(dir) || !FinExists(kFinGameData)) {
-        printf("  (multi-part runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("multi-part runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set");
         return;
     }
     const std::wstring only = FinEnv(L"SKQE_FIN_BB_ONLY");
@@ -2341,7 +2341,7 @@ void TestFinBlackbox16() {
 void TestFinGateReal() {
     const std::filesystem::path scan = BlackboxItem(L"16-multi-island-navmeshes") / L"scan.csv";
     if (!FinExists(kFinMasters) || !FinExists(scan)) {
-        printf("  (gate on the masters skipped: SKQE_FIN_MASTERS / SKQE_FIN_BLACKBOX not set)\n");
+        SKIP_TEST("gate on the masters skipped: SKQE_FIN_MASTERS / SKQE_FIN_BLACKBOX not set");
         return;
     }
     std::map<std::string, std::unique_ptr<Plugin>> plugins;
@@ -2419,7 +2419,7 @@ bool CkMadeNavmesh(const std::filesystem::path& ck) {
 
 void TestFinBlackbox() {
     if (!FinExists(kFinGameData) || kFinBlackbox.empty()) {
-        printf("  (finalize against the black-box runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("finalize against the black-box runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set");
         return;
     }
     CkRunner runner;
@@ -2545,7 +2545,7 @@ void CompareParts(const std::string& variant, const std::filesystem::path& in, c
 void TestFinBlackboxParts() {
     const std::filesystem::path dir = BlackboxItem(L"06-save-rules");
     if (!FinExists(dir) || !FinExists(kFinGameData)) {
-        printf("  (disconnected part report against the CK skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("disconnected part report against the CK skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set");
         return;
     }
     PartTotals t;
@@ -2634,7 +2634,7 @@ CorpusRow RunCorpusCell(Fixture& f, const std::string& cell, bool exterior) {
 // and writes the rows to <folder>\cells.tsv.
 void TestFinCorpus() {
     if (!FinExists(kFinGameData)) {
-        printf("  (finalize on the Bethesda masters skipped: SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("finalize on the Bethesda masters skipped: SKQE_GAME_DATA not set");
         return;
     }
     const char* base[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};

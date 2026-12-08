@@ -646,7 +646,6 @@ void TestJournalRollbackRoundTrip() {
 }
 
 // Two processes (and two threads) appending at once: no group is cut by another's lines.
-#ifdef _WIN32
 void TestJournalConcurrentAppends() {
     using namespace jn;
     auto dir = Folder("concurrent");
@@ -661,6 +660,7 @@ void TestJournalConcurrentAppends() {
         return;
     }
     const int kRuns = 12;
+#ifdef _WIN32
     std::vector<PROCESS_INFORMATION> procs;
     for (const wchar_t* tag : {L"A", L"B"}) {
         std::wstring bat = L"@echo off\r\nfor /L %%i in (1,1," + std::to_wstring(kRuns) + L") do \"" + skqeW.wstring() + L"\" apply " + Q(dir / L"Test.esp") + L" --ops " +
@@ -676,6 +676,18 @@ void TestJournalConcurrentAppends() {
         PROCESS_INFORMATION pi{};
         if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) procs.push_back(pi);
     }
+#else
+    // Linux: two shell loops, each running skqe-w kRuns times
+    std::vector<std::unique_ptr<skqe::platform::Process>> procs;
+    for (const wchar_t* tag : {L"A", L"B"}) {
+        const std::wstring sh = L"for i in $(seq 1 " + std::to_wstring(kRuns) + L"); do '" + skqeW.wstring() + L"' apply '" + (dir / L"Test.esp").wstring() + L"' --ops '" +
+                                (dir / L"ops.json").wstring() + L"' --out '" + (dir / (std::wstring(L"out_") + tag + L"_")).wstring() + L"'\"$i\"'.esp' --journal '" + (dir / L"journal").wstring() +
+                                L"' >/dev/null 2>/dev/null; done";
+        auto p = std::make_unique<skqe::platform::Process>();
+        std::string err;
+        if (p->Start({L"/bin/sh", L"-c", sh}, (dir / (std::wstring(L"run_") + tag + L".log")).wstring(), false, &err)) procs.push_back(std::move(p));
+    }
+#endif
     CHECK(procs.size() == 2);
     JournalConfig().folder = JournalOf(dir);  // before any thread reads it
     // two threads in this process write big groups meanwhile
@@ -711,11 +723,15 @@ void TestJournalConcurrentAppends() {
         });
     }
     for (auto& t : threads) t.join();
+#ifdef _WIN32
     for (auto& p : procs) {
         WaitForSingleObject(p.hProcess, 120000);
         CloseHandle(p.hProcess);
         CloseHandle(p.hThread);
     }
+#else
+    for (auto& p : procs) p->Wait();
+#endif
     JournalConfig().folder.clear();
     CHECK(threadProblems == 0);
     size_t n = 0;
@@ -725,9 +741,6 @@ void TestJournalConcurrentAppends() {
     CHECK(n == 2 * kRuns * 3 + 12);
     if (n != 2 * kRuns * 3 + 12) printf("  journal test: %zu groups, expected %d\n", n, 2 * kRuns * 3 + 12);
 }
-#else
-void TestJournalConcurrentAppends() { SKIP_TEST("the concurrent-appends test starts Windows batch files"); }
-#endif
 
 // Every way of saving: the flag form, apply, a navmesh-free upgrade-le, check --fix; and the others through the journal they left.
 void TestJournalEntryPoints() {

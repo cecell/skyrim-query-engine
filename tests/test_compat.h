@@ -57,9 +57,6 @@ inline int RunCaptured(const std::wstring& commandLine, std::string* out, std::s
     };
     if (out) slurp(o, out);
     if (GetEnvW(L"SKQE_TEST_DEBUG")) fprintf(stderr, "RunCaptured rc=%d out=%zu cmd=%ls\n%s\n", rc, out ? out->size() : (size_t)0, commandLine.c_str(), out ? out->substr(0, 700).c_str() : "");
-    if (out && skqe::platform::kSep == L'/')
-        for (char& c : *out)
-            if (c == '/') c = (char)92;  // the tools' text names paths with backslashes, as the tests expect (Skyrim's own spelling)
     if (err) slurp(e, err);
     skqe::platform::RemoveFile(o);
     skqe::platform::RemoveFile(e);
@@ -77,8 +74,10 @@ inline bool MakeDirLink(const std::filesystem::path& link, const std::filesystem
 
 // A test (or part of one) that cannot run on this system: prints its reason and is counted in the final line.
 inline int g_skipped = 0;
-#define SKIP_TEST(reason)                                \
-    do {                                                 \
-        ++g_skipped;                                     \
-        printf("  (skipped: %s)\n", reason);             \
+#define SKIP_TEST(...)                \
+    do {                              \
+        ++g_skipped;                  \
+        printf("  (skipped: ");       \
+        printf(__VA_ARGS__);          \
+        printf(")\n");                \
     } while (0)

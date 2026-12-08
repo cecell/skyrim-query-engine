@@ -184,7 +184,7 @@ private:
 inline std::string NowIso() {
     std::tm t{};
     platform::UtcTime(std::time(nullptr), &t);
-    char buf[32];
+    char buf[64];  // (room for the widest ints: -Werror=format-truncation)
     snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min,
              t.tm_sec);
     return buf;

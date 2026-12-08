@@ -63,6 +63,14 @@ void TestJournalFolderFallback() {
     // both: the new one
     fs::create_directories(root / L"skqe-w" / L"journal");
     CHECK(fs::path(JournalFolder()) == root / L"skqe-w" / L"journal");
+#ifndef _WIN32
+    // Linux: %LOCALAPPDATA% is no folder of this system (a Windows-style value inherited through WSLENV, Wine or Proton): the journal goes
+    // under $XDG_DATA_HOME, and nothing is made in the current folder under that text.
+    {
+        EnvGuard w(L"LOCALAPPDATA", L"C:\\Users\\x\\AppData\\Local");
+        CHECK(fs::path(JournalFolder()) == root / L"skqe-w" / L"journal");
+    }
+#endif
     fs::remove_all(root, ec);
     cfg.folder = savedFolder;
 }

@@ -118,7 +118,7 @@ int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
     for (const auto& pr : rep.problems) printf("  cannot read %s\n", pr.c_str());
     printf("\n%zu plugin(s) hold such values; %d with BROKEN references (%d value(s))\n", rep.plugins.size(), pluginsBroken, totalBroken);
     if (!csvPath.empty()) {
-        std::ofstream f{fs::path(csvPath), std::ios::binary | std::ios::trunc};
+        std::ofstream f{skqe::platform::FsPath(csvPath), std::ios::binary | std::ios::trunc};
         f.write(csv.data(), static_cast<std::streamsize>(csv.size()));
         if (!f) {
             fprintf(stderr, "eslify check-headers: cannot write %ls\n", PW(csvPath));

@@ -102,7 +102,7 @@ int CommitStaged(CommitJob& job) {
     // Phase A touches nothing: every destination is checked (the save guard, not inside Data once links are resolved, no folder in
     // the way, not open in another program, and, for a plugin, the copy there is the one the plan read).
     for (auto& f : files) {
-        const fs::path dest = outDir / Widen(f.rel), backupPath = project / L"backup" / Widen(f.rel);
+        const fs::path dest = UnderDir(outDir, f.rel), backupPath = UnderDir(project / L"backup", f.rel);
         if (!RunPathOk(dest) || !RunPathOk(backupPath)) return fail(f.rel + ": refused: the save guard");
         if (!Exists(dest)) continue;
         if (!fs::is_regular_file(LP(dest), ec)) return fail(f.rel + ": cannot be replaced: it is not a plain file");
@@ -240,7 +240,7 @@ int CommitStaged(CommitJob& job) {
     TestHookNumber("SKQE_W_ESLIFY_FAIL_MOVE", &failMove);  // inert unless SKQE_W_TEST_HOOKS=1
     long moveNo = 0;
     for (auto& f : files) {
-        const fs::path dest = outDir / Widen(f.rel), src = staging / Widen(f.rel);
+        const fs::path dest = UnderDir(outDir, f.rel), src = UnderDir(staging, f.rel);
         if (f.unchanged) {
             fs::remove(LP(src), ec);
             continue;
@@ -249,7 +249,7 @@ int CommitStaged(CommitJob& job) {
         m.rel = f.rel;
         m.dest = dest;
         if (!f.replacedSha.empty()) {
-            m.backup = project / L"backup" / Widen(f.rel);
+            m.backup = UnderDir(project / L"backup", f.rel);
             if (!MoveFileTo(dest, m.backup)) return failCommit(f.rel + ": cannot move the file it replaces to the backup");
         }
         moved.push_back(m);
@@ -317,7 +317,7 @@ int CommitStaged(CommitJob& job) {
             r.path = f.rel;
             r.kind = f.kind;
             r.result = "ok";
-            const fs::path at = outDir / Widen(f.rel);
+            const fs::path at = UnderDir(outDir, f.rel);
             std::string now;
             if (!FileSha256(at.wstring(), &now) || now != f.sha) {
                 r.result = "failed";

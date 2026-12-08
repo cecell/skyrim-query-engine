@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <chrono>
+#include <cinttypes>
 #include <ctime>
 #include <cstdio>
 #include <filesystem>
@@ -122,7 +123,7 @@ int CmdRoundTrip(const std::vector<std::wstring>& args) {
     double seconds = double(stop - start) / 1000.0;
 
     if (!csvPath.empty()) {
-        std::ofstream csv(fs::path(csvPath), std::ios::binary);
+        std::ofstream csv(skqe::platform::FsPath(csvPath), std::ios::binary);
         csv << "path,size,status,failure,ms,records,groups,compressed,subrecords,xxxx,xxxx_odd,opaque,opaque_reasons,"
                "first_opaque,inflate_failures,trailing_bytes,duplicate_formids,hedr_count,computed_count,"
                "recompress_same,recompress_different,recompress_not_smaller\n";
@@ -171,13 +172,13 @@ int CmdRoundTrip(const std::vector<std::wstring>& args) {
         odd += r.xxxxOddSize;
         for (const auto& e : r.opaqueBy) reasons[e.first] += e.second;
     }
-    printf("plugins %zu: ok %llu, refused %llu, failed %llu\n", files.size(), ok, refused, failed);
-    printf("bytes %llu, records %llu, groups %llu, compressed %llu, subrecords %llu, xxxx %llu (odd %llu)\n", bytes, records,
+    printf("plugins %zu: ok %" PRIu64 ", refused %" PRIu64 ", failed %" PRIu64 "\n", files.size(), ok, refused, failed);
+    printf("bytes %" PRIu64 ", records %" PRIu64 ", groups %" PRIu64 ", compressed %" PRIu64 ", subrecords %" PRIu64 ", xxxx %" PRIu64 " (odd %" PRIu64 ")\n", bytes, records,
            groups, compressed, subs, xxxx, odd);
-    printf("opaque records %llu in %llu plugins", opaque, opaquePlugins);
-    for (const auto& e : reasons) printf(", %s %llu", e.first.c_str(), e.second);
-    printf("\nplugins with trailing bytes %llu, with duplicate FormIDs %llu, HEDR count differs %llu\n", trailing, dups, hedrOff);
-    if (opt.recompress) printf("recompress level 9: same %llu, different %llu, not smaller %llu\n", same, diff, notSmaller);
+    printf("opaque records %" PRIu64 " in %" PRIu64 " plugins", opaque, opaquePlugins);
+    for (const auto& e : reasons) printf(", %s %" PRIu64 "", e.first.c_str(), e.second);
+    printf("\nplugins with trailing bytes %" PRIu64 ", with duplicate FormIDs %" PRIu64 ", HEDR count differs %" PRIu64 "\n", trailing, dups, hedrOff);
+    if (opt.recompress) printf("recompress level 9: same %" PRIu64 ", different %" PRIu64 ", not smaller %" PRIu64 "\n", same, diff, notSmaller);
     printf("%.2f s on %u threads\n", seconds, threads);
     return failed ? 1 : 0;
 }
@@ -255,15 +256,15 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
             if (s.example.empty()) s.example = e.second.example;
         }
     }
-    printf("plugins %zu (refused %llu), records %llu, subrecords %llu, values %llu, subrecords not decoded %llu\n", files.size(), refused,
+    printf("plugins %zu (refused %" PRIu64 "), records %" PRIu64 ", subrecords %" PRIu64 ", values %" PRIu64 ", subrecords not decoded %" PRIu64 "\n", files.size(), refused,
            sum.records, sum.subs, sum.leaves, sum.undecoded);
-    printf("trace differs from decode %llu, leaf out of range %llu, leaf path wrong %llu\n", sum.traceDiffers, sum.leafOutOfRange, sum.leafPathWrong);
+    printf("trace differs from decode %" PRIu64 ", leaf out of range %" PRIu64 ", leaf path wrong %" PRIu64 "\n", sum.traceDiffers, sum.leafOutOfRange, sum.leafPathWrong);
     if (!sum.firstProblem.empty()) printf("  first: %s\n", sum.firstProblem.c_str());
-    printf("top groups out of order %llu, cells checked %llu, cell group wrong %llu, child group wrong %llu, owned group misplaced %llu\n",
+    printf("top groups out of order %" PRIu64 ", cells checked %" PRIu64 ", cell group wrong %" PRIu64 ", child group wrong %" PRIu64 ", owned group misplaced %" PRIu64 "\n",
            sum.topOutOfOrder, sum.cellsChecked, sum.cellGroupWrong, sum.childGroupWrong, sum.orphanGroups);
     if (!sum.firstPlacement.empty()) printf("  first: %s\n", sum.firstPlacement.c_str());
     if (localizedPlugins) {
-        printf("localized plugins %llu, text fields %llu, not a 4-byte ID %llu, ID not in its english table %llu (of those, bytes that are text %llu)\n",
+        printf("localized plugins %" PRIu64 ", text fields %" PRIu64 ", not a 4-byte ID %" PRIu64 ", ID not in its english table %" PRIu64 " (of those, bytes that are text %" PRIu64 ")\n",
                localizedPlugins, sum.lstrings, sum.lstringWrongSize, sum.lstringDangling, sum.lstringLooksText);
         if (!sum.firstLstring.empty()) printf("  first: %s\n", sum.firstLstring.c_str());
         if (sum.lstringWrongSize || sum.lstringLooksText) {
@@ -273,7 +274,7 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
     }
     printf("%-22s %12s %12s %10s %10s %8s\n", "leaf type", "values", "identical", "same show", "differs", "refused");
     for (const auto& e : sum.encode) {
-        printf("%-22s %12llu %12llu %10llu %10llu %8llu  %s\n", e.first.c_str(), e.second.total, e.second.identical, e.second.sameDisplay,
+        printf("%-22s %12" PRIu64 " %12" PRIu64 " %10" PRIu64 " %10" PRIu64 " %8" PRIu64 "  %s\n", e.first.c_str(), e.second.total, e.second.identical, e.second.sameDisplay,
                e.second.differs, e.second.refused, e.second.differs || e.second.refused ? e.second.example.c_str() : "");
     }
     printf("%.2f s on %u threads\n", double(stop - start) / 1000.0, threads);
@@ -389,7 +390,7 @@ int CmdMasterCheck(const std::vector<std::wstring>& args) {
     uint64_t refused = 0, records = 0, differs = 0, withDiffs = 0, misses = 0, withMisses = 0;
     std::ofstream csv;
     if (!csvPath.empty()) {
-        csv.open(fs::path(csvPath), std::ios::binary);
+        csv.open(skqe::platform::FsPath(csvPath), std::ios::binary);
         csv << "path,records,differs,first_diff,possible_misses,first_miss,refused\n";
     }
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -400,12 +401,12 @@ int CmdMasterCheck(const std::vector<std::wstring>& args) {
         withDiffs += r.differs != 0;
         misses += r.misses;
         withMisses += r.misses != 0;
-        if (r.differs) printf("DIFFERS  %s: %llu, first %s\n", Narrow(files[i]).c_str(), r.differs, r.firstDiff.c_str());
+        if (r.differs) printf("DIFFERS  %s: %" PRIu64 ", first %s\n", Narrow(files[i]).c_str(), r.differs, r.firstDiff.c_str());
         if (!r.refused.empty()) printf("REFUSED  %s: %s\n", Narrow(files[i]).c_str(), r.refused.c_str());
         if (csv) csv << CsvField(Narrow(files[i])) << ',' << r.records << ',' << r.differs << ',' << CsvField(r.firstDiff) << ',' << r.misses << ',' << CsvField(r.firstMiss) << ',' << CsvField(r.refused) << '\n';
     }
-    printf("plugins %zu, refused %llu, records compared %llu, records that read differently %llu in %llu plugins\n", files.size(), refused, records, differs, withDiffs);
-    printf("possible FormIDs flagged %llu in %llu plugins\n", misses, withMisses);
+    printf("plugins %zu, refused %" PRIu64 ", records compared %" PRIu64 ", records that read differently %" PRIu64 " in %" PRIu64 " plugins\n", files.size(), refused, records, differs, withDiffs);
+    printf("possible FormIDs flagged %" PRIu64 " in %" PRIu64 " plugins\n", misses, withMisses);
     printf("%.2f s\n", double(stop - start) / 1000.0);
     return differs ? 1 : 0;
 }
@@ -1952,7 +1953,7 @@ int CmdPlacementProof(const std::vector<std::wstring>& args) {
     }
     Editor ed(doc.get(), &data);
     std::ifstream in(std::filesystem::path(args[0]), std::ios::binary);
-    std::ofstream out(std::filesystem::path(args[1]), std::ios::binary);
+    std::ofstream out(skqe::platform::FsPath(args[1]), std::ios::binary);
     if (!in || !out) {
         fprintf(stderr, "cannot open the input or the output\n");
         return 2;
@@ -3057,6 +3058,7 @@ void FlushDeferredJournal(std::vector<skqe::edit::JournalGroup>* groups, const f
 }  // namespace
 
 int SkqeWMain(int argc, wchar_t** argv) {
+    skqe::platform::InitTextLocale();  // (Linux: %ls prints non-ASCII paths)
     if (argc < 2 || std::wstring(argv[1]) == L"help" || std::wstring(argv[1]) == L"--help") {
         Help();
         return argc < 2 ? 2 : 0;

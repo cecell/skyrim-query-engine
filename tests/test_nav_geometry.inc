@@ -232,7 +232,7 @@ void TestNavDecodeVanilla() {
     std::filesystem::path skyrim = std::filesystem::path(kBethDir) / L"Skyrim.esm";
     sqlite3* db = nullptr;
     if (!std::filesystem::exists(skyrim) || sqlite3_open_v2(kGroundTruth, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr) != SQLITE_OK) {
-        printf("  (vanilla navmesh decode skipped: Skyrim.esm or ground_truth.db not found)\n");
+        SKIP_TEST("vanilla navmesh decode skipped: Skyrim.esm or ground_truth.db not found");
         if (db) sqlite3_close(db);
         return;
     }
@@ -305,7 +305,7 @@ void TestNavDecodeVanilla() {
 void TestNavBethRoundTrip() {
     std::error_code ec;
     if (!std::filesystem::exists(kBethDir, ec)) {
-        printf("  (Bethesda-80 NAVM round trip skipped: %ls not found)\n", kBethDir);
+        SKIP_TEST("Bethesda-80 NAVM round trip skipped: %ls not found", kBethDir);
         return;
     }
     uint64_t plugins = 0, navms = 0, bad = 0, notDecoded = 0;

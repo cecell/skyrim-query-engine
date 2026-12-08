@@ -32,7 +32,9 @@ std::string IsoUtcNow() {
 // Case-insensitive component-wise comparison of two paths after resolving them (the second may not exist yet).
 std::vector<std::wstring> PathParts(const fs::path& p) {
     std::error_code ec;
-    fs::path c = fs::weakly_canonical(p, ec);
+    // the path the way the kernel reads it (Linux: backslashes are separators, a link is followed where it is met, so `link/..` is
+    // the parent of what the link points to), then past what does not exist yet
+    fs::path c = fs::weakly_canonical(fs::path(skqe::platform::KernelPath(p.wstring())), ec);
     if (ec) c = fs::absolute(p, ec);
     std::vector<std::wstring> parts;
     for (const auto& x : c) {
@@ -102,12 +104,14 @@ bool MoveFileTo(const fs::path& from0, const fs::path& to0) {
     fs::create_directories(to.parent_path(), ec);
     if (Exists(to)) return false;
     namespace pl = skqe::platform;
-    if (pl::MovePath(from, to)) return true;
+    // (a rename that never copies: across volumes the copy below goes to <to>.skqe-part, so no half-written file ever has the final
+    // name; MovePath's MoveFileW on Windows would copy by itself, straight to `to`)
+    if (pl::MoveNoCopy(from, to)) return true;
     if (!pl::ErrorIsCrossDevice(pl::LastError())) return false;
     const fs::path part = to.wstring() + L".skqe-part";
     pl::RemoveFile(part);
     if (!fs::copy_file(pl::ResolveCase(from), pl::ResolveCase(part), fs::copy_options::none, ec)) return false;
-    if (!pl::MovePath(part, to)) {
+    if (!pl::MoveNoCopy(part, to)) {
         pl::RemoveFile(part);
         return false;
     }
@@ -137,31 +141,22 @@ bool TestHookNumber(const char* name, long* out) {
     return true;
 }
 
-// One run at a time per out folder: the lock file is held open with no sharing, and is deleted when the handle closes, so a run
-// that dies releases it (a file left behind by a dead process is no lock).
+// One run at a time per out folder: a lock file that exists only while it is held (skqe::platform::FileLock::LockTemporary: no sharing and
+// delete-on-close on Windows, flock on Linux; removed with the lock, also when the process dies), so a run that dies releases it and a file
+// left behind by a dead process is no lock. It names the process that holds it.
 struct RunLock {
     skqe::platform::FileLock lock;
-    fs::path path;
     uint32_t error = 0;  // the system's error number of a failed Take; kHeld when another run holds the lock
     static constexpr uint32_t kHeld = 0xFFFFFFFFu;
     bool Take(const fs::path& p0) {
         const fs::path want = LP(p0);
-        if (!lock.Lock(want, false)) {
-            // held by another run when the file is there to be held; a folder (or a path that cannot be opened) is another failure
-            error = skqe::platform::IsFile(want) ? kHeld : skqe::platform::LastError();
+        const std::string who = "eslify run, process " + std::to_string(skqe::platform::ProcessId()) + "\r\n";
+        if (!lock.LockTemporary(want, who)) {
+            // (both numbers were captured by the failing call itself: nothing ran in between)
+            error = lock.Held() ? kHeld : lock.Error();
             return false;
         }
-        path = want;  // (only a lock taken is removed again)
-        const std::string who = "eslify run, process " + std::to_string(skqe::platform::ProcessId()) + "\r\n";
-        if (FILE* f = skqe::platform::OpenFile(path, "wb")) {
-            fwrite(who.data(), 1, who.size(), f);
-            fclose(f);
-        }
         return true;
-    }
-    ~RunLock() {
-        lock.Unlock();
-        if (!path.empty()) skqe::platform::RemoveFile(path);  // (a lock file left behind by a dead process is no lock)
     }
 };
 
@@ -181,12 +176,22 @@ std::string LowerPath(std::string s) {
 // A path an outside pass hands back must stay inside the folder it is relative to.
 bool SafeRelative(const std::wstring& rel) {
     if (rel.empty()) return false;
+    // (both separators: UnderDir joins a path with backslashes as folders on Linux too)
+    if (rel[0] == L'/' || rel[0] == L'\\' || (rel.size() > 1 && rel[1] == L':')) return false;
     const fs::path p(rel);
     if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
-    for (const auto& x : p)
-        if (x == L"..") return false;
+    size_t at = 0;
+    while (at <= rel.size()) {
+        size_t end = rel.find_first_of(L"/\\", at);
+        if (end == std::wstring::npos) end = rel.size();
+        if (rel.compare(at, end - at, L"..") == 0) return false;
+        at = end + 1;
+    }
     return true;
 }
+
+// A Skyrim-relative path (backslashes) under a folder, joined with this system's separator before any guard sees it.
+fs::path UnderDir(const fs::path& base, const std::string& rel) { return skqe::platform::JoinRel(base, Widen(rel)); }
 
 struct RunFile {
     std::string rel;     // relative to the out folder
@@ -212,8 +217,10 @@ int CheckOutFolder(const char* who, const fs::path& outDir, const std::wstring& 
     g_runData = data;
     if (!GuardedOutput("--out", (outDir / L"x.esp").wstring()) || !GuardedOutput("--out", (outDir / L"ESLification" / L"x").wstring())) return 2;
     // Nothing the run writes may lead, through a junction or a link under the out folder, into Data.
-    for (const wchar_t* sub : {L"x.esp", L"ESLification\\x", L"ESLification\\run.lock", L"ESLification\\projects\\x\\x"})
-        if (!RunPathOk(outDir / sub, "--out")) return 2;
+    // (each built from real path parts: on Linux a backslash is a file name character, and a link at out\ESLification would not be seen)
+    for (const fs::path& sub : {outDir / L"x.esp", outDir / L"ESLification" / L"x", outDir / L"ESLification" / L"run.lock",
+                                outDir / L"ESLification" / L"projects" / L"x" / L"x"})
+        if (!RunPathOk(sub, "--out")) return 2;
     bool fine = false;
     const bool outExists = fs::exists(LP(outDir), ec);
     if (ec) {

@@ -63,8 +63,8 @@ int RecoverProject(bool rollback, const fs::path& project) {
                 fprintf(stderr, "%s: the manifest lists %s, which is not a path inside the out folder: refused\n", who, e.rel.c_str());
                 return 2;
             }
-            e.dest = outDir / Widen(e.rel);
-            e.backup = project / L"backup" / Widen(e.rel);
+            e.dest = UnderDir(outDir, e.rel);
+            e.backup = UnderDir(project / L"backup", e.rel);
             e.sha = StrOf(f, "sha256");
             e.replacedSha = StrOf(f, "replaced_sha256");
             e.unchanged = BoolOfPlan(f, "unchanged");

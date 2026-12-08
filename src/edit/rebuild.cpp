@@ -681,9 +681,10 @@ namespace {
 bool ReadWhole(const std::wstring& path, Bytes* out) {
     FILE* fp = skqe::platform::OpenFile(std::filesystem::path(path), "rb");
     if (!fp) return false;
-    fseek(fp, 0, SEEK_END);
-    long long n = ftell(fp) < 0 ? 0 : static_cast<long long>(ftell(fp));  // (the file is read whole: a plugin fits a long)
-    fseek(fp, 0, SEEK_SET);
+    skqe::platform::Seek64(fp, 0, SEEK_END);
+    const int64_t end64 = skqe::platform::Tell64(fp);
+    const long long n = end64 < 0 ? 0 : static_cast<long long>(end64);  // (64-bit: a file of 2 GB or more is not empty)
+    skqe::platform::Seek64(fp, 0, SEEK_SET);
     out->resize(static_cast<size_t>(n));
     size_t got = n ? fread(out->data(), 1, out->size(), fp) : 0;
     fclose(fp);

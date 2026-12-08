@@ -833,7 +833,7 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
     for (const auto& [name, why] : untouched) {
         const std::filesystem::path p = compacted / Wide(name);
         std::error_code ec;
-        if (!std::filesystem::exists(p, ec)) continue;
+        if (!skqe::platform::Exists(p)) continue;  // (ignoring case: on Linux the plugin may be spelled differently on disk than in the plan)
         std::string now;
         auto st = stampOf.find(Lower(name));
         if (!FileSha256(p.wstring(), &now)) FAIL(name + ": cannot read it in the compacted folder");
@@ -845,8 +845,8 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
     {
         std::error_code ec;
         const std::filesystem::path strings = compacted / L"Strings";
-        if (std::filesystem::is_directory(strings, ec))
-            for (const auto& e : std::filesystem::directory_iterator(strings, ec)) {
+        if (skqe::platform::IsDir(strings))  // (ignoring case: a compacted folder may hold strings\ on Linux)
+            for (const auto& e : std::filesystem::directory_iterator(skqe::platform::ResolveCase(strings), ec)) {
                 if (!e.is_regular_file(ec)) continue;
                 const std::string n = Narrow(e.path().filename().wstring());
                 const std::filesystem::path orig = std::filesystem::path(data) / L"Strings" / e.path().filename();
@@ -861,7 +861,7 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
         const std::string& name = it.name;
         const std::filesystem::path savedPath = compacted / Wide(name);
         std::error_code ec;
-        if (!std::filesystem::exists(savedPath, ec)) {
+        if (!skqe::platform::Exists(savedPath)) {
             if (it.active) FAIL(name + ": not in the compacted folder");
             else WARN(name + ": not in the compacted folder (not active in the load order, so a run with it may have left it out)");
             continue;

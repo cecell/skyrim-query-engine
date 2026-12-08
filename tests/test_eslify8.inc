@@ -428,7 +428,7 @@ void TestPatchAfterRun() {
 void TestScanScripts() {
     std::error_code ec;
     if (!std::filesystem::exists(eslify5::kPex, ec)) {
-        printf("  (pex.exe not built: the scan script test is skipped)\n");
+        SKIP_TEST("pex.exe not built: the scan script test is skipped");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_eslify8_scan_pex";

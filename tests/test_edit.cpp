@@ -3643,7 +3643,7 @@ void TestDiffShowsVcBytes() {
     // skqe diff --raw names a record whose header's version-control bytes alone differ (skqe.exe beside this test).
     auto exe = ToolPath(L"skqe");
     if (!std::filesystem::exists(exe)) {
-        printf("skipped: no skqe.exe beside the test\n");
+        SKIP_TEST("no skqe.exe beside the test");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_tests_vc";
@@ -7210,6 +7210,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify9.inc"
 #include "test_eslify10.inc"
 #include "test_pathsep.inc"
+#include "test_guards.inc"
 #include "test_profile.inc"
 #include "test_ckregen.inc"
 #include "test_ckregen_regen.inc"
@@ -7821,6 +7822,7 @@ void TestRegenerateLocations() {
 }  // namespace
 
 int TestsMain(int argc, wchar_t** argv) {
+    skqe::platform::InitTextLocale();
     setvbuf(stdout, nullptr, _IONBF, 0);  // a crash in a test must not lose the lines before it
     std::wstring folder = (argc > 1 ? std::wstring(argv[1]) : std::wstring(L".")) + skqe::platform::kSep;
     g_testDataDir = folder;
@@ -7858,7 +7860,7 @@ int TestsMain(int argc, wchar_t** argv) {
         // Run just the eslify run tests (a quick loop while working on them).
         RunEslify4Tests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_JOURNAL")) {
@@ -7866,42 +7868,49 @@ int TestsMain(int argc, wchar_t** argv) {
         RunJournalTests();
         RunRenameTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_NIF")) {
         // Run just the NIF library tests (a quick loop while working on them).
         nif_tests::RunNifTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_ESLIFY5")) {
         // Run just the files-outside-the-plugins tests (a quick loop while working on them).
         TestEslifyFiles();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_ESLIFY6")) {
         TestEslifyRunOutside();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
+    if (GetEnvW(L"SKQE_ONLY_GUARDS")) {
+        TestGuards();
+        RemoveTestTemp();
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_ESLIFY8")) {
         TestEslifyFixes();
         TestEslifySeq();
         TestPathSeparators();
+        TestGuards();
         TestEslifyScanPatch();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_NAVNVPP")) {
         navnvpp_tests::RunNavNvppTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_NAVINT")) {
@@ -7909,42 +7918,42 @@ int TestsMain(int argc, wchar_t** argv) {
         navint_tests::RunNavIntegrityTests();
         navscan_tests::RunNavScanTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_PROFILE")) {
         // Run just the mod profile tests (a quick loop while working on them).
         profile_tests::RunProfileTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_CKREGEN")) {
         // Run just the regenerated-data tests (seq, regenerate): a quick loop while working on them.
         RunCkRegenTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_DECISIONS")) {
         // Run just the patch decision tests (a quick loop while working on them).
         decisions_tests::RunDecisionTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_DOORMARK")) {
         // Run just the door marker tests (a quick loop while working on them).
         navmark_tests::RunDoorMarkerTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_CW")) {
         // Just the count-width tests (a quick loop while working on them).
         RunCountWidthTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_CRASH")) {
@@ -7952,7 +7961,7 @@ int TestsMain(int argc, wchar_t** argv) {
         RunCrashRuleTests();
         RunEcznTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_COUNTS")) {
@@ -7961,7 +7970,7 @@ int TestsMain(int argc, wchar_t** argv) {
         RunCountTests();
         navgeom_tests::RunNavGeometryTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_MENU")) {
@@ -7986,7 +7995,7 @@ int TestsMain(int argc, wchar_t** argv) {
     if (GetEnvW(L"SKQE_ONLY_NAVPRIMS")) {
         navprims_tests::RunNavPrimsTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     if (GetEnvW(L"SKQE_ONLY_NAVFINALIZE")) {
@@ -7995,7 +8004,7 @@ int TestsMain(int argc, wchar_t** argv) {
         navops_tests::RunNavOpsTests();
         navprims_tests::RunNavPrimsTests();
         RemoveTestTemp();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     TestRoundTrip();
@@ -8034,7 +8043,7 @@ int TestsMain(int argc, wchar_t** argv) {
         TestEslifyMapRows();
         TestEslifyReviewPlan();
         TestEslifyReview();
-        printf("%d passed, %d failed\n", g_passed, g_failed);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
     TestEslifyMapText();
@@ -8051,6 +8060,7 @@ int TestsMain(int argc, wchar_t** argv) {
     TestEslifyFixes();
     TestEslifySeq();
     TestPathSeparators();
+    TestGuards();
     TestEslifyScanPatch();
     TestCellBlocks();
     TestSortMasters();

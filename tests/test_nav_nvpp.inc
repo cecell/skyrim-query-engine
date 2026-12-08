@@ -1550,7 +1550,7 @@ CkMatch CompareWithCk(const std::wstring& data, const std::wstring& ckOutput, co
 void TestNvppRealMasters() {
     const std::wstring data = kFinGameData;
     if (data.empty()) {
-        printf("  (NVPP against the real masters skipped: SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("NVPP against the real masters skipped: SKQE_GAME_DATA not set");
         return;
     }
     RealGraph rg(data, {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"});
@@ -1608,7 +1608,7 @@ void TestNvppRealMasters() {
 
 void TestNvppAgainstCk() {
     if (kFinBlackbox.empty() || kFinGameData.empty()) {
-        printf("  (NVPP against the Creation Kit's runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("NVPP against the Creation Kit's runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set");
         return;
     }
     const std::wstring bb = kFinBlackbox + L"\\08-nvpp\\outputs\\";

@@ -151,8 +151,14 @@ void JournalSpool::Append(const std::string& line) {
     if (mem.size() < (4u << 20)) return;
     if (!handle) {
         static std::atomic<unsigned> counter{0};
-        const std::wstring name = skqe::platform::TempDir() + L"skj" + std::to_wstring(skqe::platform::ProcessId()) + L"_" + std::to_wstring(++counter) + L".tmp";
-        FILE* f = skqe::platform::OpenFile(std::filesystem::path(name), "wb");
+        // Created exclusively ("x": O_EXCL / CREATE_NEW, which never follows a link planted at the name in a shared temp folder); a name
+        // that is taken gives the next one.
+        FILE* f = nullptr;
+        std::wstring name;
+        for (int attempt = 0; attempt < 100 && !f; ++attempt) {
+            name = skqe::platform::TempDir() + L"skj" + std::to_wstring(skqe::platform::ProcessId()) + L"_" + std::to_wstring(++counter) + L".tmp";
+            f = skqe::platform::OpenFile(std::filesystem::path(name), "wbx");
+        }
         if (!f) return;  // stays in memory
         file = name;
         handle = f;
@@ -196,8 +202,9 @@ std::wstring JournalFolder() {
     if (!s.folder.empty()) return s.folder;
     std::wstring env;
     if (SkqeWEnv("SKQE_W_JOURNAL", &env)) return env;
-    std::wstring local;
-    if (!skqe::platform::GetEnv("LOCALAPPDATA", &local) || local.empty()) local = skqe::platform::LocalAppDataDir();  // (the variable first: a run can point it elsewhere)
+    // (Windows: %LOCALAPPDATA% first, a run can point it elsewhere; Linux: $XDG_DATA_HOME or ~/.local/share, never %LOCALAPPDATA%: a
+    // Windows-style value inherited through WSLENV, Wine or Proton is no folder here)
+    const std::wstring local = skqe::platform::UserDataDir();
     if (!local.empty()) {
         // %LOCALAPPDATA%\skqe-w\journal (Linux: $XDG_DATA_HOME or ~/.local/share, then skqe-w/journal); a journal kept under the old name
         // (skqeedit/journal) is used as it is while there is no new folder: the user's data is never moved.
@@ -1314,13 +1321,13 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
             // A file that does not end with a newline (a write that was cut short) gets one first: the torn line stays one bad
             // line and does not take this group's header with it.
             std::string prefix;
-            if (fseek(f, 0, SEEK_END) == 0) {
-                const long size = ftell(f);
-                if (size > 0 && fseek(f, size - 1, SEEK_SET) == 0) {
+            if (skqe::platform::Seek64(f, 0, SEEK_END) == 0) {
+                const int64_t size = skqe::platform::Tell64(f);
+                if (size > 0 && skqe::platform::Seek64(f, size - 1, SEEK_SET) == 0) {
                     const int last = fgetc(f);
                     if (last != EOF && last != '\n') prefix = "\n";
                 }
-                fseek(f, 0, SEEK_END);  // (appends go to the end whatever the position)
+                skqe::platform::Seek64(f, 0, SEEK_END);  // (appends go to the end whatever the position)
             }
             bool ok = true;
             if (body.file.empty()) {

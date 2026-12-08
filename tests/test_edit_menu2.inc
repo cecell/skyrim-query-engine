@@ -98,8 +98,11 @@ void TestMenuOverwriteFailureKeepsSession() {
     const int n = MenuNumber(in, "Test.esp:000800", "ACBS.Level");
     // A person (--keep-going: the script goes on as a person would): the edit stays, /diff and /ops show it, a save
     // elsewhere has it.
+    const uint64_t t0 = TickCount();
     MenuRun r = RunMenu(L"edit " + Q(in) + L" --form Test.esp:000800 --overwrite --keep-going",
                         Line(n) + "5\n/save " + Line(in) + "/diff\n/ops\n/save " + Line(other) + "/exit\n");
+    // a read-only input is refused at once: the move retries a held file for ten seconds, which a read-only attribute never ends
+    CHECK(TickCount() - t0 < 7000);
     CHECK(r.code == 0);
     CHECK(Has(r.out, "not saved") && Has(r.out, "keeps its 1 change"));
     CHECK(Has(r.out, "ACBS.Level") && Has(r.out, "\"value\":\"5\""));
@@ -195,7 +198,7 @@ void TestMenuGuardsAndState() {
 void TestMenuFindRowPlugin() {
     std::filesystem::path skqe = EditExe().parent_path() / kSkqeExe;
     if (!std::filesystem::exists(skqe)) {
-        printf("  (skqe.exe not built beside the tests: /find row test skipped)\n");
+        SKIP_TEST("skqe.exe not built beside the tests: /find row test skipped");
         return;
     }
     auto temp = MenuTemp(L"menu_findrow");

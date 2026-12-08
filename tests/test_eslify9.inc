@@ -39,7 +39,7 @@ void TestRunReports() {
 // still names an old tint of this plugin (a bug found by real runs).
 void TestFaceGenForeignTint() {
     if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
-        printf("  (TestFaceGenForeignTint skipped: NIF support not built)\n");
+        SKIP_TEST("TestFaceGenForeignTint skipped: NIF support not built");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_eslify8_facetint";
@@ -61,7 +61,7 @@ void TestFaceGenForeignTint() {
 // Every file operation works past MAX_PATH: an out folder nested so that a staged FaceGen path is over 300 characters.
 void TestLongPaths() {
     if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
-        printf("  (TestLongPaths skipped: NIF support not built)\n");
+        SKIP_TEST("TestLongPaths skipped: NIF support not built");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_eslify8_long";

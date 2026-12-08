@@ -35,7 +35,7 @@ std::unique_ptr<Document> Document::Open(const std::wstring& path, std::string* 
     d->map_ = std::make_unique<skqe::platform::MappedFile>();
     bool cannotOpen = false;
     if (!d->map_->Open(std::filesystem::path(path), &cannotOpen)) {
-        *error = cannotOpen ? "cannot open file" : "cannot map file";
+        *error = cannotOpen ? "cannot open file (error " + std::to_string(skqe::platform::LastError()) + ")" : "cannot map file";
         return nullptr;
     }
     d->size_ = d->map_->size();

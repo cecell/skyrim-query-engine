@@ -400,16 +400,16 @@ void TestOptionValues() {
     std::filesystem::remove_all(temp, ec);
 }
 
-// The cross-volume branch of the move: an out folder whose seq\ is a junction onto another volume. The staged file (on the out
-// folder's volume) moves into it by copy + rename, a replaced file goes to the backup the same way. Skipped (said) when there is no
-// second writable fixed volume.
+// A folder on another volume that this process can write to, or empty: Windows, a second fixed drive; Linux, /dev/shm (a tmpfs) when it is
+// not the volume of the test folder.
+std::filesystem::path MakeForeignVolumeFolder() {
+    std::error_code ec;
+    std::filesystem::path foreign;
 #ifdef _WIN32
-void TestCrossVolumeMove() {
     wchar_t vol[MAX_PATH];
     GetVolumePathNameW(TestTemp().wstring().c_str(), vol, MAX_PATH);
     DWORD serial = 0;
     GetVolumeInformationW(vol, nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
-    std::filesystem::path foreign;
     const DWORD drives = GetLogicalDrives();
     for (int i = 0; i < 26 && foreign.empty(); ++i) {
         if (!(drives & (1u << i))) continue;
@@ -417,23 +417,48 @@ void TestCrossVolumeMove() {
         if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
         DWORD s2 = 0;
         if (!GetVolumeInformationW(root.c_str(), nullptr, 0, &s2, nullptr, nullptr, nullptr, 0) || s2 == serial) continue;
-        std::error_code ec;
         std::filesystem::path cand = std::filesystem::path(root) / (L"skqe_xvol_test_" + std::to_wstring(CurrentProcessId()));
         if (std::filesystem::create_directories(cand, ec)) foreign = cand;
     }
+#else
+    skqe::platform::FileIdentity a{}, b{};
+    if (skqe::platform::IdentityOf(TestTemp(), &a) && skqe::platform::IdentityOf(std::filesystem::path(L"/dev/shm"), &b) && a.volume != b.volume) {
+        std::filesystem::path cand = std::filesystem::path(L"/dev/shm") / (L"skqe_xvol_test_" + std::to_wstring(CurrentProcessId()));
+        if (std::filesystem::create_directories(cand, ec)) foreign = cand;
+    }
+#endif
+    return foreign;
+}
+
+// The cross-volume branch of the move: an out folder whose seq\ is a link onto another volume. The staged file (on the out folder's
+// volume) moves into it by copy + rename of a .skqe-part file (so a file cut short never has the final name), a replaced file goes to the
+// backup the same way. Skipped (said) when there is no second writable volume.
+void TestCrossVolumeMove() {
+    const std::filesystem::path foreign = MakeForeignVolumeFolder();
     if (foreign.empty()) {
-        printf("  (no second writable fixed volume: the cross-volume move is not tested)\n");
+        SKIP_TEST("no second writable volume: the cross-volume move is not tested");
         return;
     }
-    auto temp = TestTemp() / L"skqeedit_eslify10_xvol";
+    namespace pl = skqe::platform;
     std::error_code ec;
+    // The platform move never copies: across volumes it fails with the cross-device error and leaves nothing under the final name.
+    {
+        const auto from = TestTemp() / L"xvol_from.bin";
+        WriteText(from, "bytes");
+        const auto to = foreign / L"xvol_to.bin";
+        CHECK(!pl::MoveNoCopy(from, to));
+        CHECK(pl::ErrorIsCrossDevice(pl::LastError()));
+        CHECK(!pl::Exists(to) && pl::Exists(from));
+        pl::RemoveFile(from);
+    }
+    auto temp = TestTemp() / L"skqeedit_eslify10_xvol";
     std::filesystem::remove_all(temp, ec);
     Fixture(temp);
     auto o = temp / L"out";
     std::filesystem::create_directories(o / L"ESLification");
     PutBytes(foreign / L"Test.seq", Le({0x01009999}));  // an old file there: it is replaced (moved to the backup across volumes)
     if (!E4Junction(o / L"seq", foreign)) {
-        printf("  (no junction could be made: the cross-volume move is not tested)\n");
+        SKIP_TEST("no folder link could be made: the cross-volume move is not tested");
         std::filesystem::remove_all(foreign, ec);
         return;
     }
@@ -446,20 +471,17 @@ void TestCrossVolumeMove() {
     const auto proj = E4Project(o, false);
     CHECK(ReadBytes(proj / L"backup" / L"seq" / L"Test.seq") == Le({0x01009999}));
     CHECK(StrAt(ReadJsonFile(proj / L"out_manifest.json"), "state") == "done");
-    // remove the junction (not its contents) before the folders go
+    // remove the link (not its contents) before the folders go
     std::filesystem::remove(o / L"seq", ec);
     std::filesystem::remove_all(foreign, ec);
     std::filesystem::remove_all(temp, ec);
 }
-#else
-void TestCrossVolumeMove() { SKIP_TEST("the cross-volume move test looks for a second Windows drive"); }
-#endif
 
 // M1: a face copied from another NPC (00002001.nif names NPC 00002000's tint) is renumbered with the tint of the NPC it names; the
 // mesh is not required to name its own NPC's new tint, and the re-read still fails on any old tint of a moved NPC.
 void TestSharedFace() {
     if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
-        printf("  (TestSharedFace skipped: NIF support not built)\n");
+        SKIP_TEST("TestSharedFace skipped: NIF support not built");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_eslify10_shared";

@@ -153,7 +153,7 @@ inline void Run(const std::wstring& patterns) {
         inbox.Wait(4, 3000);  // its removal: another report
     }
 #else
-    fprintf(stderr, "skipped: watch: a file held open for writing (Linux has no sharing modes to see it by)\n");
+    SKIP_TEST("watch: a file held open for writing (Linux has no sharing modes to see it by)");
 #endif
     w.Stop();
 
@@ -181,7 +181,7 @@ inline void Run(const std::wstring& patterns) {
             // inotify queues 16384 events by default: this burst fits, so it comes as a list of changes, not "look again".
             SYNC_CHECK(burst.got[0].dbs.size() == 1, "watch: one report for the burst");
             if (!burst.got[0].dbs.empty() && !burst.got[0].dbs[0].rescan)
-                fprintf(stderr, "skipped: watch: overflow means look again (the burst fit in inotify's queue)\n");
+                SKIP_TEST("watch: overflow means look again (the burst fit in inotify's queue)");
 #endif
             printf("watch: 3000 files written in %.2f s, one report %.2f s after the last\n", wrote,
                    std::chrono::duration<double>(burst.when[0] - t0).count() - wrote);

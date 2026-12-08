@@ -215,6 +215,12 @@ bool ParseTime(const std::string& textIn, bool until, std::string* out) {
         if (at != t.size()) return false;  // trailing text
     }
     if (M < 1 || M > 12 || D < 1 || D > 31 || h > 23 || m > 59 || s > 59) return false;
+    {
+        // a day the month does not have (2026-02-31) is no date: mktime would roll it into March
+        static const int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        const bool leap = (Y % 4 == 0 && Y % 100 != 0) || Y % 400 == 0;
+        if (D > kDays[M - 1] + (M == 2 && leap ? 1 : 0)) return false;
+    }
     std::tm tmv{};
     tmv.tm_year = Y - 1900, tmv.tm_mon = M - 1, tmv.tm_mday = D, tmv.tm_hour = h, tmv.tm_min = m, tmv.tm_sec = s;
     tmv.tm_isdst = -1;

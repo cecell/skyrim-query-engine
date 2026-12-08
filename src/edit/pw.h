@@ -10,9 +10,9 @@ inline const wchar_t* PW(const wchar_t* w) { return w; }
 inline const char* PW(const std::string& s) { return s.c_str(); }
 inline const char* PW(const char* s) { return s; }
 inline const wchar_t* PW(const std::filesystem::path& p) {
-    thread_local std::wstring ring[8];
+    thread_local std::wstring ring[16];  // (at most 4 paths are given to one call today)
     thread_local unsigned at = 0;
-    std::wstring& slot = ring[at++ % 8];
+    std::wstring& slot = ring[at++ % 16];
     slot = p.wstring();
     return slot.c_str();
 }

@@ -525,7 +525,6 @@ void TestEslifyRunStalePlanAndReuse() {
 
 // H2: an out file that is a hard link of a Data file (a mod manager's deploy) is never written into: moved away, not
 // overwritten; and when it cannot be moved (open in another program) the run stops before touching anything.
-#ifdef _WIN32
 void TestEslifyRunHardlinkedDestination() {
     auto temp = TestTemp() / L"skqeedit_eslify4_hardlink";
     std::error_code ec;
@@ -543,6 +542,7 @@ void TestEslifyRunHardlinkedDestination() {
     const auto dataBefore = E4Tree(data);
     const auto outBefore = E4OutsideProjects(o);
     int rc = 0;
+#ifdef _WIN32
     {
         HANDLE h = CreateFileW((o / L"Act.esp").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         CHECK(h != INVALID_HANDLE_VALUE);
@@ -551,6 +551,9 @@ void TestEslifyRunHardlinkedDestination() {
         CHECK(E4Tree(data) == dataBefore && E4OutsideProjects(o) == outBefore);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
+#else
+    SKIP_TEST("a destination held open without delete sharing is a Windows case (the hard link part runs here)");
+#endif
     const Bytes oldAct = ReadBytes(data / L"Act.esp");
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
     CHECK(rc == 0);
@@ -559,9 +562,6 @@ void TestEslifyRunHardlinkedDestination() {
     CHECK(ReadBytes(E4Project(o, false) / L"backup" / L"Act.esp") == oldAct);
     std::filesystem::remove_all(temp, ec);
 }
-#else
-void TestEslifyRunHardlinkedDestination() { SKIP_TEST("needs a file held open without delete sharing (Windows)"); }
-#endif
 
 // H3: a junction under the out folder that leads into --data: nothing is written there.
 void TestEslifyRunJunctionIntoData() {

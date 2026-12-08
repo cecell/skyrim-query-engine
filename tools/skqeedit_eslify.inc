@@ -81,8 +81,7 @@ std::wstring DefaultPluginsTxt() {
     const std::wstring local = skqe::platform::GameWindowsFolder("LOCALAPPDATA");  // (Linux: inside the game's Proton prefix)
     if (local.empty()) return {};
     fs::path p = fs::path(local) / L"Skyrim Special Edition" / L"Plugins.txt";
-    std::error_code ec;
-    return fs::exists(p, ec) ? p.wstring() : std::wstring();
+    return skqe::platform::Exists(p) ? p.wstring() : std::wstring();  // (ignoring case: the game folder's own spelling is Plugins.txt, a Proton prefix may hold plugins.txt)
 }
 
 // plan.sha256 beside plan.json: the SHA-256 of plan.json, so a hand-edited plan is refused (PlanCheck).

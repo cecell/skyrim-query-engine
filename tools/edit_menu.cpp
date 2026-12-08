@@ -860,9 +860,21 @@ fs::path Normalised(const std::wstring& in) {
     if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) p = L"\\\\" + p.substr(8);
     else if (p.rfind(L"\\\\?\\", 0) == 0 || p.rfind(L"\\\\.\\", 0) == 0) p = p.substr(4);
     std::error_code ec;
-    fs::path a = fs::absolute(fs::path(p), ec);
+    // (the way the kernel reads it: on Linux a link is followed where it is met, so `link/..` is the parent of its target)
+    fs::path a(skqe::platform::KernelPath(p));
     fs::path c = fs::weakly_canonical(a, ec);
     return ec ? a : c;
+}
+
+// The parts of a path, lower case, with no empty part (a trailing separator): paths are compared part by part, on every system.
+std::vector<std::string> PathParts(const fs::path& p) {
+    std::vector<std::string> parts;
+    for (const auto& x : p) {
+        std::string s = Lower(N(x.wstring()));
+        while (!s.empty() && (s.back() == '\\' || s.back() == '/')) s.pop_back();
+        if (!s.empty()) parts.push_back(std::move(s));
+    }
+    return parts;
 }
 
 // Whether the menu may write `out`: never directly in the game's folder (the folder that holds SkyrimSE.exe), never in
@@ -871,13 +883,13 @@ fs::path Normalised(const std::wstring& in) {
 bool GuardOutput(const std::wstring& out, const std::wstring& dataDir, std::string* why) {
     const fs::path o = Normalised(out);
     std::error_code ec;
-    if (fs::exists(o.parent_path() / L"SkyrimSE.exe", ec)) {
+    if (skqe::platform::Exists(o.parent_path() / L"SkyrimSE.exe")) {
         *why = "refused: " + N(o.wstring()) + " is in the game's folder (" + N(o.parent_path().wstring()) +
                ", which holds SkyrimSE.exe); the game's files are never written: write elsewhere";
         return false;
     }
     for (fs::path p = o.parent_path(); !p.empty(); p = p.parent_path()) {
-        if (Lower(N(p.filename().wstring())) == "data" && fs::exists(p.parent_path() / L"SkyrimSE.exe", ec)) {
+        if (Lower(N(p.filename().wstring())) == "data" && skqe::platform::Exists(p.parent_path() / L"SkyrimSE.exe")) {
             *why = "refused: " + N(o.wstring()) + " is in the game's Data folder (" + N(p.wstring()) +
                    ", SkyrimSE.exe beside it); the game's files are never written: write elsewhere";
             return false;
@@ -886,9 +898,9 @@ bool GuardOutput(const std::wstring& out, const std::wstring& dataDir, std::stri
     }
     if (!dataDir.empty()) {
         const fs::path d = Normalised(dataDir);
-        std::wstring a = Wd(Lower(N(o.parent_path().wstring()))) + L"\\", dd = Wd(Lower(N(d.wstring())));
-        if (dd.empty() || dd.back() != L'\\') dd += L'\\';
-        if (a.rfind(dd, 0) == 0) {
+        // (part by part, not as text with a separator appended: the output's folder is inside --data, or is it, at any depth)
+        const std::vector<std::string> a = PathParts(o.parent_path()), dd = PathParts(d);
+        if (!dd.empty() && a.size() >= dd.size() && std::equal(dd.begin(), dd.end(), a.begin())) {
             *why = "refused: " + N(o.wstring()) + " is inside the --data folder (" + N(d.wstring()) + "), the game's Data folder: write elsewhere";
             return false;
         }
@@ -957,6 +969,17 @@ void Menu::Save(const std::string& arg, bool* eof) {
             if (!jw.empty()) Note("warning: " + jw);
         }
         return;
+    }
+    // A read-only input is refused here, at once: the move below retries a locked file for ten seconds, and a read-only attribute never
+    // goes away by itself.
+    {
+        skqe::platform::FileInfo fi;
+        if (skqe::platform::Stat(out, &fi) && fi.readOnly) {
+            Refuse("not saved: the input could not be replaced (it is read-only); the session keeps its " + std::to_string(log_.size()) +
+                       " change(s): save to another file",
+                   eof);
+            return;
+        }
     }
     // Onto the input: written beside it, the input released (it is mapped), then replaced. Either way the session
     // goes on with its edits: from the saved file, or (the input could not be replaced) replayed onto the input.

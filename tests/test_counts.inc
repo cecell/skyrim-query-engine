@@ -585,7 +585,7 @@ void TestUpgradeLeCounts() {
     const char* given = std::getenv("SKQE_LE_PLUGIN");
     const std::filesystem::path src = given ? std::filesystem::path(given) : std::filesystem::path();
     if (src.empty() || !std::filesystem::exists(src)) {
-        printf("  (SKQE_LE_PLUGIN is not set to an Oldrim plugin: the upgrade-le count test is skipped)\n");
+        SKIP_TEST("SKQE_LE_PLUGIN is not set to an Oldrim plugin: the upgrade-le count test is skipped");
         return;
     }
     Bytes in = ReadBytes(src);  // read into memory; the source is never written

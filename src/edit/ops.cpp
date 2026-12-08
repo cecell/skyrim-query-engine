@@ -11802,6 +11802,9 @@ namespace {
 
 std::wstring FullPath(const std::wstring& p) { return skqe::platform::FullPath(p); }
 
+// What a write to `p` reaches (links resolved, `link/..` the way the kernel reads it): the path the output guards look at.
+std::wstring KernelPath(const std::wstring& p) { return skqe::platform::KernelPath(p); }
+
 // A full path in the extended form when it is long (names past MAX_PATH only work so, on Windows); shorter ones stay as they are.
 std::wstring LongForm(const std::wstring& full) { return full.size() < 240 ? full : skqe::platform::ExtendedPath(full); }
 
@@ -11843,7 +11846,7 @@ bool InGameData(std::wstring folder) {
 const char* const kGameFolderRefusal = "never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
 
 bool InGameFolder(const std::wstring& path) {
-    std::wstring full = FullPath(path);
+    std::wstring full = KernelPath(path);
     size_t slash = full.find_last_of(L"\\/");
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
     std::wstring existing = folder;
@@ -11856,7 +11859,7 @@ bool InGameFolder(const std::wstring& path) {
 }
 
 bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<std::wstring>& inputs, std::string* why) {
-    std::wstring full = FullPath(path);
+    std::wstring full = KernelPath(path);
     size_t slash = full.find_last_of(L"\\/");
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
     // The nearest folder that exists: the output's own, or the one its missing folders would be made in.

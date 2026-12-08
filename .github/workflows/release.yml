@@ -2,7 +2,8 @@
 #
 #   git tag v0.91 && git push origin v0.91   build, test, package, hash, scan, publish the GitHub
 #                                            release, upload to Nexus Mods (mod 198184): the Windows
-#                                            zip and the Linux zip, each a main file of its own
+#                                            zip and the Linux zip, each a main file of its own;
+#                                            both hold skqe and skqe-w (with the data files skqe-w reads)
 #   Actions > Release > Run workflow         the same, stopping before anything is published
 #
 # The tag must match the version in CMakeLists.txt, and release_notes/<version>.md must exist. Its
@@ -81,8 +82,19 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           $stage = New-Item -ItemType Directory -Force "stage/skqe-$env:VERSION"
-          Copy-Item build\skqe.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md $stage
+          Copy-Item build\skqe.exe, build\skqe-w.exe, README.md, SKQE_W_REFERENCE.md, LICENSE, THIRD_PARTY_NOTICES.md $stage
+          # skqe-w reads these next to itself (skqe has its own built in).
+          Copy-Item build\field_order.csv, build\catalog_open.csv, build\validation_rules.csv, build\persistence_reasons.csv, build\patterns.json $stage
           Copy-Item -Recurse LICENSES $stage
+          # The packaged skqe-w, run from its package folder, must find every data file.
+          Push-Location $stage
+          .\skqe-w.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'skqe-w --version failed' }
+          .\skqe-w.exe describe --type WEAP --field EDID | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'the packaged skqe-w does not run (describe)' }
+          .\skqe-w.exe rules | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'the packaged skqe-w does not run (rules)' }
+          Pop-Location
           $dist = New-Item -ItemType Directory -Force dist
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/skqe-$env:VERSION.zip"
           Copy-Item build\skqe.exe $dist
@@ -187,18 +199,26 @@ jobs:
 
       - name: Build and test
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=OFF -DCMAKE_CXX_FLAGS="-Wformat"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=OFF -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
-          build/skqeedit_tests build
+          # Every skipped test is counted and printed; more than the 35 this runner has (no NIF, no pex, no game data) means a test stopped running.
+          set -o pipefail
+          build/skqeedit_tests build | tee skqeedit_tests.log
+          skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
+          echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$skipped" ] || [ "$skipped" -gt 35 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
           # The exe alone in a folder must find every data file built in.
           mkdir alone && cp build/skqe alone/
           alone/skqe --version | tee alone/version.txt
           if grep -q "NOT FOUND" alone/version.txt; then exit 1; fi
           build/skqe-w --version
-          # What the binary needs from the system: glibc only.
+          # What the binary needs from the system: glibc only, and no newer than the 2.38 the release notes promise.
           for exe in skqe skqe-w; do
-            objdump -T build/$exe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+            need=$(objdump -T build/$exe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            echo "$exe needs $need" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ -z "$need" ]; then echo "no glibc version found in $exe" && exit 1; fi
+            if [ "$(printf '%s\n' "${need#GLIBC_}" 2.38 | sort -V | tail -1)" != "2.38" ]; then echo "$exe needs $need, newer than glibc 2.38" && exit 1; fi
             if objdump -T build/$exe | grep -q GLIBCXX; then echo "libstdc++ is not linked in ($exe)" && exit 1; fi
           done
 
@@ -206,10 +226,12 @@ jobs:
         run: |
           stage="stage/skqe-$VERSION-linux-x86_64"
           mkdir -p "$stage" dist-linux
-          cp build/skqe build/skqe-w README.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          cp build/skqe build/skqe-w README.md SKQE_W_REFERENCE.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
           # skqe-w reads these next to itself (skqe has its own built in).
           cp build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json "$stage/"
           cp -r LICENSES "$stage/"
+          # The packaged skqe-w, run from its package folder, must find every data file.
+          (cd "$stage" && ./skqe-w --version && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
           tar -C stage -czf "dist-linux/skqe-$VERSION-linux-x86_64.tar.gz" "skqe-$VERSION-linux-x86_64"
           (cd stage && zip -qr -X "../dist-linux/skqe-$VERSION-linux-x86_64.zip" "skqe-$VERSION-linux-x86_64")
           (cd dist-linux && sha256sum *.tar.gz *.zip > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt) | tee -a "$GITHUB_STEP_SUMMARY"

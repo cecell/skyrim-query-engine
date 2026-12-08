@@ -222,7 +222,7 @@ void TestNifTypedWrappers() {
 
 void TestNifSmoke() {
     if (!Built()) {
-        printf("  (NIF smoke tests skipped: NIF support not built)\n");
+        SKIP_TEST("NIF smoke tests skipped: NIF support not built");
         return;
     }
     const std::vector<uint8_t> cube(kCubeNif, kCubeNif + sizeof kCubeNif);
@@ -999,13 +999,13 @@ void TestNifBoundsAgainstObnd(const VanillaRun& run, const std::wstring& data) {
 
 void RunNifVanillaTests() {
     if (!Built()) {
-        printf("  (vanilla NIF tests skipped: NIF support not built)\n");
+        SKIP_TEST("vanilla NIF tests skipped: NIF support not built");
         return;
     }
     const std::wstring data = EnvW(L"SKQE_GAME_DATA");
     std::error_code ec;
     if (data.empty() || !std::filesystem::is_directory(data, ec)) {
-        printf("  (vanilla NIF tests skipped: SKQE_GAME_DATA does not name the game's Data folder)\n");
+        SKIP_TEST("vanilla NIF tests skipped: SKQE_GAME_DATA does not name the game's Data folder");
         return;
     }
     VanillaRun run;
@@ -1023,7 +1023,7 @@ void RunNifVanillaTests() {
         else printf("  (%ls: %s)\n", name, PW(err));
     }
     if (run.archives.empty()) {
-        printf("  (vanilla NIF tests skipped: no Skyrim - Meshes archive in the Data folder)\n");
+        SKIP_TEST("vanilla NIF tests skipped: no Skyrim - Meshes archive in the Data folder");
         return;
     }
     size_t seen = 0;

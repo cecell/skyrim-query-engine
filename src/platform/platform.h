@@ -118,6 +118,26 @@ std::wstring FindOnPath(const std::wstring& name);
 // A path for std::filesystem calls that works for any length: Windows, the absolute path in its \\?\form; Linux, the path resolved as ResolveCase does,
 // made absolute. The path as given when it cannot be made absolute.
 std::filesystem::path LongFsPath(const std::filesystem::path& p);
+// The absolute path a write to `p` reaches, for deciding whether it lands inside a folder (the guards of "never writes into the game
+// folder / --data"). Windows: GetFullPathName (what the kernel opens: `..` is collapsed before it sees the path). Linux: the path the
+// way open() resolves it: '\' is a separator and a part is looked up ignoring case (ResolveCase), then walked from the root, a
+// link replaced by its target (an absolute or a relative one, a dangling one too) at the moment it is met, so `link/..` is the parent
+// of what the link points to, never the link's own parent. Parts that do not exist stay as given.
+std::wstring KernelPath(const std::wstring& p);
+// A Skyrim-relative path (backslashes or slashes) joined under a folder with this system's separator: on Linux '\' is a file name
+// character, so a path built as `base / L"SKSE\\Plugins\\a.ini"` would be one name that no guard sees through.
+inline std::filesystem::path JoinRel(const std::filesystem::path& base, std::wstring_view rel) {
+    std::wstring w(rel);
+    for (wchar_t& c : w)
+        if (c == L'/' || c == L'\\') c = static_cast<wchar_t>(
+#ifdef _WIN32
+            L'\\'
+#else
+            L'/'
+#endif
+        );
+    return base / w;
+}
 // The executable's own path.
 std::wstring ExePath();
 // The folder for temporary files, with a trailing separator.
@@ -126,6 +146,10 @@ std::wstring TempDir();
 // (Linux: $XDG_CONFIG_HOME or ~/.config). Documents: the Documents folder (Linux: $XDG_DOCUMENTS_DIR or ~/Documents).
 // Empty when unknown.
 std::wstring LocalAppDataDir();
+// The per-user data folder for the tools' own files. Windows: %LOCALAPPDATA% when it is set (a run can point it elsewhere), else the
+// known folder. Linux: LocalAppDataDir(); %LOCALAPPDATA% is never read there (a Windows-style value inherited through WSLENV, Wine or
+// Proton is no folder of this system).
+std::wstring UserDataDir();
 std::wstring ConfigDir();
 std::wstring DocumentsDir();
 std::wstring HomeDir();
@@ -141,6 +165,21 @@ void SetEnv(const char* name, const std::wstring& value);  // an empty value rem
 
 // fopen with a UTF-8 mode ("rb", "wb", ...). nullptr on failure.
 FILE* OpenFile(const std::filesystem::path& p, const char* mode);
+// fseek / ftell with 64-bit offsets (a file of 2 GB or more: `long` is 32 bits on Windows).
+inline int Seek64(FILE* f, int64_t offset, int whence) {
+#ifdef _WIN32
+    return _fseeki64(f, offset, whence);
+#else
+    return fseeko(f, static_cast<off_t>(offset), whence);
+#endif
+}
+inline int64_t Tell64(FILE* f) {
+#ifdef _WIN32
+    return _ftelli64(f);
+#else
+    return static_cast<int64_t>(ftello(f));
+#endif
+}
 // The 100 ns ticks since 1601-01-01 UTC (FILETIME) of a Unix time and back.
 int64_t FileTimeFromUnix(int64_t seconds, int64_t nanoseconds = 0);
 int64_t UnixFromFileTime(int64_t fileTime);
@@ -165,6 +204,11 @@ bool ReadPrefix(const std::filesystem::path& p, uint64_t maxBytes, std::vector<u
 bool MoveReplacing(const std::filesystem::path& from, const std::filesystem::path& to);
 // Move or rename a file or folder; false when `to` exists (MoveFileW / rename after a check).
 bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to);
+// Rename a file to a place where nothing is, in one step on one volume: false when `to` exists (nothing is replaced, the check and the
+// move are one call on Linux: renameat2 RENAME_NOREPLACE), and false with ErrorIsCrossDevice(LastError()) when the two are on different
+// volumes: it never copies, so a file never shows up half written under its final name (MoveFileW would copy across volumes by itself;
+// this is MoveFileExW with no flags).
+bool MoveNoCopy(const std::filesystem::path& from, const std::filesystem::path& to);
 // A hard link `link` to the existing file `target` (CreateHardLinkW / link).
 bool HardLink(const std::filesystem::path& link, const std::filesystem::path& target);
 // Delete a file. sharingViolation: set when another program holds it open (Windows only).
@@ -287,10 +331,24 @@ public:
     FileLock& operator=(const FileLock&) = delete;
     // wait: block until the lock is free; otherwise false at once when someone else holds it.
     bool Lock(const std::filesystem::path& p, bool wait);
+    // A lock file that exists only while it is held (a run lock): taken without waiting, `text` is written into it through the locked
+    // handle, and it is deleted when the lock is released or the process dies, with no moment in which another process could hold the
+    // name that is being deleted. Windows: opened with no sharing and delete-on-close (a second opener fails with a sharing violation).
+    // Linux: flock, the file removed while still locked, and a lock is taken only on a file the path still names (checked after the
+    // lock, retried otherwise).
+    bool LockTemporary(const std::filesystem::path& p, const std::string& text);
     void Unlock();
+    // After a failed Lock / LockTemporary: the system's error number captured at the failing call (LastError's numbering), and whether it
+    // said another process holds the lock (a sharing violation / lock violation / EWOULDBLOCK), as opposed to a file that cannot be opened.
+    uint32_t Error() const { return error_; }
+    bool Held() const { return held_; }
 
 private:
     intptr_t h_ = -1;
+    uint32_t error_ = 0;
+    bool held_ = false;
+    bool temporary_ = false;
+    std::filesystem::path path_;  // Linux: the lock file's path, for the removal of a temporary lock
 };
 
 // ---------------------------------------------------------------- time, threads
@@ -372,6 +430,9 @@ void OnInterrupt(void (*fn)());
 // Text naming the terminal this process runs in (the console window on Windows; the tty, else the session, on Linux):
 // state kept per terminal is keyed by it.
 std::string TerminalId();
+// Make `%ls` print non-ASCII text: Linux sets LC_CTYPE to a UTF-8 locale (C.UTF-8, else en_US.UTF-8), because in the C locale glibc's
+// printf drops a whole call that has a wide string above U+007F in it. Windows: nothing. Call it first thing in main.
+void InitTextLocale();
 // The command line as UTF-8 arguments (Windows: from the wide command line; Linux: argv as given).
 std::vector<std::wstring> Arguments(int argc, char** argv);
 

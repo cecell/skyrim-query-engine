@@ -329,7 +329,13 @@ add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.
 if(NOT MSVC)
     add_compile_options(-Wformat)
 endif()
-option(SKQE_EDIT "Build the plugin writer" ${PROJECT_IS_TOP_LEVEL})
+# (on by default for Windows and Linux, the two systems the platform layer is written for)
+if(PROJECT_IS_TOP_LEVEL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    set(SKQE_EDIT_DEFAULT ON)
+else()
+    set(SKQE_EDIT_DEFAULT OFF)
+endif()
+option(SKQE_EDIT "Build the plugin writer" ${SKQE_EDIT_DEFAULT})
 if(SKQE_EDIT)
     # zlib for deflate (skqe's own inflate covers reading). Only the sources
     # deflate needs, pinned to v1.3.1.

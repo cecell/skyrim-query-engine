@@ -181,6 +181,13 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
 }  // namespace
 
 std::wstring LocalAppDataDir() { return KnownFolder(FOLDERID_LocalAppData); }
+std::wstring UserDataDir() {
+    std::wstring local;
+    if (GetEnv("LOCALAPPDATA", &local) && !local.empty()) return local;  // (a run can point it elsewhere)
+    return LocalAppDataDir();
+}
+void InitTextLocale() {}
+std::wstring KernelPath(const std::wstring& p) { return FullPath(p); }
 std::wstring ConfigDir() { return KnownFolder(FOLDERID_LocalAppData); }
 std::wstring DocumentsDir() { return KnownFolder(FOLDERID_Documents); }
 std::wstring HomeDir() { return KnownFolder(FOLDERID_Profile); }
@@ -290,6 +297,10 @@ bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to
     return MoveFileW(from.c_str(), to.c_str()) != 0;
 }
 
+bool MoveNoCopy(const std::filesystem::path& from, const std::filesystem::path& to) {
+    return MoveFileExW(from.c_str(), to.c_str(), 0) != 0;  // (no flags: neither a replace nor a copy across volumes)
+}
+
 bool HardLink(const std::filesystem::path& link, const std::filesystem::path& target) {
     return CreateHardLinkW(link.c_str(), target.c_str(), nullptr) != 0;
 }
@@ -370,9 +381,9 @@ bool FlushFile(const std::filesystem::path& p) {
     HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    FlushFileBuffers(h);
+    const bool ok = FlushFileBuffers(h) != 0;
     CloseHandle(h);
-    return true;
+    return ok;
 }
 
 bool CodePageToUtf8(uint32_t codePage, const uint8_t* bytes, size_t n, std::string* out) {
@@ -790,11 +801,18 @@ FileLock::~FileLock() { Unlock(); }
 
 bool FileLock::Lock(const std::filesystem::path& p, bool wait) {
     Unlock();
+    error_ = 0;
+    held_ = false;
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) {
+        error_ = GetLastError();
+        return false;
+    }
     OVERLAPPED ov{};
     if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | (wait ? 0 : LOCKFILE_FAIL_IMMEDIATELY), 0, MAXDWORD, MAXDWORD, &ov)) {
+        error_ = GetLastError();
+        held_ = error_ == ERROR_LOCK_VIOLATION;
         CloseHandle(h);
         return false;
     }
@@ -802,12 +820,36 @@ bool FileLock::Lock(const std::filesystem::path& p, bool wait) {
     return true;
 }
 
+bool FileLock::LockTemporary(const std::filesystem::path& p, const std::string& text) {
+    Unlock();
+    error_ = 0;
+    held_ = false;
+    // No sharing at all and delete-on-close: a second opener fails with a sharing violation, the name goes when the handle closes (also
+    // when the process dies), and there is no unlock-then-delete moment.
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        error_ = GetLastError();
+        held_ = error_ == ERROR_SHARING_VIOLATION || error_ == ERROR_LOCK_VIOLATION;
+        return false;
+    }
+    SetEndOfFile(h);  // (a file left by a dead process: its text goes)
+    DWORD n = 0;
+    WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &n, nullptr);
+    h_ = reinterpret_cast<intptr_t>(h);
+    temporary_ = true;
+    return true;
+}
+
 void FileLock::Unlock() {
     if (h_ == -1) return;
     HANDLE h = reinterpret_cast<HANDLE>(h_);
-    OVERLAPPED ov{};
-    UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
-    CloseHandle(h);
+    if (!temporary_) {
+        OVERLAPPED ov{};
+        UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    }
+    temporary_ = false;
+    CloseHandle(h);  // (a temporary lock's file is deleted here)
     h_ = -1;
 }
 

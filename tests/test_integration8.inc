@@ -242,7 +242,16 @@ void TestCommitRollbackReported() {
     CHECK(err.find("NOT put back") != std::string::npos && err.find("A.esp") != std::string::npos && err.find("every file was put back") == std::string::npos);
     skqe::platform::SetReadOnly((temp / L"A.esp"), false);
 #else
-    SKIP_TEST("a read-only file can still be deleted on Linux (deleting is the folder's right): the could-not-put-back report cannot be provoked here");
+    // Linux: a read-only file can be deleted (that is the folder's right), but the old file is not put back over a read-only one (as
+    // MoveFileEx does not replace it): a placed new file that is read-only keeps its place, the rollback names it and where the old one is.
+    WriteText(temp / L"A.esp", "old A");
+    WriteText(temp / L"a.tmp", "new A");
+    skqe::platform::SetReadOnly((temp / L"a.tmp"), true);
+    moves = {{(temp / L"a.tmp").wstring(), (temp / L"A.esp").wstring()}, {(temp / L"missing.tmp").wstring(), (temp / L"B.esp").wstring()}};
+    CHECK(!CommitFiles(moves, &err));
+    CHECK(err.find("NOT put back") != std::string::npos && err.find("A.esp") != std::string::npos && err.find("every file was put back") == std::string::npos);
+    skqe::platform::SetReadOnly((temp / L"A.esp"), false);
+    skqe::platform::RemoveFile(temp / L"A.esp");
 #endif
     // Nothing in the way: everything is put back, and said so.
     WriteText(temp / L"c.tmp", "new C");

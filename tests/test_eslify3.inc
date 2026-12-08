@@ -126,7 +126,7 @@ void TestEslifyReview() {
         WriteText(c / L"Free.esp.bak", "x");
         WriteText(c / L"Archive.bsa", "x");
         out = RunSkqeeditRc(L"eslify verify " + plan + L" --compacted " + Q(c), &rc);
-        CHECK(rc == 0 && out.find("3 file(s)") != std::string::npos && out.find("Scripts\\a.pex") != std::string::npos && out.find("Archive.bsa") != std::string::npos &&
+        CHECK(rc == 0 && out.find("3 file(s)") != std::string::npos && out.find(std::string("Scripts") + static_cast<char>(skqe::platform::kSep) + "a.pex") != std::string::npos && out.find("Archive.bsa") != std::string::npos &&
               out.find("Free.esp.bak") != std::string::npos);
     }
     // M3: the temporary children of a cell turned persistent.
@@ -143,6 +143,16 @@ void TestEslifyReview() {
         std::filesystem::create_directories(c / L"Strings");
         WriteText(c / L"Strings" / L"Loc_english.STRINGS", "aaab");
     }, "Strings\\Loc_english.STRINGS");
+    // Names are looked up ignoring case, as on Windows (on Linux a lookup by the plan's spelling found nothing and the check was skipped):
+    // a folder spelled "strings" holding a table that differs from Data's, and a plugin file spelled "free.esp" that changed.
+    tamper("strings_lowercase_folder", [&](const auto& c) {
+        std::filesystem::create_directories(c / L"strings");
+        WriteText(c / L"strings" / L"Loc_english.STRINGS", "aaab");
+    }, "Strings\\Loc_english.STRINGS");
+    tamper("nochange_lowercase_file", [&](const auto& c) {
+        std::filesystem::rename(c / L"Free.esp", c / L"free.esp");
+        CHECK(PatchFile(c / L"free.esp", Str("W"), Str("V")));
+    }, "byte-identical");
     // The same table, byte for byte: fine. (Data's Strings folder changes the listing's digest: not part of the plugin listing.)
     {
         auto c = temp / L"t_strings_same";

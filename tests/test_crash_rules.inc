@@ -782,7 +782,7 @@ void TestReviewShapes() {
 void TestBethesdaPluginsHoldNone() {
     const wchar_t* dir = GetEnvW(L"SKQE_BETH_PLUGINS");
     if (!dir) {
-        printf("  (crash rules over the Bethesda plugins skipped: SKQE_BETH_PLUGINS not set)\n");
+        SKIP_TEST("crash rules over the Bethesda plugins skipped: SKQE_BETH_PLUGINS not set");
         return;
     }
     size_t plugins = 0, found = 0;

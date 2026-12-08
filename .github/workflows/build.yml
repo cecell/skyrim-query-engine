@@ -32,17 +32,30 @@ jobs:
           cmake --build build || exit /b 1
           ctest --test-dir build --output-on-failure || exit /b 1
           build\skqe.exe --help > nul || exit /b 1
+          rem skqe-w with the data files it reads next to itself, alone in a folder (as it is packaged), must find them all.
+          mkdir pkgw || exit /b 1
+          for %%f in (skqe-w.exe field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv patterns.json) do copy build\%%f pkgw\ >nul || exit /b 1
+          pkgw\skqe-w.exe describe --type WEAP --field EDID > nul || exit /b 1
+          pkgw\skqe-w.exe rules > nul || exit /b 1
+          rmdir /s /q pkgw
+          exit /b 0
 
       - uses: actions/upload-artifact@v4
         with:
           name: skqe
           path: |
             build/skqe.exe
+            build/skqe-w.exe
+            build/field_order.csv
+            build/catalog_open.csv
+            build/validation_rules.csv
+            build/persistence_reasons.csv
             build/patterns.json
             build/search_filters.txt
             build/ut_reference.sql
 
-  # Linux: the library, skqe and skqe-w with GCC 13 on Ubuntu 24.04, and their tests (format strings are checked: -Wformat).
+  # Linux: the library, skqe and skqe-w with GCC 13 on Ubuntu 24.04, and their tests (format strings are checked: a wrong one fails the build,
+  # -Werror=format).
   # Every dependency is vendored or fetched by CMake (no system libraries). NIF is off on Linux for now.
   linux:
     runs-on: ubuntu-24.04
@@ -58,12 +71,21 @@ jobs:
 
       - name: Build and test
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_NIF=OFF -DCMAKE_CXX_FLAGS="-Wformat"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_NIF=OFF -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
           build/skqe --help > /dev/null
           build/skqe-w --version
-          build/skqeedit_tests build
+          # Every skipped test is counted and printed; more than the 35 this runner has (no NIF, no pex, no game data) means a test stopped running.
+          set -o pipefail
+          build/skqeedit_tests build | tee skqeedit_tests.log
+          skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
+          echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$skipped" ] || [ "$skipped" -gt 35 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
+          # skqe-w with the data files it reads next to itself, alone in a folder (as it is packaged), must find them all.
+          mkdir pkgw
+          cp build/skqe-w build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json pkgw/
+          (cd pkgw && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
 
       - uses: actions/upload-artifact@v4
         with:

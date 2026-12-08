@@ -550,7 +550,7 @@ void TestVoiceNames() {
 
 void TestFaceGeom() {
     if (!nif::Built()) {
-        printf("  (nif support not built: FaceGeom tests skipped)\n");
+        SKIP_TEST("nif support not built: FaceGeom tests skipped");
         return;
     }
     const std::string tint = "textures\\actors\\character\\FaceGenData\\FaceTint\\Target.esp\\00001801.dds";
@@ -592,13 +592,13 @@ void TestFaceGeom() {
         CHECK(!Has(after, "textures\\actors\\character\\facegendata\\facetint\\toccata.esp\\00000d62.dds"));
         CHECK(after.size() == before.size());
     } else {
-        printf("  (no real FaceGeom mesh in the game's Data: skipped)\n");
+        SKIP_TEST("no real FaceGeom mesh in the game's Data: skipped");
     }
 }
 
 void TestFaceGenAndVoicePass() {
     if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
-        printf("  (TestFaceGenAndVoicePass skipped: NIF support not built)\n");
+        SKIP_TEST("TestFaceGenAndVoicePass skipped: NIF support not built");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_files_facegen";
@@ -717,7 +717,7 @@ void TestPexLog() {
 void TestPexPass() {
     std::error_code ec;
     if (!std::filesystem::exists(kPex, ec)) {
-        printf("  (pex.exe not built: the script wrapper tests are skipped)\n");
+        SKIP_TEST("pex.exe not built: the script wrapper tests are skipped");
         return;
     }
     CHECK(FindPexExe(kPex.wstring(), L"") == kPex.wstring());
@@ -990,7 +990,7 @@ void TestArchiveOrder() {
             if (l.path == "a\\caf\xC3\xA9.txt") listed = true;
         CHECK(listed);
     } else {
-        printf("  (system code page is not 1252: the non-ASCII archive name test is skipped)\n");
+        SKIP_TEST("system code page is not 1252: the non-ASCII archive name test is skipped");
     }
 }
 
@@ -1212,7 +1212,7 @@ void TestPexTwice() {
     std::wstring pexExe = FindPexExe(kPex.wstring(), L"");
     if (pexExe.empty()) pexExe = FindPexExe(L"", L"");  // on PATH
     if (pexExe.empty()) {
-        printf("  (pex.exe not found: the pex state test is skipped)\n");
+        SKIP_TEST("pex.exe not found: the pex state test is skipped");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_files_review_pex";

@@ -1050,7 +1050,7 @@ double g_dmBig = 700;
 void TestRealDoors() {
     const std::wstring dir = MarkMasters();
     if (!FinExists(dir + L"Skyrim.esm")) {
-        printf("  (door marker real data skipped: %ls not found)\n", PW(dir));
+        SKIP_TEST("door marker real data skipped: %ls not found", PW(dir));
         return;
     }
     std::vector<std::unique_ptr<Plugin>> owned;
@@ -1059,7 +1059,7 @@ void TestRealDoors() {
         std::string err;
         auto p = Plugin::Open(dir + name, g_catalog, &err);
         if (!p) {
-            printf("  (door marker real data skipped: %ls: %s)\n", name, PW(err));
+            SKIP_TEST("door marker real data skipped: %ls: %s", name, PW(err));
             return;
         }
         order.push_back(p.get());
@@ -1102,7 +1102,7 @@ void TestRealDoors() {
 // marker) puts the marker against where the game has it. Needs SKQE_GAME_DATA (the Data folder, with the NIF library built in).
 void TestRealInteriorDoors() {
     if (kFinGameData.empty() || !FinExists(kFinGameData + L"\\Skyrim.esm")) {
-        printf("  (door marker interiors skipped: SKQE_GAME_DATA not set)\n");
+        SKIP_TEST("door marker interiors skipped: SKQE_GAME_DATA not set");
         return;
     }
     std::vector<std::unique_ptr<Plugin>> owned;
@@ -1111,7 +1111,7 @@ void TestRealInteriorDoors() {
         std::string err;
         auto p = Plugin::Open(kFinGameData + L"\\" + name, g_catalog, &err);
         if (!p) {
-            printf("  (door marker interiors skipped: %ls: %s)\n", name, PW(err));
+            SKIP_TEST("door marker interiors skipped: %ls: %s", name, PW(err));
             return;
         }
         order.push_back(p.get());
@@ -1155,7 +1155,7 @@ void TestRealInteriorDoors() {
     }
     nm::CollisionProvider provider = nm::MakeNifCollisionProvider(kFinGameData, std::wstring());
     if (!provider) {
-        printf("  (door marker interiors skipped: no NIF support in this build)\n");
+        SKIP_TEST("door marker interiors skipped: no NIF support in this build");
         return;
     }
     // The load doors whose markers lie in the cell Skyrim.esm:03B698 (the navmesh 0A3DBF's cell).
@@ -1335,7 +1335,7 @@ void TestPortalDoorBase() {
 void TestRealPortalDoors() {
     const std::wstring dir = MarkMasters();
     if (!FinExists(dir + L"Skyrim.esm")) {
-        printf("  (portal door real data skipped: %ls not found)\n", PW(dir));
+        SKIP_TEST("portal door real data skipped: %ls not found", PW(dir));
         return;
     }
     std::vector<std::unique_ptr<Plugin>> owned;
@@ -1344,7 +1344,7 @@ void TestRealPortalDoors() {
         std::string err;
         auto p = Plugin::Open(dir + name, g_catalog, &err);
         if (!p) {
-            printf("  (portal door real data skipped: %ls: %s)\n", name, PW(err));
+            SKIP_TEST("portal door real data skipped: %ls: %s", name, PW(err));
             return;
         }
         order.push_back(p.get());

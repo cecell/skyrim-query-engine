@@ -78,7 +78,7 @@ std::map<std::string, std::string> TreeWithoutProjects(const std::filesystem::pa
 
 void TestRunOutsideFiles() {
     if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
-        printf("  (TestRunOutsideFiles skipped: NIF support not built)\n");
+        SKIP_TEST("TestRunOutsideFiles skipped: NIF support not built");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_eslify6_run";
@@ -188,7 +188,7 @@ void TestRunOutsideFiles() {
 // A run whose outside pass fails leaves the out folder as it was; --no-scripts lets the same run through.
 void TestRunOutsideFails() {
     if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
-        printf("  (TestRunOutsideFails skipped: NIF support not built)\n");
+        SKIP_TEST("TestRunOutsideFails skipped: NIF support not built");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_eslify6_fail";
@@ -224,7 +224,7 @@ void TestRunOutsideFails() {
 void TestRunPexState() {
     std::error_code ec;
     if (!std::filesystem::exists(eslify5::kPex, ec)) {
-        printf("  (pex.exe not built: the pex state run test is skipped)\n");
+        SKIP_TEST("pex.exe not built: the pex state run test is skipped");
         return;
     }
     auto temp = TestTemp() / L"skqeedit_eslify6_pex";

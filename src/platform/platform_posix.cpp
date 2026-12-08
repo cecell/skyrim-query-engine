@@ -327,6 +327,67 @@ std::wstring FullPath(const std::wstring& p) {
     return out;
 }
 
+namespace {
+
+// Appends the parts of `rest` to `*cur` (an absolute path whose links are all resolved), meeting a link the way open() does: it is
+// replaced by its target at once, so a later `..` is the parent of the target. False when there are too many links (a loop).
+bool WalkParts(std::string* cur, const std::string& rest, int* links) {
+    size_t i = 0;
+    while (i <= rest.size()) {
+        size_t j = rest.find('/', i);
+        if (j == std::string::npos) j = rest.size();
+        const std::string part = rest.substr(i, j - i);
+        i = j + 1;
+        if (part.empty() || part == ".") {
+            if (j >= rest.size()) break;
+            continue;
+        }
+        if (part == "..") {
+            const size_t k = cur->find_last_of('/');
+            cur->resize(k == std::string::npos || k == 0 ? (cur->empty() ? 0 : 1) : k);
+        } else {
+            const std::string next = (cur->empty() || cur->back() != '/' ? *cur + "/" : *cur) + part;
+            struct stat st {};
+            if (lstat(next.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+                if (++*links > 40) return false;
+                char buf[PATH_MAX + 1];
+                const ssize_t n = readlink(next.c_str(), buf, PATH_MAX);
+                if (n <= 0) {
+                    *cur = next;
+                } else {
+                    const std::string target(buf, static_cast<size_t>(n));
+                    if (target[0] == '/') *cur = "/";
+                    if (!WalkParts(cur, target, links)) return false;
+                }
+            } else {
+                *cur = next;
+            }
+        }
+        if (j >= rest.size()) break;
+    }
+    return true;
+}
+
+}  // namespace
+
+std::wstring KernelPath(const std::wstring& p) {
+    const std::string s = Resolve(ToUtf8(p));  // '\' to '/', each part spelled as on disk
+    std::string cur = "/";
+    std::string rest = s;
+    if (s.empty() || s[0] != '/') {
+        char cwd[PATH_MAX + 1];
+        if (!getcwd(cwd, sizeof cwd)) return p;
+        cur = cwd;
+    }
+    int links = 0;
+    if (!WalkParts(&cur, rest, &links)) return FromUtf8(s);
+    return FromUtf8(cur);
+}
+
+void InitTextLocale() {
+    if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "en_US.UTF-8")) setlocale(LC_CTYPE, "");
+}
+
 std::wstring LongPath(const std::wstring& p, size_t) { return p; }
 
 std::wstring FullDir(const std::wstring& d) {
@@ -378,6 +439,7 @@ std::wstring Xdg(const char* var, const wchar_t* fallback) {
 }  // namespace
 
 std::wstring LocalAppDataDir() { return Xdg("XDG_DATA_HOME", L".local/share"); }
+std::wstring UserDataDir() { return LocalAppDataDir(); }
 std::wstring ConfigDir() { return Xdg("XDG_CONFIG_HOME", L".config"); }
 std::wstring DocumentsDir() { return Xdg("XDG_DOCUMENTS_DIR", L"Documents"); }
 
@@ -468,12 +530,20 @@ bool ReadPrefix(const fs::path& p, uint64_t maxBytes, std::vector<uint8_t>* out,
 
 bool MoveReplacing(const fs::path& from, const fs::path& to) { return rename(Native(from).c_str(), Native(to).c_str()) == 0; }
 
-bool MovePath(const fs::path& from, const fs::path& to) {
-    const std::string t = Native(to);
+bool MoveNoCopy(const fs::path& from, const fs::path& to) {
+    const std::string f = Native(from), t = Native(to);
+    if (renameat2(AT_FDCWD, f.c_str(), AT_FDCWD, t.c_str(), RENAME_NOREPLACE) == 0) return true;
+    if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) return false;  // (EEXIST: `to` is there)
+    // a file system without RENAME_NOREPLACE: look, then rename
     struct stat st {};
-    if (lstat(t.c_str(), &st) == 0) return false;
-    return rename(Native(from).c_str(), t.c_str()) == 0;
+    if (lstat(t.c_str(), &st) == 0) {
+        errno = EEXIST;
+        return false;
+    }
+    return rename(f.c_str(), t.c_str()) == 0;
 }
+
+bool MovePath(const fs::path& from, const fs::path& to) { return MoveNoCopy(from, to); }
 
 bool HardLink(const fs::path& link, const fs::path& target) { return ::link(Native(target).c_str(), Native(link).c_str()) == 0; }
 
@@ -550,15 +620,20 @@ uint32_t ProbeWritable(const fs::path& p) {
 bool FlushFile(const fs::path& p) {
     const int fd = open(Native(p).c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    fsync(fd);
+    const bool ok = fsync(fd) == 0;
     close(fd);
-    return true;
+    return ok;
 }
 
 bool CodePageToUtf8(uint32_t codePage, const uint8_t* bytes, size_t n, std::string* out) {
     if (n == 0) {
         out->clear();
         return false;  // (MultiByteToWideChar of nothing fails the same way)
+    }
+    if (codePage == 1252) {
+        // (iconv rejects the five bytes 1252 leaves undefined, 0x81 0x8D 0x8F 0x90 0x9D; Windows maps each to the control character of the same value)
+        *out = ToUtf8(From1252(std::string_view(reinterpret_cast<const char*>(bytes), n)));
+        return true;
     }
     const iconv_t cd = iconv_open("UTF-8", ("CP" + std::to_string(codePage)).c_str());
     if (cd == reinterpret_cast<iconv_t>(-1)) return false;
@@ -926,12 +1001,19 @@ FileLock::~FileLock() { Unlock(); }
 
 bool FileLock::Lock(const fs::path& p, bool wait) {
     Unlock();
+    error_ = 0;
+    held_ = false;
     const int fd = open(Native(p).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        error_ = static_cast<uint32_t>(errno);
+        return false;
+    }
     int rc;
     do rc = flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB));
     while (rc != 0 && errno == EINTR);
     if (rc != 0) {
+        error_ = static_cast<uint32_t>(errno);
+        held_ = errno == EWOULDBLOCK;
         close(fd);
         return false;
     }
@@ -939,10 +1021,64 @@ bool FileLock::Lock(const fs::path& p, bool wait) {
     return true;
 }
 
+bool FileLock::LockTemporary(const fs::path& p, const std::string& text) {
+    Unlock();
+    error_ = 0;
+    held_ = false;
+    const std::string n = Native(p);
+    int fd = -1;
+    // The lock is good only on a file the path still names: a holder that is releasing removes the name while it holds the lock,
+    // so a file opened just before that is a dead name (its lock would be free, and no one else could ever see it).
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        fd = open(n.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            error_ = static_cast<uint32_t>(errno);
+            return false;
+        }
+        int rc;
+        do rc = flock(fd, LOCK_EX | LOCK_NB);
+        while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
+            error_ = static_cast<uint32_t>(errno);
+            held_ = errno == EWOULDBLOCK;
+            close(fd);
+            return false;
+        }
+        struct stat a {}, b {};
+        if (fstat(fd, &a) == 0 && stat(n.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) break;
+        close(fd);
+        fd = -1;
+    }
+    if (fd < 0) {
+        error_ = static_cast<uint32_t>(EAGAIN);
+        return false;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        size_t done = 0;
+        while (done < text.size()) {
+            const ssize_t w = write(fd, text.data() + done, text.size() - done);
+            if (w <= 0) break;
+            done += static_cast<size_t>(w);
+        }
+    }
+    h_ = fd;
+    temporary_ = true;
+    path_ = fs::path(n);
+    return true;
+}
+
 void FileLock::Unlock() {
     if (h_ < 0) return;
-    flock(static_cast<int>(h_), LOCK_UN);
-    close(static_cast<int>(h_));
+    const int fd = static_cast<int>(h_);
+    if (temporary_) {
+        // removed while still locked (only when the path still names this file)
+        struct stat a {}, b {};
+        if (fstat(fd, &a) == 0 && stat(path_.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) unlink(path_.c_str());
+    }
+    temporary_ = false;
+    path_.clear();
+    flock(fd, LOCK_UN);
+    close(fd);
     h_ = -1;
 }
 
