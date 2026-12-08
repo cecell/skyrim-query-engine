@@ -619,7 +619,7 @@ void TestNavCli() {
     CHECK(s && s->Find("grid") && s->Find("navi"));
     Bytes out = ReadBytes(temp / L"Out.esp");
     CHECK(VertexIs(out, 4, 1100, 1050, 5));
-    v = RunJson(L"move-edge " + q(temp / L"Test.esp") + L" --form Test.esp:000800 --triangle 0 --edge 1 --a {\\\"x\\\":1100,\\\"y\\\":0,\\\"z\\\":0} --b {\\\"x\\\":1100,\\\"y\\\":1000,\\\"z\\\":0} --confirm portal_break --out " + q(temp / L"Out2.esp"));
+    v = RunJson(L"move-edge " + q(temp / L"Test.esp") + L" --form Test.esp:000800 --triangle 0 --edge 1 --a \"{\\\"x\\\":1100,\\\"y\\\":0,\\\"z\\\":0}\" --b \"{\\\"x\\\":1100,\\\"y\\\":1000,\\\"z\\\":0}\" --confirm portal_break --out " + q(temp / L"Out2.esp"));
     CHECK(v.Find("ok") && v.Find("ok")->AsBool());
     CHECK(VertexIs(ReadBytes(temp / L"Out2.esp"), 1, 1100, 0, 0));
     WriteBytes(temp / L"Test.esp", FileOf(Border()));

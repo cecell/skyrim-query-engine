@@ -185,7 +185,8 @@ void TestMenuGuardsAndState() {
     CHECK(r.code == 0 && !Has(r.out, "written (your saved answer") && Has(r.out, "cell_crossing: yes (your saved answer") && Has(r.out, "no changes"));
     skqe::platform::SetReadOnly((state / L"edit_settings.json"), true);
     r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", "/prompts reset\n/prompts\n/exit\n");
-    CHECK(Has(r.out, "not reset") && Has(r.out, "always yes"));
+    if (skqe::platform::ProbeWritable(state / L"edit_settings.json") == 0) SKIP_TEST("this process can write a read-only file (it runs as root), so a read-only settings file cannot be provoked");
+    else CHECK(Has(r.out, "not reset") && Has(r.out, "always yes"));
     skqe::platform::SetReadOnly((state / L"edit_settings.json"), false);
     PutEnvW(L"SKQE_DBQ_STATE", old.c_str());
 }
