@@ -40,7 +40,7 @@ jobs:
           rmdir /s /q pkgw
           exit /b 0
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: skqe
           path: |
@@ -87,7 +87,7 @@ jobs:
           cp build/skqe-w build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json pkgw/
           (cd pkgw && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: skqe-linux
           path: |
@@ -127,7 +127,7 @@ jobs:
           mkdir build-fuzz\crashes
           build-fuzz\skqe_fuzz.exe build-fuzz\corpus -max_total_time=300 -timeout=10 -rss_limit_mb=2048 -max_len=262144 -artifact_prefix=build-fuzz\crashes\ -print_final_stats=1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: failure()
         with:
           name: fuzz-crashes
