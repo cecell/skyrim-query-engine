@@ -30,7 +30,7 @@ std::map<std::string, std::string> E4Tree(const std::filesystem::path& dir) {
         std::string sha;
         FileSha256(it->path().wstring(), &sha);
         std::string rel = E4Narrow(std::filesystem::relative(it->path(), dir, ec).wstring());
-        for (auto& c : rel) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        for (auto& c : rel) c = c == '/' ? (char)92 : static_cast<char>(tolower(static_cast<unsigned char>(c)));  // (the tests name tree keys as Windows does)
         m[rel] = sha;
     }
     return m;

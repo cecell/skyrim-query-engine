@@ -84,7 +84,7 @@ bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries
     }
     std::filesystem::path p = skqe::platform::ResolveCase(std::filesystem::path(path));
     std::error_code ec;
-    if (p.has_parent_path()) std::filesystem::create_directories(LongPathOf(p.parent_path()), ec);  // past MAX_PATH too
+    if (p.has_parent_path()) std::filesystem::create_directories(LongPathOf(p).parent_path(), ec);  // past MAX_PATH too
     if (ec) {
         if (error) *error = "cannot make the folder of " + Narrow(path);
         return false;

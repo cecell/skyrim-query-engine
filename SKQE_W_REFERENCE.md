@@ -6,6 +6,7 @@ names `SKQEEDIT_<NAME>` still work for at least one release, and the new name wi
 `%LOCALAPPDATA%\skqe-w\journal`; a journal kept under the old name (`%LOCALAPPDATA%\skqeedit\journal`) is read and kept in use while there
 is no new folder (nothing is moved: copy or move it yourself, or set `SKQE_W_JOURNAL`). Journals written under the old name read as they
 are; a journal group's tool-version key is now `skqe_w` (it was `skqeedit`), and nothing reads it. Rule IDs and the journal format did not change.
+On Linux the journal is in `$XDG_DATA_HOME/skqe-w/journal` (else `~/.local/share/skqe-w/journal`), and the old `.../skqeedit/journal` is used while it is the only one; eslify runs `pex` (the Linux build of skqe-papyrus-tools) instead of `pex.exe`. The paths skqe-w writes into files (plugin subrecords, plans, manifests, map documents) use Skyrim's backslashes on every system.
 This page has no per-field lists on purpose: **ask the tool** (`skqe-w describe`, below) what a field is,
 holds and takes.
 

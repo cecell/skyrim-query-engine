@@ -187,22 +187,28 @@ jobs:
 
       - name: Build and test
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=OFF -DCMAKE_CXX_FLAGS="-Wformat"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
+          build/skqeedit_tests build
           # The exe alone in a folder must find every data file built in.
           mkdir alone && cp build/skqe alone/
           alone/skqe --version | tee alone/version.txt
           if grep -q "NOT FOUND" alone/version.txt; then exit 1; fi
+          build/skqe-w --version
           # What the binary needs from the system: glibc only.
-          objdump -T build/skqe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
-          if objdump -T build/skqe | grep -q GLIBCXX; then echo "libstdc++ is not linked in" && exit 1; fi
+          for exe in skqe skqe-w; do
+            objdump -T build/$exe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+            if objdump -T build/$exe | grep -q GLIBCXX; then echo "libstdc++ is not linked in ($exe)" && exit 1; fi
+          done
 
       - name: Package and hash
         run: |
           stage="stage/skqe-$VERSION-linux-x86_64"
           mkdir -p "$stage" dist-linux
-          cp build/skqe README.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          cp build/skqe build/skqe-w README.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          # skqe-w reads these next to itself (skqe has its own built in).
+          cp build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json "$stage/"
           cp -r LICENSES "$stage/"
           tar -C stage -czf "dist-linux/skqe-$VERSION-linux-x86_64.tar.gz" "skqe-$VERSION-linux-x86_64"
           (cd stage && zip -qr -X "../dist-linux/skqe-$VERSION-linux-x86_64.zip" "skqe-$VERSION-linux-x86_64")

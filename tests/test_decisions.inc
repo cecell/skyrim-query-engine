@@ -447,7 +447,7 @@ void TestDecisionBd() {
     size_t fields = 0;
     for (const auto& x : p.rows) fields += x.fields.size();
     sqlite3* db = nullptr;
-    CHECK(sqlite3_open16(ro.db.c_str(), &db) == SQLITE_OK);
+    CHECK(skqe::SqliteOpen16(ro.db, &db) == SQLITE_OK);
     auto one = [&](const char* sql) {
         sqlite3_stmt* s = nullptr;
         long long v = -1;
@@ -471,7 +471,7 @@ void TestDecisionBd() {
     CHECK(!RunScan(g_catalog, ro, files, &r2) && r2.error.find("exists") != std::string::npos);
     ro.append = true;
     CHECK(RunScan(g_catalog, ro, {(dir / L"Patch.esp").wstring()}, &r2) && r2.scanned == 1);
-    CHECK(sqlite3_open16(ro.db.c_str(), &db) == SQLITE_OK && one("SELECT count(*) FROM plugins WHERE name='Patch.esp'") == 2);
+    CHECK(skqe::SqliteOpen16(ro.db, &db) == SQLITE_OK && one("SELECT count(*) FROM plugins WHERE name='Patch.esp'") == 2);
     sqlite3_close(db);
     // The CSV summaries.
     std::string serr;
@@ -789,7 +789,7 @@ void TestDecisionFailedPlugin() {
     CHECK(RunScan(g_catalog, ro, {(dir / L"Patch.esp").wstring(), (dir / L"Patch5.esp").wstring()}, &rr));
     CHECK(rr.failed == 1 && rr.scanned == 1 && rr.records == 1 && rr.fields == 2);
     sqlite3* h = nullptr;
-    CHECK(sqlite3_open16(ro.db.c_str(), &h) == SQLITE_OK);
+    CHECK(skqe::SqliteOpen16(ro.db, &h) == SQLITE_OK);
     auto num = [&](const char* sql) {
         sqlite3_stmt* st = nullptr;
         long long v = -1;
@@ -813,7 +813,7 @@ void TestDecisionBatches() {
     auto count = [&](const std::wstring& db, const char* sql) {
         sqlite3* h = nullptr;
         long long v = -1;
-        if (sqlite3_open16(db.c_str(), &h) == SQLITE_OK) {
+        if (skqe::SqliteOpen16(db, &h) == SQLITE_OK) {
             sqlite3_stmt* s = nullptr;
             if (sqlite3_prepare_v2(h, sql, -1, &s, nullptr) == SQLITE_OK && sqlite3_step(s) == SQLITE_ROW) v = sqlite3_column_int64(s, 0);
             sqlite3_finalize(s);

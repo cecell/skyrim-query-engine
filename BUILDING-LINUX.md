@@ -1,7 +1,7 @@
 # Building skqe on Linux
 
 skqe (the library and the `skqe` command) builds on Linux with GCC 13+ or Clang. The
-plugin writer (skqe-w), its tests, the query panel and the GUI are Windows-only for now.
+plugin writer `skqe-w` and its tests build on Linux too (NIF support, the query panel and the GUI are Windows-only for now).
 
 Tested on Ubuntu 24.04 (also under WSL 2): GCC 13.3, CMake 3.28, Ninja 1.11.
 
@@ -33,7 +33,7 @@ the Recycle Bin's size limits) print `skipped: <test>: <reason>` and do not coun
 
 | Option | Linux default | Notes |
 |---|---|---|
-| `SKQE_EDIT` | `OFF` | skqe-w and its tests: not ported yet. |
+| `SKQE_EDIT` | `ON` | skqe-w and its tests, as on Windows. Configure with `-DSKQE_NIF=OFF` (the NIF library is Windows-only for now). |
 | `SKQE_MIMALLOC` | `AUTO` | As on Windows. |
 | `SKQE_FUZZ` | — | MSVC only (refused elsewhere). |
 | `SKQE_STATIC_LIBSTDCXX` | `OFF` | Links libstdc++ and libgcc in (release builds): the binary then needs only glibc. |
@@ -86,3 +86,14 @@ and `--load-order` always work. `Skyrim.ccc` is read next to the game's exe, as 
 no sharing modes, so a deploy in progress is not seen until its files stop changing), and
 the same check when pruning an interrupted build's leftovers. Folder watching uses inotify
 (one watch per folder; a very large tree may need a higher `fs.inotify.max_user_watches`).
+
+## skqe-w on Linux
+
+- Build as above (`-DSKQE_NIF=OFF`); the tests are `./build/skqeedit_tests build` (the argument is the folder holding the data files). The exe reads
+  `field_order.csv`, `catalog_open.csv`, `validation_rules.csv`, `persistence_reasons.csv` and `patterns.json` next to itself.
+- The journal is in `$XDG_DATA_HOME/skqe-w/journal` (else `~/.local/share/skqe-w/journal`); `SKQE_W_JOURNAL` or `--journal` name another. A journal kept
+  under the old name (`.../skqeedit/journal`) is used as it is while there is no new folder.
+- Paths skqe-w writes into plugins, plans, manifests and map documents use Skyrim's backslashes on every system; the paths it shows on the console are the system's own.
+- `eslify` runs `pex` (not `pex.exe`) for compiled scripts: put the Linux build of pex next to skqe-w or on PATH, or give `--pex`, or run with `--no-scripts`.
+- Tests that need Windows-only things (a file held open without delete sharing, junctions, drive letters, batch files) print `(skipped: ...)`.
+- Build with `-DCMAKE_CXX_FLAGS=-Wformat` as CI does: on Linux a `%ls` given a narrow string silently ends the output.

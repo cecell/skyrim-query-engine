@@ -81,7 +81,7 @@ bool ReadAll(const fs::path& p, std::vector<uint8_t>* out, std::string* error) {
 
 bool WriteAll(const fs::path& p, const uint8_t* d, size_t n, std::string* error) {
     std::error_code ec;
-    fs::create_directories(LongPath(p.parent_path()), ec);
+    fs::create_directories(LongPath(p).parent_path(), ec);
     std::ofstream o(LongPath(p), std::ios::binary | std::ios::trunc);
     if (!o) {
         if (error) *error = "cannot write " + NarrowOf(p.wstring());
@@ -1584,7 +1584,7 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
                 std::wstring rel = it->path().wstring().substr(base.size());
                 while (!rel.empty() && (rel[0] == L'\\' || rel[0] == L'/')) rel.erase(0, 1);
                 fs::path dst = scripts / rel;
-                fs::create_directories(LongPath(dst.parent_path()), e2);
+                fs::create_directories(LongPath(dst).parent_path(), e2);
                 if (!e2) fs::copy_file(it->path(), LongPath(dst), fs::copy_options::overwrite_existing, e2);
                 std::vector<uint8_t> b;
                 if (e2 || !ReadAll(dst, &b, nullptr)) {
@@ -1608,7 +1608,7 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
         }
     }
     const std::wstring logPath = opt.logPath.empty() ? tmpLog.wstring() : opt.logPath;
-    if (!opt.logPath.empty()) fs::create_directories(LongPath(fs::path(opt.logPath).parent_path()), ec);
+    if (!opt.logPath.empty()) fs::create_directories(LongPath(fs::path(opt.logPath)).parent_path(), ec);
     std::vector<std::wstring> args = {L"patch", L"--out", scratch.wstring(), L"--map", opt.mapPath, opt.dataDir};
     if (!opt.loadOrder.empty()) {
         args.push_back(L"--load-order");
@@ -1757,7 +1757,7 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
     }
     std::sort(out->files.begin(), out->files.end(), [](const PexFile& a, const PexFile& b) { return ToLower(a.path) < ToLower(b.path); });
     if (out->errors.empty() && !opt.stateOut.empty() && fs::is_regular_file(LongPath(scratchState), ec)) {
-        fs::create_directories(LongPath(fs::path(opt.stateOut).parent_path()), ec);
+        fs::create_directories(LongPath(fs::path(opt.stateOut)).parent_path(), ec);
         fs::copy_file(LongPath(scratchState), LongPath(opt.stateOut), fs::copy_options::overwrite_existing, ec);
         if (ec) out->errors.push_back("cannot keep pex's state file at " + NarrowOf(opt.stateOut) + ": " + ec.message());
         else out->statePath = opt.stateOut;

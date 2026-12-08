@@ -318,7 +318,7 @@ bool WriteSet(const std::vector<std::pair<std::wstring, const std::string*>>& it
     for (const auto& it : items) {
         std::filesystem::path p = skqe::platform::ResolveCase(std::filesystem::path(it.first));  // (a Skyrim-style path: its folders by this system's separator)
         std::error_code ec;
-        if (p.has_parent_path()) std::filesystem::create_directories(LongPathOf(p.parent_path()), ec);
+        if (p.has_parent_path()) std::filesystem::create_directories(LongPathOf(p).parent_path(), ec);
         if (ec) {
             *error = "cannot make the folder of " + Narrow(it.first);
             cleanup();
