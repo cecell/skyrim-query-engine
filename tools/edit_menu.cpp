@@ -214,7 +214,7 @@ std::wstring StatePath(const wchar_t* name) {
     const std::wstring dir = skqe::dbq::StateDir();
     std::error_code ec;
     fs::create_directories(dir, ec);
-    return dir + L"\\" + name;
+    return dir + skqe::platform::kSep + name;
 }
 
 std::vector<std::wstring> LoadHistory() {
@@ -854,6 +854,7 @@ void Menu::Help() {
 // absolute and canonical as far as it exists.
 fs::path Normalised(const std::wstring& in) {
     std::wstring p = in;
+    if (skqe::platform::kSep == L'\\')
     for (auto& c : p)
         if (c == L'/') c = L'\\';
     if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) p = L"\\\\" + p.substr(8);

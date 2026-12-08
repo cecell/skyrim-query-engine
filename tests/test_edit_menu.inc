@@ -20,6 +20,7 @@ MenuRun RunMenuWith(const std::filesystem::path& exe, const std::wstring& args, 
     Bytes o = ReadBytes(base.wstring() + L".out"), e = ReadBytes(base.wstring() + L".err");
     r.out.assign(o.begin(), o.end());
     r.err.assign(e.begin(), e.end());
+    if (GetEnvW(L"SKQE_TEST_DEBUG")) fprintf(stderr, "Menu rc=%d err=%s\nout=%s\n", r.code, r.err.substr(0, 400).c_str(), r.out.substr(0, 300).c_str());
     return r;
 }
 
