@@ -63,7 +63,7 @@ int g_failed = 0, g_passed = 0;
 struct Bytes {
     std::vector<uint8_t> b;
     Bytes& raw(const void* p, size_t n) {
-        b.insert(b.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+        if (p && n) b.insert(b.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
         return *this;
     }
     Bytes& sig(const char* s) { return raw(s, 4); }

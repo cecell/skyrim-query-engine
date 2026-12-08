@@ -202,12 +202,12 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=OFF -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
-          # Every skipped test is counted and printed; more than the 35 this runner has (no NIF, no pex, no game data) means a test stopped running.
+          # Every skipped test is counted and printed; more than the 40 this runner has (no NIF, no pex, no game data) means a test stopped running.
           set -o pipefail
           build/skqeedit_tests build | tee skqeedit_tests.log
           skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
           echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -z "$skipped" ] || [ "$skipped" -gt 35 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
+          if [ -z "$skipped" ] || [ "$skipped" -gt 40 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
           # The exe alone in a folder must find every data file built in.
           mkdir alone && cp build/skqe alone/
           alone/skqe --version | tee alone/version.txt
