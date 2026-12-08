@@ -35,18 +35,20 @@ std::string* g_tee = nullptr;
 void Say(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    va_list ap2;
+    va_list ap2, ap3;
     va_copy(ap2, ap);
+    va_copy(ap3, ap);  // (a va_list is used up by one call on Linux: each call gets a copy of its own)
     vprintf(fmt, ap);
     if (g_tee) {
         const int n = vsnprintf(nullptr, 0, fmt, ap2);
         if (n > 0) {
             std::string t(static_cast<size_t>(n) + 1, '\0');
-            vsnprintf(t.data(), t.size(), fmt, ap2);
+            vsnprintf(t.data(), t.size(), fmt, ap3);
             t.pop_back();
             *g_tee += t;
         }
     }
+    va_end(ap3);
     va_end(ap2);
     va_end(ap);
 }

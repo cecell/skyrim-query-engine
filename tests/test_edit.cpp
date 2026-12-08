@@ -110,6 +110,7 @@ bool MakeTestTemp() {
 }
 
 void RemoveTestTemp() {
+    if (GetEnvW(L"SKQE_KEEP_TEMP")) return;  // (debugging: keep the fixtures)
     std::error_code ec;
     if (!g_testTemp.empty()) std::filesystem::remove_all(g_testTemp, ec);
 }
