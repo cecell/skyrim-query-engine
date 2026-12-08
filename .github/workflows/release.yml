@@ -176,7 +176,7 @@ jobs:
           $verify += "Built by GitHub Actions from commit $env:GITHUB_SHA ([run](https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)), and attached here unchanged.`n"
           [IO.File]::WriteAllText("$PWD\dist-notes.md", $notes.TrimEnd() + "`n`n" + $verify)
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: release
           if-no-files-found: error
@@ -242,7 +242,7 @@ jobs:
           (cd stage && zip -qr -X "../dist-linux/skqe-$VERSION-linux-x86_64.zip" "skqe-$VERSION-linux-x86_64")
           (cd dist-linux && sha256sum *.tar.gz *.zip > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt) | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           if-no-files-found: error
@@ -260,11 +260,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: release
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: release-linux
           path: dist-linux
