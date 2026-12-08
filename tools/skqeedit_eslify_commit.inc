@@ -377,7 +377,7 @@ int CommitStaged(CommitJob& job) {
                 std::unique_ptr<skqe::edit::Document> doc;
                 std::vector<uint32_t> entries;
                 const std::wstring want = skqe::edit::SeqFileNameOf(Widen(job.plugin));
-                if (Lower(Narrow(want)) != Lower(Narrow(fs::path(Widen(f.rel)).filename().wstring()))) {
+                if (Lower(Narrow(want)) != Lower(f.rel.substr(f.rel.find_last_of("\\/") == std::string::npos ? 0 : f.rel.find_last_of("\\/") + 1))) {
                     r.result = "failed";
                     r.detail = "cannot tell which plugin the seq file belongs to from its name";
                 } else if (!(doc = skqe::edit::Document::Open(LP(outDir / Widen(job.plugin)).wstring(), &why)) || !skqe::edit::SeqEntriesOf(*doc, &entries, &why)) {

@@ -12180,12 +12180,12 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     std::vector<TableOut> tables;
     for (const std::wstring& tp : TableOutputs(path)) tables.push_back({tp, {}});
     if (!tables.empty()) {
-        std::wstring stringsDir = folder + L"\\Strings";
+        std::wstring stringsDir = folder + std::wstring(1, skqe::platform::kSep) + L"Strings";
         // Another plugin of the same base name in the folder reads the same tables.
         std::wstring name = full.substr(slash + 1);
         std::wstring base = name.substr(0, name.find_last_of(L'.'));
         for (const wchar_t* ext : {L".esm", L".esp", L".esl"}) {
-            std::wstring sibling = folder + L"\\" + base + ext;
+            std::wstring sibling = folder + std::wstring(1, skqe::platform::kSep) + base + ext;
             std::wstring a = sibling, b = full;
             for (auto& ch : a) ch = towlower(ch);
             for (auto& ch : b) ch = towlower(ch);
@@ -12315,7 +12315,8 @@ std::vector<std::wstring> Editor::TableOutputs(const std::wstring& path) const {
         for (int c = 0; c < 3; ++c) {
             std::wstring l(lang.begin(), lang.end()), ext;
             for (const char* p = StringsExt(c); *p; ++p) ext.push_back(static_cast<wchar_t>(*p));
-            out.push_back(folder + L"\\Strings\\" + base + L"_" + l + L"." + ext);
+            const std::wstring sep(1, skqe::platform::kSep);
+            out.push_back(folder + sep + L"Strings" + sep + base + L"_" + l + L"." + ext);
         }
     }
     return out;

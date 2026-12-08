@@ -142,12 +142,29 @@ void ListDisk(const std::wstring& root, const std::string& prefix, bool recursiv
     fs::path dir = LongPath(JoinRel(fs::path(root), prefix));
     if (!fs::is_directory(LongPath(dir), ec)) return;
     const std::wstring base = dir.wstring();
+    // The query prefix is lower case; the folders spell themselves as they are on disk (a file written under this name keeps the
+    // case of the folder it came from, which matters where the file system tells "Sound" from "sound").
+    std::string spelled;
+    {
+        fs::path walk(root);
+        size_t a = 0;
+        while (a < prefix.size()) {
+            size_t b = prefix.find('\\', a);
+            if (b == std::string::npos) b = prefix.size();
+            const std::wstring part = WideOf(prefix.substr(a, b - a));
+            std::wstring real = skqe::platform::NameOnDisk(walk / part);
+            if (real.empty()) real = part;
+            walk /= real;
+            spelled += NarrowOf(real) + "\\";
+            a = b + 1;
+        }
+    }
     auto add = [&](const fs::path& p) {
         std::wstring w = p.wstring();
         if (w.size() <= base.size()) return;
         size_t cut = base.size();
         while (cut < w.size() && (w[cut] == L'\\' || w[cut] == L'/')) ++cut;
-        std::string rel = prefix + Backslashes(NarrowOf(w.substr(cut)));
+        std::string rel = spelled + Backslashes(NarrowOf(w.substr(cut)));
         ListedFile lf;
         lf.path = rel;
         lf.source.kind = kind;

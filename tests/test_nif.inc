@@ -1117,6 +1117,10 @@ std::vector<std::string> PeImports(const std::filesystem::path& file, bool* ok) 
 // The project links the static CRT: no CRT DLL may be imported by the exes, with or without the Rust library (a library
 // built for the dynamic CRT would pull one in).
 void TestNoCrtDll() {
+#ifndef _WIN32
+    SKIP_TEST("the static-CRT import check reads a Windows PE import table; on Linux the glibc-only check is done by the release workflow");
+    return;
+#endif
     const std::wstring self = skqe::platform::ExePath();
     // skqe-w.exe, this test exe and skqe.exe (all three link the static CRT and the allocator)
     for (const std::filesystem::path& exe : {SkqeeditExe(), std::filesystem::path(self), SkqeeditExe().parent_path() / kSkqeExe}) {

@@ -946,7 +946,7 @@ bool WarnsAbout(const OpResult& r, const char* a, const char* b = nullptr) {
 
 // H1: the load order is the game's: starred plugins.txt lines only, Skyrim.ccc after the base masters.
 void TestFinLoadOrder() {
-    Sky sky(L"skqeedit_fin20\\Data");
+    Sky sky(L"skqeedit_fin20/Data");
     Mesh c = CMesh(), e = EMesh();
     sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
     // Inactive.esp and ccTest.esm both raise E's navmesh 100 units: no portal fits against them.
@@ -981,7 +981,7 @@ void TestFinLoadOrder() {
 // The document is in the masters group (an .esm, here outside the data folder and listed in plugins.txt). Every plugin outside the group loads after it, whatever
 // line plugins.txt gives it; a masters-group plugin loads after it only when listed after it. What loads after it is not read.
 void TestFinLoadOrderMasterGroupDoc() {
-    Sky sky(L"skqeedit_fin20mg\\Data");
+    Sky sky(L"skqeedit_fin20mg/Data");
     Mesh c = CMesh(), e = EMesh();
     sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
     Mesh moved = EMesh();

@@ -354,6 +354,8 @@ void TestPatchOutsideFiles() {
     if (rc != 0) printf("%s\n", out.c_str());
     CHECK(rc == 0 && Has(out, "re-read:"));
     CHECK(std::filesystem::exists(o / L"Both.esp"));
+    if (!std::filesystem::exists(o / L"Sound" / L"Voice" / L"TgtA.esp" / L"MaleNord" / L"Both_Line_00000801_1.fuz"))
+        for (const auto& e : std::filesystem::recursive_directory_iterator(o, ec)) printf("  in out: %s\n", platform::ToUtf8(e.path().wstring()).c_str());
     CHECK(std::filesystem::exists(o / L"Sound" / L"Voice" / L"TgtA.esp" / L"MaleNord" / L"Both_Line_00000801_1.fuz"));
     CHECK(ReadBytes(o / L"Sound" / L"Voice" / L"TgtA.esp" / L"MaleNord" / L"Both_Line_00000801_1.fuz") == B("patch voice"));
     CHECK(!std::filesystem::exists(o / L"Sound" / L"Voice" / L"TgtB.esp"));

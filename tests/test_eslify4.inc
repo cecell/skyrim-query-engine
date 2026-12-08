@@ -560,7 +560,7 @@ void TestEslifyRunHardlinkedDestination() {
     std::filesystem::remove_all(temp, ec);
 }
 #else
-void TestEslifyRunHardlinkedDestination() { printf("  (skipped: needs a file held open without delete sharing (Windows))\n"); }
+void TestEslifyRunHardlinkedDestination() { SKIP_TEST("needs a file held open without delete sharing (Windows)"); }
 #endif
 
 // H3: a junction under the out folder that leads into --data: nothing is written there.
@@ -683,7 +683,7 @@ void TestEslifyRunJournalAndRollback() {
     }
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 #else
-    printf("  (skipped: a destination open without delete sharing is a Windows case)\n");
+    SKIP_TEST("a destination open without delete sharing is a Windows case");
 #endif
     std::filesystem::remove_all(temp, ec);
 }

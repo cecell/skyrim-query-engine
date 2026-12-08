@@ -163,7 +163,7 @@ void TestRunSeqOldFile() {
 void TestRunSeqLongPath() {
     auto temp = TestTemp() / L"skqeedit_eslify10_longseq";
     std::error_code ec;
-    std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + temp.wstring()), ec);
+    std::filesystem::remove_all(skqe::platform::LongFsPath(temp), ec);
     Fixture(temp);
     std::filesystem::path o = temp / L"out";
     for (int i = 0; i < 5; ++i) o /= std::wstring(60, static_cast<wchar_t>(L'a' + i));
@@ -172,9 +172,9 @@ void TestRunSeqLongPath() {
     if (rc != 0) printf("%s\n", text.c_str());
     CHECK(rc == 0 && text.find("re-read:") != std::string::npos);
     const auto seq = o / L"seq" / L"Test.seq";
-    CHECK(seq.wstring().size() > 270 && std::filesystem::exists(std::filesystem::path(L"\\\\?\\" + seq.wstring())));
+    CHECK(seq.wstring().size() > 270 && std::filesystem::exists(skqe::platform::LongFsPath(seq)));
     CHECK(text.find("the plugin cannot be read back") == std::string::npos);
-    std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + temp.wstring()), ec);
+    std::filesystem::remove_all(skqe::platform::LongFsPath(temp), ec);
 }
 
 void TestRunNoStartGameQuest() {
@@ -452,7 +452,7 @@ void TestCrossVolumeMove() {
     std::filesystem::remove_all(temp, ec);
 }
 #else
-void TestCrossVolumeMove() { printf("  (skipped: the cross-volume move test looks for a second Windows drive)\n"); }
+void TestCrossVolumeMove() { SKIP_TEST("the cross-volume move test looks for a second Windows drive"); }
 #endif
 
 // M1: a face copied from another NPC (00002001.nif names NPC 00002000's tint) is renumbered with the tint of the NPC it names; the

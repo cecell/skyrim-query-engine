@@ -526,6 +526,15 @@ bool MoveFileRetrying(const fs::path& from, const fs::path& to, bool replace, ui
             return false;
         }
     }
+    if (replace) {
+        // As on Windows (MoveFileEx does not replace a read-only file): a regular file without its owner's write bit is not replaced.
+        struct stat st {};
+        if (lstat(t.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & S_IWUSR) == 0) {
+            errno = EACCES;
+            if (err) *err = EACCES;
+            return false;
+        }
+    }
     if (rename(Native(from).c_str(), t.c_str()) == 0) return true;
     if (err) *err = static_cast<uint32_t>(errno);
     return false;

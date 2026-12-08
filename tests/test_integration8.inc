@@ -231,14 +231,19 @@ void TestCommitRollbackReported() {
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     std::filesystem::create_directories(temp);
+    std::vector<std::pair<std::wstring, std::wstring>> moves;
+    std::string err;
+#ifdef _WIN32
     WriteText(temp / L"a.tmp", "new A");
     skqe::platform::SetReadOnly((temp / L"a.tmp"), true);  // placed, it can't be deleted again
-    std::vector<std::pair<std::wstring, std::wstring>> moves = {{(temp / L"a.tmp").wstring(), (temp / L"A.esp").wstring()},
+    moves = {{(temp / L"a.tmp").wstring(), (temp / L"A.esp").wstring()},
                                                                 {(temp / L"missing.tmp").wstring(), (temp / L"B.esp").wstring()}};
-    std::string err;
     CHECK(!CommitFiles(moves, &err));
     CHECK(err.find("NOT put back") != std::string::npos && err.find("A.esp") != std::string::npos && err.find("every file was put back") == std::string::npos);
     skqe::platform::SetReadOnly((temp / L"A.esp"), false);
+#else
+    SKIP_TEST("a read-only file can still be deleted on Linux (deleting is the folder's right): the could-not-put-back report cannot be provoked here");
+#endif
     // Nothing in the way: everything is put back, and said so.
     WriteText(temp / L"c.tmp", "new C");
     WriteText(temp / L"C.esp", "old C");

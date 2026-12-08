@@ -20,7 +20,8 @@ MenuRun RunMenuWith(const std::filesystem::path& exe, const std::wstring& args, 
     Bytes o = ReadBytes(base.wstring() + L".out"), e = ReadBytes(base.wstring() + L".err");
     r.out.assign(o.begin(), o.end());
     r.err.assign(e.begin(), e.end());
-    if (GetEnvW(L"SKQE_TEST_DEBUG")) fprintf(stderr, "Menu rc=%d err=%s\nout=%s\n", r.code, r.err.substr(0, 400).c_str(), r.out.substr(0, 300).c_str());
+    if (GetEnvW(L"SKQE_TEST_DEBUG")) fprintf(stderr, "Menu rc=%d err=%s\nout=%s\n", r.code, r.err.substr(0, 400).c_str(),
+                                                          (r.out.size() > 1500 ? r.out.substr(r.out.size() - 1500) : r.out).c_str());
     return r;
 }
 
@@ -450,7 +451,7 @@ void TestMenuFindWithoutSkqe() {
     WriteBytes(in, FlagPlugin());
     MenuRun r = RunMenuWith(dir / kSkqeWExe, L"edit " + Q(in) + L" --form Test.esp:000800 --keep-going", "/find npcs in Test.esp\n/help\n/exit\n");
     CHECK(r.code == 0);
-    CHECK(Has(r.out, "skqe.exe") && Has(r.out, "not found"));
+    CHECK(Has(r.out, skqe::platform::ToUtf8(kSkqeExe).c_str()) && Has(r.out, "not found"));
     CHECK(Has(r.out, "/find"));  // the help after it: the menu went on
 }
 

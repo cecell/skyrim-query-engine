@@ -156,7 +156,16 @@ std::vector<std::string> LowerStrings(const Bytes& mesh) {
 
 bool Has(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 
-const std::filesystem::path kPex = L"C:\\projects\\skqe-papyrus-decompiler\\build\\pex.exe";
+// The pex program the script tests use: SKQE_TEST_PEX, else the project's own build on Windows, else the one beside the test exe.
+std::filesystem::path PexForTests() {
+    if (const wchar_t* e = GetEnvW(L"SKQE_TEST_PEX")) return e;
+#ifdef _WIN32
+    return L"C:\\projects\\skqe-papyrus-decompiler\\build\\pex.exe";
+#else
+    return ToolPath(L"pex");
+#endif
+}
+const std::filesystem::path kPex = PexForTests();
 
 // A compiled script with three FormID calls: GetFormFromFile(0x2BB6DA, "Target.esp"), (0x12345, "Other.esp") and one
 // with a variable id and "Target.esp". Made from a three-function source with our own compiler.
@@ -831,7 +840,7 @@ std::string Utf16Text(const std::string& ascii) {
     return s;
 }
 
-std::filesystem::path LongOf(const std::filesystem::path& p) { return std::filesystem::path(L"\\\\?\\" + p.wstring()); }
+std::filesystem::path LongOf(const std::filesystem::path& p) { return skqe::platform::LongFsPath(p); }
 
 OutsideContext CtxFor(const std::filesystem::path& temp, const MapDocument* map) {
     OutsideContext c;
@@ -1148,6 +1157,11 @@ void TestLongAndProcess() {
     OutsideResult r;
     CHECK(RunOutsideFiles(c, &r));
     for (const auto& e : r.errors) printf("  error: %s\n", e.c_str());
+    if (r.Count(OutsideKind::Voice) != 1) {
+        for (const auto& w : r.warnings) printf("  warning: %s\n", w.c_str());
+        for (const auto& w : r.notes) printf("  note: %s\n", w.c_str());
+        printf("  voice files: %zu of %zu files\n", r.Count(OutsideKind::Voice), r.files.size());
+    }
     CHECK(r.errors.empty() && r.Count(OutsideKind::Voice) == 1);
     {
         std::ifstream i(LongOf(temp / L"stage" / L"sound" / L"voice" / L"Target.esp" / deep / L"x_00000807_1.fuz"), std::ios::binary);
@@ -1188,7 +1202,7 @@ void TestLongAndProcess() {
     CHECK(!RunPexPatch(po, &pr) && !pr.errors.empty() && !pr.ran);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 #else
-    printf("  (skipped: a script held open without delete sharing is a Windows case)\n");
+    SKIP_TEST("a script held open without delete sharing is a Windows case");
 #endif
 }
 
@@ -1377,7 +1391,7 @@ void TestArchiveRules() {
         PutBytes(data / L"CcOne.esm", Tes4Header(1));
         PutText(temp / L"cc" / L"Skyrim.ccc", "CcOne.esm\n");
         DataFilesOptions o;
-        o.dataDir = data.wstring() + L"\\";
+        o.dataDir = data.wstring() + std::wstring(1, skqe::platform::kSep);
         o.archivePrefixes = {"a\\"};
         o.iniDir = (temp / L"noini").wstring();
         DataFiles f;

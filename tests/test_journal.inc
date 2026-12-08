@@ -726,7 +726,7 @@ void TestJournalConcurrentAppends() {
     if (n != 2 * kRuns * 3 + 12) printf("  journal test: %zu groups, expected %d\n", n, 2 * kRuns * 3 + 12);
 }
 #else
-void TestJournalConcurrentAppends() { printf("  (skipped: the concurrent-appends test starts Windows batch files)\n"); }
+void TestJournalConcurrentAppends() { SKIP_TEST("the concurrent-appends test starts Windows batch files"); }
 #endif
 
 // Every way of saving: the flag form, apply, a navmesh-free upgrade-le, check --fix; and the others through the journal they left.

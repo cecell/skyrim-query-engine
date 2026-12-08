@@ -2671,6 +2671,10 @@ int RunTool(const std::wstring& args) {
     static std::atomic<unsigned> counter{0};
     const std::filesystem::path outFile = TestTemp() / (L"tool_" + std::to_wstring(++counter) + L".out");
     const int code = skqe::platform::RunCommandLineIO(cmd, {}, outFile, {}, 600000);
+    if (code != 0 && GetEnvW(L"SKQE_TEST_DEBUG")) {
+        std::vector<uint8_t> text;
+        if (skqe::platform::ReadWholeFile(outFile, &text)) fprintf(stderr, "RunTool rc=%d: %.*s\n", code, static_cast<int>(text.size() < 1500 ? text.size() : 1500), reinterpret_cast<const char*>(text.data()));
+    }
     std::error_code ec;
     std::filesystem::remove(outFile, ec);
     return code;
@@ -6738,7 +6742,9 @@ void TestCopiesIntoLocalizedOneWay() {
         SaveOptions so;
         so.overwrite = true;
         std::string why;
-        CHECK(f.ed->Save((d.out / L"T.esp").wstring(), so, &why));
+        const bool saved741 = f.ed->Save((d.out / L"T.esp").wstring(), so, &why);
+        if (!saved741) printf("  save failed: %s\n", why.c_str());
+        CHECK(saved741);
         Bytes out = ReadBytes(d.out / L"T.esp");
         CHECK(SubId(out, 0x01000802, "FULL") == 7 && SubId(out, 0x01000802, "DESC") == 8);
         CHECK(d.OutTable("T_english.STRINGS") == Table(0, {{1, "Other"}, {6, "OwnBook"}, {7, "OwnBook"}}));
@@ -7203,6 +7209,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify8.inc"
 #include "test_eslify9.inc"
 #include "test_eslify10.inc"
+#include "test_pathsep.inc"
 #include "test_profile.inc"
 #include "test_ckregen.inc"
 #include "test_ckregen_regen.inc"
@@ -7885,6 +7892,7 @@ int TestsMain(int argc, wchar_t** argv) {
     if (GetEnvW(L"SKQE_ONLY_ESLIFY8")) {
         TestEslifyFixes();
         TestEslifySeq();
+        TestPathSeparators();
         TestEslifyScanPatch();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
@@ -7956,6 +7964,25 @@ int TestsMain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (GetEnvW(L"SKQE_ONLY_MENU")) {
+        // Just the edit menu tests (a quick loop while working on them).
+        RunEditMenuTests();
+        RunEditMenu2Tests();
+        RunEditMenu3Tests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
+    if (GetEnvW(L"SKQE_ONLY_INTEG")) {
+        // Just the integration 7, 8 and 8b tests and the localized copy test (a quick loop while working on them).
+        RunIntegration7Tests();
+        RunIntegration8Tests();
+        RunIntegration8bTests();
+        TestCopiesIntoLocalizedOneWay();
+        RemoveTestTemp();
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
     if (GetEnvW(L"SKQE_ONLY_NAVPRIMS")) {
         navprims_tests::RunNavPrimsTests();
         RemoveTestTemp();
@@ -8023,6 +8050,7 @@ int TestsMain(int argc, wchar_t** argv) {
     TestEslifyRunOutside();
     TestEslifyFixes();
     TestEslifySeq();
+    TestPathSeparators();
     TestEslifyScanPatch();
     TestCellBlocks();
     TestSortMasters();
@@ -8179,7 +8207,7 @@ int TestsMain(int argc, wchar_t** argv) {
     RunRenameTests();
     RunCountWidthTests();
     RemoveTestTemp();
-    printf("%d passed, %d failed\n", g_passed, g_failed);
+    printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
     return g_failed ? 1 : 0;
 }
 

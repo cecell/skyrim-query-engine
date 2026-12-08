@@ -74,3 +74,11 @@ inline bool MakeDirLink(const std::filesystem::path& link, const std::filesystem
     std::error_code ec;
     return std::filesystem::exists(link, ec);
 }
+
+// A test (or part of one) that cannot run on this system: prints its reason and is counted in the final line.
+inline int g_skipped = 0;
+#define SKIP_TEST(reason)                                \
+    do {                                                 \
+        ++g_skipped;                                     \
+        printf("  (skipped: %s)\n", reason);             \
+    } while (0)

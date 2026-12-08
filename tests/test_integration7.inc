@@ -489,7 +489,7 @@ void TestSaveIsAtomic() {
         CHECK(run("ops3.json") == 1);  // the plain save (no map document) too
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 #else
-        printf("  (skipped: the plugin held open without delete sharing is a Windows case)\n");
+        SKIP_TEST("the plugin held open without delete sharing is a Windows case");
 #endif
     }
     CHECK(unchanged());

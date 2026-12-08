@@ -531,7 +531,7 @@ void TestJournalPluginByPath() {
     std::error_code cec;
     const std::filesystem::path cwd = std::filesystem::current_path(cec);
     std::filesystem::current_path(dir / L"two", cec);
-    CHECK(Count(dir, {L"--plugin", L".\\Test.esp.out"}) == 1);
+    CHECK(Count(dir, {L"--plugin", L"./Test.esp.out"}) == 1);
     std::filesystem::current_path(cwd, cec);
 }
 
