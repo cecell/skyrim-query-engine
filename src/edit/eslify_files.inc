@@ -26,6 +26,14 @@ std::wstring WideOf(const std::string& s) {
     return skqe::platform::FromUtf8(s);
 }
 
+// A Skyrim-relative path (backslashes) joined under a folder with this system's separators: on Linux a backslash is a file name character.
+fs::path JoinRel(const fs::path& base, const std::string& rel) {
+    std::wstring w = skqe::platform::FromUtf8(rel);
+    for (wchar_t& c : w)
+        if (c == L'/' || c == L'\\') c = skqe::platform::kSep;
+    return base / w;
+}
+
 std::string NarrowOf(const std::wstring& w) {
     return skqe::platform::ToUtf8(w);
 }
@@ -131,7 +139,7 @@ void ListDisk(const std::wstring& root, const std::string& prefix, bool recursiv
               DataSource::Kind kind) {
     if (root.empty()) return;
     std::error_code ec;
-    fs::path dir = LongPath(fs::path(root) / WideOf(prefix));
+    fs::path dir = LongPath(JoinRel(fs::path(root), prefix));
     if (!fs::is_directory(LongPath(dir), ec)) return;
     const std::wstring base = dir.wstring();
     auto add = [&](const fs::path& p) {
@@ -463,7 +471,7 @@ bool DataFiles::Find(const std::string& rel, DataSource* source, bool skipOut) c
     for (int pass = skipOut ? 1 : 0; pass < 2; ++pass) {
         const std::wstring& root = pass == 0 ? opt_.outDir : opt_.dataDir;
         if (root.empty()) continue;
-        fs::path p = LongPath(fs::path(root) / WideOf(n));
+        fs::path p = LongPath(JoinRel(fs::path(root), n));
         if (fs::is_regular_file(p, ec)) {
             if (source) {
                 source->kind = pass == 0 ? DataSource::Out : DataSource::Loose;
@@ -1850,7 +1858,7 @@ void RunSeq(const OutsideContext& ctx, const DataFiles& files, OutsideResult* ou
     f.kind = OutsideKind::Seq;
     f.source = "generated";
     if (!ctx.dryRun) {
-        const fs::path target = fs::path(ctx.stagingDir) / WideOf(rel);
+        const fs::path target = JoinRel(fs::path(ctx.stagingDir), rel);
         std::string err;
         if (!IsSafeDataPath(rel) || !Inside(target, fs::path(ctx.stagingDir), false)) {
             out->errors.push_back("refusing to write " + rel + ": it would not stay inside the staging folder");
@@ -1890,7 +1898,7 @@ struct Sink {
             f.sha256 = Sha256Of(*bytes);
             if (!ctx.dryRun) {
                 std::string why;
-                const fs::path target = fs::path(ctx.stagingDir) / WideOf(path);
+                const fs::path target = JoinRel(fs::path(ctx.stagingDir), path);
                 if (!IsSafeDataPath(path) || !Inside(target, fs::path(ctx.stagingDir), false)) {
                     res->errors.push_back("refusing to write " + path + ": it would not stay inside the staging folder");
                     return;
@@ -2111,7 +2119,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         std::vector<Led> ledger;
         if (!ctx.outDir.empty()) {
             std::vector<uint8_t> raw;
-            if (ReadAll(fs::path(ctx.outDir) / WideOf(ledgerRel), &raw, nullptr)) {
+            if (ReadAll(JoinRel(fs::path(ctx.outDir), ledgerRel), &raw, nullptr)) {
                 std::stringstream ss(std::string(raw.begin(), raw.end()));
                 std::string l;
                 while (std::getline(ss, l)) {

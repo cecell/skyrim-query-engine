@@ -1076,7 +1076,7 @@ void WriteBytes(const std::filesystem::path& p, const Bytes& b) {
 }
 
 Bytes ReadBytes(const std::filesystem::path& p) {
-    std::ifstream f(p, std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(p), std::ios::binary);  // (names are case-insensitive, as on Windows)
     return Bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
