@@ -31,20 +31,24 @@ std::wstring Lower(std::wstring s) {
     return s;
 }
 
+// Every file access goes through this: on Windows a path over 260 characters (drive or \server\share) opens only in
+// its \?\ form.
+fs::path Opened(const fs::path& p) { return p.empty() ? p : skqe::platform::LongFsPath(p); }
+
 bool IsFile(const fs::path& p) {
     std::error_code ec;
-    return fs::is_regular_file(p, ec);
+    return fs::is_regular_file(Opened(p), ec);
 }
 
 bool SameFile(const fs::path& a, const fs::path& b) {
     std::error_code ec;
-    return fs::equivalent(a, b, ec) && !ec;
+    return fs::equivalent(Opened(a), Opened(b), ec) && !ec;
 }
 
 // The text of a small file, lines split on \n (a trailing \r dropped), a UTF-8 BOM dropped.
 std::vector<std::string> ReadLines(const fs::path& p) {
     std::vector<std::string> out;
-    std::ifstream f(p, std::ios::binary);
+    std::ifstream f(Opened(p), std::ios::binary);
     std::string line;
     bool first = true;
     while (std::getline(f, line)) {
@@ -66,7 +70,7 @@ MeshArchive::MeshArchive() : impl_(new Impl) {}
 MeshArchive::~MeshArchive() = default;
 
 bool MeshArchive::Open(const std::wstring& path, std::string* error) {
-    bsa::Status s = impl_->reader.open(fs::path(path));
+    bsa::Status s = impl_->reader.open(Opened(fs::path(path)));
     if (s != bsa::Status::Ok) {
         if (error) *error = std::string("bsa: ") + bsa::to_string(s);
         return false;
@@ -116,7 +120,7 @@ FindStatus MeshArchive::Find(const std::string& path, std::vector<uint8_t>* out,
 bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>* out, std::string* error) {
     out->clear();
     std::error_code ec;
-    uint64_t size = fs::file_size(fs::path(path), ec);
+    uint64_t size = fs::file_size(Opened(fs::path(path)), ec);
     if (ec) {
         if (error) *error = "cannot read " + Narrow(path) + ": " + ec.message();
         return false;
@@ -125,7 +129,7 @@ bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>* out, std::str
         if (error) *error = Narrow(path) + " is " + std::to_string(size) + " bytes, over the " + std::to_string(kMaxMeshBytes) + " a mesh may be";
         return false;
     }
-    std::ifstream f(fs::path(path), std::ios::binary);
+    std::ifstream f(Opened(fs::path(path)), std::ios::binary);
     out->resize(static_cast<size_t>(size));
     if (size) f.read(reinterpret_cast<char*>(out->data()), static_cast<std::streamsize>(size));
     if (!f || static_cast<uint64_t>(f.gcount()) != size) {
@@ -156,7 +160,7 @@ std::vector<std::wstring> GameArchiveOrder(const std::wstring& dataDir, const st
     // The archives in the data folder: lower-case name -> real name.
     std::map<std::wstring, std::wstring> present;
     std::error_code ec;
-    for (fs::directory_iterator it(dataDir, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(Opened(fs::path(dataDir)), ec), end; !ec && it != end; it.increment(ec)) {
         if (Lower(it->path().extension().wstring()) == L".bsa") present[Lower(it->path().filename().wstring())] = it->path().filename().wstring();
     }
     std::vector<std::wstring> order;

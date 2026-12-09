@@ -1269,6 +1269,33 @@ void TestNifCli() {
     out = RunSkqeeditRc(L"nif", &rc, &err);
     CHECK(rc == 2);
 
+    // A loose file whose path is over 260 characters opens, by drive path and (Windows) by \\server\share path.
+    {
+        fs::path deep = dir / L"long";
+        for (int i = 0; i < 6; ++i) deep /= std::wstring(50, L'a' + i);
+        std::error_code lec;
+        fs::create_directories(skqe::platform::LongFsPath(deep), lec);
+        const fs::path longNif = deep / L"cube.nif";
+        CHECK(longNif.wstring().size() > 300);
+        {
+            std::ofstream f(skqe::platform::LongFsPath(longNif), std::ios::binary);
+            f.write(reinterpret_cast<const char*>(cubeBytes.data()), static_cast<std::streamsize>(cubeBytes.size()));
+        }
+        out = RunSkqeeditRc(L"nif inspect " + Q(longNif) + L" --what header", &rc, &err);
+        CHECK(rc == 0 && Contains(out, "\"header\""));
+        const std::wstring w = longNif.wstring();
+        if (w.size() > 2 && w[1] == L':') {
+            const fs::path unc(L"\\localhost\\" + std::wstring(1, w[0]) + L"$" + w.substr(2));
+            if (fs::is_regular_file(skqe::platform::LongFsPath(unc), lec)) {
+                out = RunSkqeeditRc(L"nif inspect " + Q(unc) + L" --what header", &rc, &err);
+                CHECK(rc == 0 && Contains(out, "\"header\""));
+            } else {
+                SKIP_TEST("the long UNC path test needs the administrative share of the temp drive");
+            }
+        }
+        fs::remove_all(skqe::platform::LongFsPath(dir / L"long"), lec);
+    }
+
     // Which file: a relative name under the Data folder, and the same name under the current folder, is refused.
     put(dir / L"data" / L"meshes" / L"z" / L"cube.nif", cubeBytes);
     out = RunSkqeeditRc(L"nif inspect " + Q(std::filesystem::path(L"meshes") / L"z" / L"cube.nif") + L" --what header --data " + Q(dir / L"data"), &rc, &err);
