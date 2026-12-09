@@ -129,6 +129,26 @@ double PeakMb() {
 #endif
 }
 
+// The process's private (anonymous) memory now, in MB: what it allocated, without the BSA mappings' file pages that
+// the peak working set / VmHWM also count.
+double PrivateMb() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+        return pmc.PrivateUsage / 1048576.0;
+    return 0;
+#else
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    double mb = 0;
+    while (fgets(line, sizeof(line), f))
+        if (strncmp(line, "RssAnon:", 8) == 0) mb = atof(line + 8) / 1024.0;
+    fclose(f);
+    return mb;
+#endif
+}
+
 // ---------------------------------------------------------------- what the readers produce
 
 struct Facts {
@@ -371,7 +391,9 @@ PathParts SplitGamePath(const std::string& p) {
 
 class Run {
 public:
-    explicit Run(const CorpusAddFilesOptions& o) : opt_(o), work_(256), writes_(1024) {}
+    explicit Run(const CorpusAddFilesOptions& o) : opt_(o), work_(256), writes_(1024) {
+        for (auto& k : byKind_) k = 0;
+    }
     CorpusAddFilesResult Go();
 
 private:
@@ -422,6 +444,13 @@ private:
     std::atomic<int64_t> bsasListed_{0}, bsaFiles_{0}, fcWritten_{0};
     std::atomic<int64_t> byKind_[kKindCount];
     std::atomic<bool> fatal_{false};
+    std::mutex peakM_;
+    double peakPrivate_ = 0;
+    void SamplePrivate() {
+        const double mb = PrivateMb();
+        std::lock_guard<std::mutex> lk(peakM_);
+        peakPrivate_ = std::max(peakPrivate_, mb);
+    }
     std::mutex outM_;
     std::string fatalWhy_;
     int64_t nextProgress_ = 1000;
@@ -478,6 +507,7 @@ std::string Run::Counts(bool final) {
         v.Set("files_per_s", Value::Float(secs > 0 ? std::round(hashed_ / secs * 10) / 10 : 0));
         v.Set("mb_per_s", Value::Float(secs > 0 ? std::round(bytes_ / 1048576.0 / secs * 10) / 10 : 0));
         v.Set("peak_mb", Value::Float(std::round(PeakMb())));
+        v.Set("peak_private_mb", Value::Float(std::round(peakPrivate_)));
         v.Set("run_id", runId_ ? Value::Int(runId_) : Value());
         v.Set("extractor_version", Value::Str(version_));
         if (fatal_) v.Set("error", Value::Str(fatalWhy_));
@@ -491,6 +521,7 @@ void Run::FileDone(int64_t n) {
     const int64_t d = done_ += n;
     std::lock_guard<std::mutex> lk(outM_);
     if (d >= nextProgress_) {
+        SamplePrivate();
         while (nextProgress_ <= d) nextProgress_ += 1000;
         if (opt_.out) opt_.out(Counts(false));
     }
@@ -1001,6 +1032,7 @@ void Run::Writer() {
             Fatal("writing to PostgreSQL: " + error);
             return false;
         }
+        SamplePrivate();
         items.clear();
         files = rows = 0;
         return true;
