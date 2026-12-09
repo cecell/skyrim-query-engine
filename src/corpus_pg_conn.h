@@ -138,6 +138,8 @@ public:
             if (PQresultStatus(res) != PGRES_COMMAND_OK) {
                 resultOk = false;
                 msg = PQresultErrorMessage(res);
+                const char* st = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+                state_ = st ? st : "";
             }
             PQclear(res);
         }
@@ -149,17 +151,22 @@ public:
         return true;
     }
     bool Broken() const { return !c_ || PQstatus(c_) != CONNECTION_OK; }
+    // The SQLSTATE of the last failed statement ('' when it gave none, e.g. a lost connection).
+    const std::string& LastState() const { return state_; }
 
 private:
     bool Ok(Result& r, const std::string& sql, std::string* error) {
         PGresult* raw = r.get();
         const ExecStatusType st = raw ? PQresultStatus(raw) : PGRES_FATAL_ERROR;
         if (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK) return true;
+        const char* code = raw ? PQresultErrorField(raw, PG_DIAG_SQLSTATE) : nullptr;
+        state_ = code ? code : "";
         std::string m = Trimmed(raw ? PQresultErrorMessage(raw) : Message());
         *error = m + " (in: " + (sql.size() > 200 ? sql.substr(0, 200) + "..." : sql) + ")";
         return false;
     }
     PGconn* c_ = nullptr;
+    std::string state_;
 };
 
 // Text PostgreSQL takes: valid UTF-8 (anything else read as Windows-1252, as skqe reads plugin text), no NUL.

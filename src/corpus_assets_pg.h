@@ -37,6 +37,9 @@ struct CorpusAddFilesOptions {
     std::function<void(const std::string&)> out, err;
     // TEST ONLY: called before a file is opened; false = the read fails (a transient error).
     std::function<bool(int64_t archOutId)> readOkForTest;
+    // TEST ONLY: called once a BSA is open (mapped), before its files are read (the path read): truncating it here makes
+    // its pages unreadable.
+    std::function<void(const std::string& path)> afterBsaOpenForTest;
 };
 
 struct CorpusAddFilesResult {
@@ -44,7 +47,7 @@ struct CorpusAddFilesResult {
     std::string error;  // a failure that stopped the run (the connection, the schema), for stderr
     // Counts, as in the summary line.
     int64_t lines = 0, done = 0, alreadyThere = 0, skipped = 0, errors = 0;
-    int64_t newContents = 0, factsWritten = 0, bsasListed = 0, bsaFiles = 0, bytesRead = 0;
+    int64_t newContents = 0, factsWritten = 0, bsasListed = 0, bsaFiles = 0, bytesRead = 0, relinked = 0;
     std::string summary;  // the last JSON line
 };
 
@@ -54,13 +57,19 @@ CorpusAddFilesResult CorpusAddFiles(const CorpusAddFilesOptions& opt);
 std::string CorpusAssetExtractorVersion(int version = 0);
 
 // Where a file of a mod archive goes in the game's Data folder: `relPath` (arch_out.rel_path, '/' or '\' separated,
-// may be empty) and `fileName`. False when it is not game data (fomod and docs files): then *dataPath and *option are
-// empty. Otherwise *dataPath is the Data-relative path, '\' separated, as spelled in the archive ('Data/' and the
-// installer folders before it removed), and *option the installer folder ('' when none).
+// may be empty) and `fileName`. The data root is the topmost folder of the path that directly holds a game folder
+// (meshes, textures, sound, scripts, ...: kGameFolders) or, for a plugin, BSA, BA2 or distributor INI (_DISTR, _KID,
+// _SWAP, ...), the file itself; a game folder directly under one of the same name, or under another core folder it
+// cannot sit in (Sound/sound, DynDOLOD/meshes), is the root's content instead. The folders above the root are the
+// installer option, without a last "Data". False when the file is under no data root (docs, fomod, ENB / ReShade
+// files at the archive root): then *dataPath and *option are empty. *dataPath is '\' separated, spelled as in the
+// archive.
 bool CorpusDataPath(const std::string& relPath, const std::string& fileName, std::string* dataPath, std::string* option);
 
-// The content kind of a file from its first bytes, else its extension: dds nif hkx bsa ba2 fuz wav xwm lip pex psc tri
-// tga strings plugin other.
+// The content kind of some bytes: from the bytes first, else the file's extension (CorpusKindOfName): dds nif hkx
+// bsa ba2 fuz wav xwm lip pex psc tri tga strings plugin other, and 'empty' for no bytes at all (whatever the name).
 std::string CorpusContentKind(const uint8_t* d, size_t n, const std::string& fileName);
+// The kind a file name's extension suggests (no bytes read: the input filter, the head to keep).
+std::string CorpusKindOfName(const std::string& fileName);
 
 }  // namespace skqe

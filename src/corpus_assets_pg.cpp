@@ -41,6 +41,9 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <csetjmp>
+#include <csignal>
 #endif
 
 #include <asset/metadata.hpp>
@@ -63,9 +66,13 @@ constexpr size_t kChunk = size_t{1} << 20;          // file reads
 constexpr size_t kKeepMin = size_t{256} << 10;      // bytes kept of any file (its kind may come from them)
 constexpr size_t kMemberMax = size_t{512} << 20;    // largest file in a BSA that is unpacked (hash and facts)
 constexpr uint32_t kChunkEntries = 64;              // files of a BSA per reader task
+constexpr uint32_t kBigMember = 64u << 20;          // a file of a BSA this large unpacked: only kBigReaders at a time
+constexpr int kBigReaders = 2;
 constexpr size_t kPlanLines = 1000;                 // input lines per planning query
 constexpr size_t kFlushRows = 200000;               // a write batch also ends at this many rows
-constexpr size_t kCacheMax = 500000;                // sha / path cache entries (cleared when full)
+constexpr size_t kCacheMax = 500000;
+constexpr int64_t kLockBuckets = 256;               // advisory lock keys a write transaction may take
+constexpr int32_t kLockClass = 0x736B7165;          // skqe's advisory lock class ("skqe"), as corpus add's                // sha / path cache entries (cleared when full)
 
 // The asset extractors: name, the kinds they read, the tables they fill.
 struct ExtractorDef {
@@ -149,6 +156,74 @@ double PrivateMb() {
 #endif
 }
 
+// ---------------------------------------------------------------- reading a mapped BSA safely
+//
+// bsa-reader maps the archive. A page that cannot be read (a bad sector, the file truncated or rewritten while it is
+// mapped) is SIGBUS on Linux and EXCEPTION_IN_PAGE_ERROR on Windows. bsa-reader turns the Windows one into
+// Status::IoError itself; on Linux MappedCall catches the signal around every call that touches the mapping, so the
+// archive gets a transient error line and the run goes on. (Frames the jump skips may leak what they had allocated:
+// a few buffers for a rare event.) The bytes of a stored file are copied out of the mapping by CopyMapped, under the
+// same guard (Windows: SEH).
+
+#ifdef _WIN32
+template <class F>
+bool MappedCall(F&& fn) {
+    fn();
+    return true;
+}
+bool CopyMapped(uint8_t* dst, const uint8_t* src, size_t n) {
+    __try {
+        memcpy(dst, src, n);
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+    return true;
+}
+#else
+thread_local sigjmp_buf* tlsBusJump = nullptr;
+
+void OnBusError(int sig, siginfo_t*, void*) {
+    if (tlsBusJump) siglongjmp(*tlsBusJump, 1);
+    signal(sig, SIG_DFL);  // not inside a guarded read: the default (the process ends)
+    raise(sig);
+}
+
+void InstallBusGuard() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = OnBusError;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGBUS, &sa, nullptr);
+    });
+}
+
+bool GuardedCall(void (*call)(void*), void* arg) {
+    InstallBusGuard();
+    sigjmp_buf jump;
+    sigjmp_buf* const prev = tlsBusJump;
+    if (sigsetjmp(jump, 1)) {
+        tlsBusJump = prev;
+        return false;
+    }
+    tlsBusJump = &jump;
+    call(arg);
+    tlsBusJump = prev;
+    return true;
+}
+
+template <class F>
+bool MappedCall(F&& fn) {
+    return GuardedCall([](void* p) { (*static_cast<F*>(p))(); }, &fn);
+}
+bool CopyMapped(uint8_t* dst, const uint8_t* src, size_t n) {
+    memcpy(dst, src, n);
+    return true;
+}
+#endif
+
 // ---------------------------------------------------------------- what the readers produce
 
 struct Facts {
@@ -159,6 +234,7 @@ struct Facts {
     int64_t depth = 0;
     bool hasPex = false;
     assets::PexInfo pex;
+    bool oom = false;  // a reader ran out of memory: nothing is stored, the file is tried again
 };
 
 struct Content {
@@ -195,9 +271,19 @@ struct BsaOut {
     std::vector<Member> members;
 };
 
+// A file whose bytes and facts are stored but whose Data path or option the rules now give otherwise: its
+// file_content row is updated without reading the file.
+struct Relink {
+    int64_t archOutId = 0, contentId = 0;
+    bool gameData = false;
+    std::string dataPath, option;
+};
+
 struct WriteItem {
     std::unique_ptr<FileOut> file;
     std::unique_ptr<BsaOut> bsa;
+    std::unique_ptr<Relink> relink;
+    int64_t ArchOutId() const { return file ? file->archOutId : bsa ? bsa->archOutId : relink ? relink->archOutId : 0; }
 };
 
 // Facts of one content, from its first `n` bytes (`size` in all) as build-assets reads a loose file, or (member) the
@@ -219,6 +305,7 @@ Facts ReadFacts(const std::string& kind, const uint8_t* d, size_t n, int64_t siz
         }
     }
     f.message = err;
+    f.oom = Contains(err, "out of memory");
     const std::string main = MainTable(kind);
     const assets::FactRow* mainRow = nullptr;
     for (const auto& r : f.rows)
@@ -411,7 +498,8 @@ private:
     bool BsaListed(const std::string& sha, bool* listed, std::string* error);
     // writer
     void Writer();
-    bool Flush(std::vector<WriteItem>* items, std::string* error);
+    bool Flush(std::vector<WriteItem>* items, std::string* error, std::string* state);
+    bool WriteBatch(std::vector<WriteItem>* items);
     bool InternContents(std::vector<const Content*>& all, std::unordered_map<std::string, std::pair<int64_t, std::string>>* ids,
                         std::string* error);
     bool InternPaths(const std::vector<std::string>& paths, std::unordered_map<std::string, int64_t>* ids, std::string* error);
@@ -427,6 +515,7 @@ private:
     std::map<std::string, int16_t> extractorOfKind_;  // kind -> extractor_id (asset kinds and bsa / ba2)
     std::vector<int64_t> extractorIds_;
     std::string kindArray_, extArray_;  // for the planning query
+    std::string extractorNames_;         // every asset extractor's name, as a text[]
     Conn plan_, write_, lookup_;
     std::mutex lookupM_;
     WorkQueue work_;
@@ -441,7 +530,12 @@ private:
     // counts
     std::atomic<int64_t> lines_{0}, done_{0}, already_{0}, skipPlugin_{0}, skipMac_{0}, skipKind_{0}, errors_{0};
     std::atomic<int64_t> hashed_{0}, bytes_{0}, newContents_{0}, facts_{0}, damaged_{0}, crcMismatch_{0};
-    std::atomic<int64_t> bsasListed_{0}, bsaFiles_{0}, fcWritten_{0};
+    std::atomic<int64_t> bsasListed_{0}, bsaFiles_{0}, fcWritten_{0}, relinked_{0};
+    // At most kBigReaders readers unpack a file of a BSA larger than kBigMember at a time, so the memory a run holds
+    // does not grow with the threads.
+    std::mutex bigM_;
+    std::condition_variable bigCv_;
+    int bigBusy_ = 0;
     std::atomic<int64_t> byKind_[kKindCount];
     std::atomic<bool> fatal_{false};
     std::mutex peakM_;
@@ -496,6 +590,7 @@ std::string Run::Counts(bool final) {
     v.Set("bsas_listed", Value::Int(bsasListed_));
     v.Set("bsa_files", Value::Int(bsaFiles_));
     v.Set("file_content_written", Value::Int(fcWritten_));
+    v.Set("relinked", Value::Int(relinked_));
     v.Set("bytes_read", Value::Int(bytes_));
     v.Set("crc_mismatch", Value::Int(crcMismatch_));
     Value k = Value::Map();
@@ -572,6 +667,11 @@ bool Run::Setup(std::string* error) {
         }
     }
     kindArray_ = TextArray(kinds);
+    {
+        std::vector<std::string> names;
+        for (const auto& e : kExtractors) names.push_back(e.name);
+        extractorNames_ = TextArray(names);
+    }
     extArray_ = IntArray(ids);
     // The writer's staging tables: emptied by every commit.
     const char* temps =
@@ -617,7 +717,7 @@ void Run::Plan() {
         // The file name: plugins are corpus add's, macOS "._" files are not files of the mod.
         const size_t slash = path.find_last_of("/\\");
         const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
-        const std::string guess = CorpusContentKind(nullptr, 0, name);
+        const std::string guess = CorpusKindOfName(name);
         if (name.rfind("._", 0) == 0) {
             ++skipMac_;
             FileDone();
@@ -657,7 +757,7 @@ bool Run::PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::st
         "  coalesce(fc.size_bytes = o.size AND fc.mtime IS NOT DISTINCT FROM o.mtime AND (o.crc IS NULL OR fc.crc = o.crc), false), "
         "  p.path, coalesce(fc.option, ''), "
         "  (k.extractor_id IS NULL OR EXISTS (SELECT 1 FROM skyrim.extraction e WHERE e.content_id = fc.content_id "
-        "     AND e.extractor_id = k.extractor_id)) "
+        "     AND e.extractor_id = k.extractor_id)), fc.content_id "
         "FROM (SELECT DISTINCT unnest($1::bigint[]) AS id) i "
         "JOIN public.arch_out o ON o.id = i.id "
         "LEFT JOIN skyrim.file_content fc ON fc.arch_out_id = o.id "
@@ -670,7 +770,8 @@ bool Run::PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::st
         int64_t size;
         bool hasCrc;
         int32_t crc;
-        bool skip;
+        bool skip, relink;
+        int64_t contentId;
     };
     std::unordered_map<int64_t, Row> rows;
     for (int i = 0; i < r.Rows(); ++i) {
@@ -686,6 +787,9 @@ bool Run::PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::st
         const bool pathSame = game ? (!r.Null(i, 7) && r.Text(i, 7) == PgText(dataPath) && r.Text(i, 8) == PgText(option))
                                    : (r.Null(i, 7) && r.Text(i, 8).empty());
         row.skip = have && same && current && pathSame;
+        // Only the rules for the path changed: the row is updated, the file is not read again.
+        row.relink = have && same && current && !pathSame;
+        row.contentId = have ? r.Int(i, 10) : 0;
         rows.emplace(r.Int(i, 0), std::move(row));
     }
     for (auto& g : group) {
@@ -697,6 +801,16 @@ bool Run::PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::st
         }
         if (it->second.skip) {
             ++already_;
+            FileDone();
+            continue;
+        }
+        if (it->second.relink) {
+            WriteItem w;
+            w.relink = std::make_unique<Relink>();
+            w.relink->archOutId = g.first;
+            w.relink->contentId = it->second.contentId;
+            w.relink->gameData = CorpusDataPath(it->second.rel, it->second.name, &w.relink->dataPath, &w.relink->option);
+            writes_.Push(std::move(w));
             FileDone();
             continue;
         }
@@ -759,7 +873,7 @@ void Run::Reader() {
 }
 
 void Run::ProcessFile(const FileTask& t, std::vector<uint8_t>* buf, std::vector<uint8_t>* keep) {
-    const std::string guess = CorpusContentKind(nullptr, 0, t.fileName);
+    const std::string guess = CorpusKindOfName(t.fileName);
     // How much to keep: what the readers of its kind may need (a kind from the bytes may ask for more: read again).
     size_t want = guess == "bsa" || guess == "ba2" ? 64 : std::max(kKeepMin, assets::FactMaxBytes(guess));
     if (opt_.readOkForTest && !opt_.readOkForTest(t.archOutId)) {
@@ -837,8 +951,15 @@ void Run::ProcessFile(const FileTask& t, std::vector<uint8_t>* buf, std::vector<
         }
         c.facts = ReadFacts(c.kind, keep->data(), keep->size(), size, false);
         c.hasFacts = true;
+        if (c.facts.oom) {  // not a fact about the bytes: nothing stored, a rerun tries again
+            ErrorLine(t.archOutId, "out of memory while reading the " + c.kind + " header of " + t.path);
+            FileDone();
+            return;
+        }
         if (c.facts.status != "ok") ++damaged_;
     }
+    // The head and the read buffer are kept between files only while small.
+    if (keep->capacity() > (size_t{4} << 20)) std::vector<uint8_t>().swap(*keep);
     const bool archive = c.kind == "bsa" || c.kind == "ba2";
     Content bsaContent;
     if (archive) {
@@ -895,7 +1016,10 @@ void Run::StartBsa(const FileTask& t, const Content& c) {
         return;
     }
     auto reader = std::make_unique<bsa::Reader>();
-    const bsa::Status s = reader->open(std::filesystem::path(platform::LongPath(platform::FromUtf8(t.path), platform::kMaxPath)));
+    bsa::Status s = bsa::Status::IoError;
+    if (!MappedCall([&] { s = reader->open(std::filesystem::path(platform::LongPath(platform::FromUtf8(t.path), platform::kMaxPath))); }))
+        s = bsa::Status::IoError;  // a page of its tables could not be read
+    if (s == bsa::Status::Ok && opt_.afterBsaOpenForTest) opt_.afterBsaOpenForTest(t.path);
     if (s == bsa::Status::CannotOpen || s == bsa::Status::IoError || s == bsa::Status::OutOfMemory) {
         unclaim();
         ErrorLine(t.archOutId, std::string("cannot open the BSA ") + t.path + ": " + bsa::to_string(s));
@@ -939,56 +1063,93 @@ void Run::StartBsa(const FileTask& t, const Content& c) {
 
 void Run::ProcessChunk(const std::shared_ptr<BsaJob>& job, uint32_t from, uint32_t to, std::vector<uint8_t>* buf) {
     const bsa::Reader& rd = *job->reader;
+    auto transient = [&](const std::string& why) {
+        std::lock_guard<std::mutex> lk(job->m);
+        if (!job->transient) job->transientWhy = why;
+        job->transient = true;
+    };
     for (uint32_t i = from; i < to && !job->transient && !fatal_; ++i) {
         Member& m = job->out->members[i];
         bsa::Entry e;
-        std::string_view folder, name;
-        if (rd.entry(i, e) != bsa::Status::Ok || rd.folder_name(e.folderIndex, folder) != bsa::Status::Ok ||
-            rd.file_name(e, name) != bsa::Status::Ok)
-            continue;
-        std::string rel(folder);
-        if (!rel.empty()) rel += '\\';
-        rel.append(name);
-        m.path = TextToUtf8(reinterpret_cast<const uint8_t*>(rel.data()), rel.size());
         uint32_t usize = 0;
-        if (rd.uncompressed_size(e, usize) != bsa::Status::Ok) continue;
+        bool sized = false;
+        // The names and the size (the tables were checked at open; their pages can still fail to read).
+        if (!MappedCall([&] {
+                std::string_view folder, name;
+                if (rd.entry(i, e) != bsa::Status::Ok || rd.folder_name(e.folderIndex, folder) != bsa::Status::Ok ||
+                    rd.file_name(e, name) != bsa::Status::Ok)
+                    return;
+                std::string rel(folder);
+                if (!rel.empty()) rel += '\\';
+                rel.append(name);
+                m.path = TextToUtf8(reinterpret_cast<const uint8_t*>(rel.data()), rel.size());
+                sized = rd.uncompressed_size(e, usize) == bsa::Status::Ok;
+            })) {
+            transient("a page of the BSA could not be read (its file is damaged or changed while it was read)");
+            return;
+        }
+        if (m.path.empty() || !sized) continue;
         m.size = usize;
-        const uint8_t* raw = nullptr;
+        // A large file: at most kBigReaders readers hold one at a time.
+        const bool big = usize > kBigMember;
+        if (big) {
+            std::unique_lock<std::mutex> lk(bigM_);
+            bigCv_.wait(lk, [&] { return bigBusy_ < kBigReaders; });
+            ++bigBusy_;
+        }
+        bsa::Status rs = bsa::Status::Ok;
         size_t rawSize = 0;
-        const bool haveRaw = rd.raw(e, raw, rawSize) == bsa::Status::Ok;
-        if (e.compressed && haveRaw) m.packed = static_cast<int64_t>(rawSize);
-        const uint8_t* d = nullptr;
-        size_t n = 0;
-        if (!e.compressed && haveRaw) {
-            d = raw;
-            n = rawSize;
-        } else {
-            const bsa::Status rs = rd.read(e, *buf, kMemberMax);
-            if (rs == bsa::Status::IoError || rs == bsa::Status::OutOfMemory) {
-                std::lock_guard<std::mutex> lk(job->m);
-                job->transient = true;
-                job->transientWhy = std::string("reading ") + m.path + " in the BSA: " + bsa::to_string(rs);
-                return;
+        const bool ok = MappedCall([&] {
+            const uint8_t* raw = nullptr;
+            const bool haveRaw = rd.raw(e, raw, rawSize) == bsa::Status::Ok;
+            if (e.compressed && haveRaw) m.packed = static_cast<int64_t>(rawSize);
+            if (!e.compressed && haveRaw) {  // stored: copied out of the mapping (a bad page fails here, not later)
+                if (rawSize > kMemberMax) {
+                    rs = bsa::Status::TooLarge;
+                    return;
+                }
+                buf->resize(rawSize);
+                if (rawSize && !CopyMapped(buf->data(), raw, rawSize)) rs = bsa::Status::IoError;
+            } else {
+                rs = rd.read(e, *buf, kMemberMax);
             }
-            if (rs != bsa::Status::Ok) continue;  // damaged or too large: listed without a content
-            d = buf->data();
-            n = buf->size();
+        });
+        if (!ok || rs == bsa::Status::IoError || rs == bsa::Status::OutOfMemory) {
+            if (big) {
+                std::lock_guard<std::mutex> lk(bigM_);
+                --bigBusy_;
+                bigCv_.notify_one();
+            }
+            transient(std::string("reading ") + m.path + " in the BSA: " + (ok ? bsa::to_string(rs) : "a page could not be read"));
+            return;
         }
-        job->bytesRead += static_cast<int64_t>(e.compressed ? rawSize : n);
-        platform::Sha256 h;
-        h.Add(d, n);
-        m.content.sha = h.Finish();
-        if (m.content.sha.size() != 32) continue;
-        m.content.size = static_cast<int64_t>(n);
-        const size_t slash = m.path.find_last_of('\\');
-        m.content.kind = CorpusContentKind(d, n, slash == std::string::npos ? m.path : m.path.substr(slash + 1));
-        if (m.content.kind == "other") m.content.magic.assign(reinterpret_cast<const char*>(d), std::min<size_t>(n, 16));
-        if (HasReader(m.content.kind)) {
-            m.content.facts = ReadFacts(m.content.kind, d, n, static_cast<int64_t>(n), true);
-            m.content.hasFacts = true;
+        if (rs == bsa::Status::Ok) {
+            const uint8_t* d = buf->data();
+            const size_t n = buf->size();
+            job->bytesRead += static_cast<int64_t>(e.compressed ? rawSize : n);
+            platform::Sha256 h;
+            h.Add(d, n);
+            m.content.sha = h.Finish();
+            if (m.content.sha.size() == 32) {
+                m.content.size = static_cast<int64_t>(n);
+                const size_t slash = m.path.find_last_of('\\');
+                m.content.kind = CorpusContentKind(d, n, slash == std::string::npos ? m.path : m.path.substr(slash + 1));
+                if (m.content.kind == "other") m.content.magic.assign(reinterpret_cast<const char*>(d), std::min<size_t>(n, 16));
+                if (HasReader(m.content.kind)) {
+                    m.content.facts = ReadFacts(m.content.kind, d, n, static_cast<int64_t>(n), true);
+                    m.content.hasFacts = true;
+                }
+                m.read = true;
+                if (m.content.facts.oom) transient("out of memory while reading the " + m.content.kind + " header of " + m.path);
+            }
         }
-        m.read = true;
-        if (n > (size_t{4} << 20)) buf->shrink_to_fit();
+        // damaged or too large: listed without a content
+        if (buf->capacity() > (size_t{4} << 20)) std::vector<uint8_t>().swap(*buf);
+        if (big) {
+            std::lock_guard<std::mutex> lk(bigM_);
+            --bigBusy_;
+            bigCv_.notify_one();
+        }
     }
 }
 
@@ -1025,13 +1186,7 @@ void Run::Writer() {
     size_t files = 0, rows = 0;
     auto flush = [&]() {
         if (items.empty()) return true;
-        std::string error;
-        if (!Flush(&items, &error)) {
-            std::string ignored;
-            write_.Exec("ROLLBACK", &ignored);
-            Fatal("writing to PostgreSQL: " + error);
-            return false;
-        }
+        if (!WriteBatch(&items)) return false;
         SamplePrivate();
         items.clear();
         files = rows = 0;
@@ -1059,6 +1214,45 @@ void Run::Writer() {
         }
         if (ended) break;
     }
+}
+
+namespace {
+bool Retryable(const std::string& state) { return state == "40P01" || state == "40001"; }  // deadlock, serialization
+bool DataError(const std::string& state) {  // classes 22 (data exception) and 23 (integrity constraint)
+    return state.size() == 5 && state[0] == '2' && (state[1] == '2' || state[1] == '3');
+}
+}  // namespace
+
+// Writes a batch. A deadlock or serialization failure is tried again (a batch is idempotent); a data error makes the
+// batch be written one file (or BSA) at a time, and the file that fails alone becomes an error line, so no single file
+// can stop the run. Any other failure ends the run.
+bool Run::WriteBatch(std::vector<WriteItem>* items) {
+    auto attempt = [&](std::vector<WriteItem>* batch, std::string* error, std::string* state) {
+        for (int tries = 0;; ++tries) {
+            if (Flush(batch, error, state)) return true;
+            std::string ignored;
+            write_.Exec("ROLLBACK", &ignored);
+            if (!Retryable(*state) || tries >= 4) return false;
+        }
+    };
+    std::string error, state;
+    if (attempt(items, &error, &state)) return true;
+    if (!DataError(state)) {
+        Fatal("writing to PostgreSQL: " + error);
+        return false;
+    }
+    for (auto& w : *items) {
+        std::vector<WriteItem> one;
+        const int64_t id = w.ArchOutId();
+        one.push_back(std::move(w));
+        if (attempt(&one, &error, &state)) continue;
+        if (!DataError(state)) {
+            Fatal("writing to PostgreSQL: " + error);
+            return false;
+        }
+        ErrorLine(id, "not stored, the database refused it: " + error);
+    }
+    return true;
 }
 
 bool Run::EnsureRun(std::string* error) {
@@ -1163,11 +1357,19 @@ bool Run::InternPaths(const std::vector<std::string>& paths, std::unordered_map<
     return true;
 }
 
-// A cell of a build-assets row as COPY text.
-void Cell2Copy(CopyRows* rows, const Cell& c) {
+// A cell of a build-assets row as COPY text. An integer outside the column's range (`wide`: bigint, else integer; the
+// readers hand over u32 values from the file) is stored as NULL and *overflow set.
+void Cell2Copy(CopyRows* rows, const Cell& c, bool* overflow, bool wide = false) {
     switch (c.t) {
         case Cell::T::Null: rows->Null(); break;
-        case Cell::T::Int: rows->Int(c.i); break;
+        case Cell::T::Int:
+            if (!wide && (c.i > INT32_MAX || c.i < INT32_MIN)) {
+                rows->Null();
+                *overflow = true;
+            } else {
+                rows->Int(c.i);
+            }
+            break;
         case Cell::T::Real: rows->Real(c.d); break;
         case Cell::T::Text: rows->Text(c.s); break;
         case Cell::T::Blob: rows->Bytes(c.s); break;
@@ -1189,7 +1391,12 @@ std::string TimeText(uint64_t secs) {
     return buf;
 }
 
-bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
+bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* state) {
+    state->clear();
+    auto failed = [&]() {
+        *state = write_.LastState();
+        return false;
+    };
     // The last row per arch_out id (an id twice in the input is written once).
     {
         std::unordered_map<int64_t, size_t> lastOf;
@@ -1206,6 +1413,7 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
             if (r.table == "nif_textures" && r.cells.size() > 4) paths.push_back(r.cells[4].s);
     };
     for (const auto& w : *items) {
+        if (w.relink && w.relink->gameData) paths.push_back(w.relink->dataPath);
         if (w.file) {
             contents.push_back(&w.file->content);
             if (w.file->gameData) paths.push_back(w.file->dataPath);
@@ -1224,26 +1432,39 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
     }
     std::unordered_map<std::string, std::pair<int64_t, std::string>> cid;
     std::unordered_map<std::string, int64_t> pid;
-    if (!EnsureRun(error) || !InternContents(contents, &cid, error) || !InternPaths(paths, &pid, error)) return false;
+    if (!EnsureRun(error) || !InternContents(contents, &cid, error) || !InternPaths(paths, &pid, error)) return failed();
 
-    // 2. Which contents need their facts (no extraction row of this version), and which BSAs their listing.
+    // 2. One transaction. First the locks of every content whose facts or listing this batch may write, in order (skqe's
+    // two-key advisory locks, class 0x736B7165, on one of kLockBuckets keys per content: -1 - content_id % kLockBuckets,
+    // apart from corpus add's per-content keys, and few enough for the shared lock table whatever the batch holds).
+    // Then, under them, which of those still need it (no extraction row of this version) and which hold rows of
+    // another version; another run that did them first is seen here.
     std::vector<int64_t> withFacts, bsaIds;
     for (const Content* c : contents) {
         const auto& id = cid[c->sha];
         if (c->hasFacts && id.second == c->kind) withFacts.push_back(id.first);
         if ((c->kind == "bsa" || c->kind == "ba2") && id.second == c->kind) bsaIds.push_back(id.first);
     }
+    std::vector<int64_t> all = withFacts;
+    all.insert(all.end(), bsaIds.begin(), bsaIds.end());
+    if (!write_.Exec("BEGIN", error)) return failed();
     std::unordered_set<std::string> done;  // "content_id/extractor_id"
+    std::unordered_set<int64_t> older;     // contents with rows of another version of their extractor
     Result r;
-    {
-        std::vector<int64_t> all = withFacts;
-        all.insert(all.end(), bsaIds.begin(), bsaIds.end());
-        if (!all.empty()) {
-            if (!write_.Query("SELECT content_id, extractor_id FROM skyrim.extraction WHERE content_id = ANY($1::bigint[]) AND "
-                              "extractor_id = ANY($2::smallint[])",
-                              {IntArray(all), IntArray(extractorIds_)}, &r, error))
-                return false;
-            for (int i = 0; i < r.Rows(); ++i) done.insert(r.Text(i, 0) + "/" + r.Text(i, 1));
+    if (!all.empty()) {
+        std::vector<int64_t> buckets;
+        for (int64_t id : all) buckets.push_back(-1 - id % kLockBuckets);
+        std::sort(buckets.begin(), buckets.end());
+        buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
+        if (!write_.Query("SELECT count(pg_advisory_xact_lock($1::int4, k::int4)) FROM (SELECT k FROM unnest($2::bigint[]) k ORDER BY k) s",
+                          {Param::Int(kLockClass), IntArray(buckets)}, nullptr, error) ||
+            !write_.Query("SELECT x.content_id, x.extractor_id, e.version = $3 FROM skyrim.extraction x JOIN skyrim.extractor e USING "
+                          "(extractor_id) WHERE x.content_id = ANY($1::bigint[]) AND e.name = ANY($2::text[])",
+                          {IntArray(all), extractorNames_, version_}, &r, error))
+            return failed();
+        for (int i = 0; i < r.Rows(); ++i) {
+            if (r.Text(i, 2) == "t") done.insert(r.Text(i, 0) + "/" + r.Text(i, 1));
+            else older.insert(r.Int(i, 0));
         }
     }
     auto isDone = [&](int64_t content, const std::string& kind) {
@@ -1251,17 +1472,19 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
         return e == extractorOfKind_.end() || done.count(std::to_string(content) + "/" + std::to_string(e->second)) > 0;
     };
 
-    // 3. One transaction: facts, file_content, BSAs, extraction.
-    if (!write_.Exec("BEGIN", error)) return false;
+    // 3. Facts, file_content, BSAs, extraction.
     std::map<std::string, CopyRows> facts;  // asset table -> rows
     CopyRows ex, fc, bf;
     std::vector<int64_t> redo;  // contents whose old facts (another version) are replaced
     std::unordered_set<int64_t> written;
+    int64_t factsHere = 0, overflows = 0;
     auto addFacts = [&](const Content& c) -> bool {
         const auto& id = cid[c.sha];
         if (!c.hasFacts || id.second != c.kind || isDone(id.first, c.kind) || !written.insert(id.first).second) return true;
         const int64_t content = id.first;
-        redo.push_back(content);
+        if (older.count(content)) redo.push_back(content);
+        bool overflow = false;
+        auto Cell2Copy = [&overflow](CopyRows* o, const Cell& cell, bool wide = false) { skqe::Cell2Copy(o, cell, &overflow, wide); };
         for (const auto& row : c.facts.rows) {
             const auto& k = row.cells;
             auto cell = [&](size_t i) -> const Cell& {
@@ -1273,14 +1496,14 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
                 o.Int(content);
                 Cell2Copy(&o, cell(1));
                 Cell2Copy(&o, cell(2));
-                if (c.facts.volume) o.Int(c.facts.depth);
+                if (c.facts.volume) Cell2Copy(&o, Cell::Int(c.facts.depth));
                 else o.Null();
                 for (size_t i : {3, 4, 5, 10, 6, 7, 8, 9}) Cell2Copy(&o, cell(i));
                 o.End();
             } else if (row.table == "nif") {
                 CopyRows& o = facts["nif"];
                 o.Int(content);
-                for (size_t i : {1, 2, 3, 8, 4, 5, 6, 7, 9, 10}) Cell2Copy(&o, cell(i));
+                for (size_t i : {1, 2, 3, 8, 4, 5, 6, 7, 9, 10}) Cell2Copy(&o, cell(i), i == 6 || i == 7);  // vertex, triangle count: bigint
                 o.End();
             } else if (row.table == "nif_textures") {
                 CopyRows& o = facts["nif_texture"];
@@ -1317,11 +1540,17 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
                 o.End();
             }
         }
-        ex.Int(content).Int(extractorOfKind_.at(c.kind)).Text(c.facts.status);
-        if (c.facts.message.empty()) ex.Null();
-        else ex.Text(c.facts.message);
+        std::string status = c.facts.status, message = c.facts.message;
+        if (overflow) {  // a number from the file that no column of its kind can hold: stored as NULL
+            if (status == "ok") status = "partial";
+            message = (message.empty() ? std::string() : message + "; ") + "a value too large for its column (stored as NULL)";
+            ++overflows;
+        }
+        ex.Int(content).Int(extractorOfKind_.at(c.kind)).Text(status);
+        if (message.empty()) ex.Null();
+        else ex.Text(message);
         ex.End();
-        ++facts_;
+        ++factsHere;
         return true;
     };
     for (const auto& w : *items) {
@@ -1341,15 +1570,16 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
     }
     // Old facts of another version: replaced (the extraction rows of the other versions go with them).
     if (!redo.empty()) {
+        std::sort(redo.begin(), redo.end());
         const std::string arr = IntArray(redo);
         for (const char* t : {"asset_nif_texture", "asset_hkx_name", "asset_tri_morph", "asset_dds", "asset_nif", "asset_hkx", "asset_audio",
                               "asset_lip", "asset_tri", "asset_tga", "asset_pex"})
             if (!write_.Query(std::string("DELETE FROM skyrim.") + t + " WHERE content_id = ANY($1::bigint[])", {arr}, nullptr, error))
-                return false;
+                return failed();
         if (!write_.Query("DELETE FROM skyrim.extraction x USING skyrim.extractor e WHERE x.content_id = ANY($1::bigint[]) AND "
                           "e.extractor_id = x.extractor_id AND e.name LIKE 'asset-%' AND e.version <> $2",
                           {arr, version_}, nullptr, error))
-            return false;
+            return failed();
     }
     // Parents before children (asset_nif before asset_nif_texture, ...).
     for (const char* t : {"dds", "nif", "nif_texture", "hkx", "hkx_name", "audio", "lip", "tri", "tri_morph", "tga", "pex"}) {
@@ -1358,7 +1588,18 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
         const std::string tmp = std::string("skqe_af_") + t;
         if (!write_.Copy("COPY " + tmp + " FROM STDIN", it->second.data(), error) ||
             !write_.Exec("INSERT INTO skyrim.asset_" + std::string(t) + " SELECT * FROM " + tmp + " ORDER BY 1, 2 ON CONFLICT DO NOTHING", error))
-            return false;
+            return failed();
+    }
+    int64_t relinks = 0;
+    for (const auto& w : *items) {
+        if (!w.relink) continue;
+        const Relink& l = *w.relink;
+        if (!write_.Query("UPDATE skyrim.file_content SET data_path_id = $3, option = $4 WHERE arch_out_id = $1 AND content_id = $2",
+                          {Param::Int(l.archOutId), Param::Int(l.contentId), l.gameData ? Param::Int(pid[PgText(l.dataPath)]) : Param::Null(),
+                           l.option.empty() ? Param::Null() : Param(PgText(l.option))},
+                          &r, error))
+            return failed();
+        relinks += r.Affected();
     }
     if (fc.rows()) {
         if (!write_.Copy("COPY skqe_af_fc FROM STDIN", fc.data(), error) ||
@@ -1371,7 +1612,7 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
                           "WHERE (fc.content_id, fc.data_path_id, fc.option, fc.size_bytes, fc.mtime, fc.crc) IS DISTINCT FROM "
                           "(EXCLUDED.content_id, EXCLUDED.data_path_id, EXCLUDED.option, EXCLUDED.size_bytes, EXCLUDED.mtime, EXCLUDED.crc)",
                           {}, &r, error))
-            return false;
+            return failed();
         fcWritten_ += r.Affected();
     }
     // BSAs whose listing is not there at this version.
@@ -1388,8 +1629,13 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
         if (id.second != b.content.kind || isDone(id.first, b.content.kind) || !bsaWritten.insert(id.first).second) continue;
         std::vector<Param> p = {Param::Int(id.first)};
         if (b.hasHeader) {
-            for (int64_t v : {int64_t{b.version}, int64_t{b.archiveFlags}, int64_t{b.fileFlags}, int64_t{b.fileCount}, b.unpacked})
-                p.push_back(Param::Int(v));
+            // version and file_count are integer columns, the flags and the size bigint.
+            auto fit = [](uint32_t v) { return v > static_cast<uint32_t>(INT32_MAX) ? Param::Null() : Param::Int(v); };
+            p.push_back(fit(b.version));
+            p.push_back(Param::Int(b.archiveFlags));
+            p.push_back(Param::Int(b.fileFlags));
+            p.push_back(fit(b.fileCount));
+            p.push_back(Param::Int(b.unpacked));
         } else {
             for (int i = 0; i < 5; ++i) p.push_back(Param::Null());
         }
@@ -1400,8 +1646,12 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
                           "archive_flags = EXCLUDED.archive_flags, file_flags = EXCLUDED.file_flags, file_count = EXCLUDED.file_count, "
                           "unpacked_bytes = EXCLUDED.unpacked_bytes, status = EXCLUDED.status, message = EXCLUDED.message",
                           p, nullptr, error) ||
-            !write_.Query("DELETE FROM skyrim.bsa_file WHERE bsa_id = $1", {Param::Int(id.first)}, nullptr, error))
-            return false;
+            !write_.Query("DELETE FROM skyrim.bsa_file WHERE bsa_id = $1", {Param::Int(id.first)}, nullptr, error) ||
+            // A listing of another version is not kept: after A, B, A the archive is listed again (as corpus add's plugins).
+            !write_.Query("DELETE FROM skyrim.extraction x USING skyrim.extractor e WHERE x.content_id = $1 AND e.extractor_id = "
+                          "x.extractor_id AND e.name = 'bsa-list' AND e.version <> $2",
+                          {Param::Int(id.first), version_}, nullptr, error))
+            return failed();
         bf.Clear();
         std::unordered_set<int64_t> seen;
         for (const auto& m : b.members) {
@@ -1419,7 +1669,7 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
         }
         if (bf.rows() && (!write_.Copy("COPY skqe_af_bf FROM STDIN", bf.data(), error) ||
                           !write_.Exec("INSERT INTO skyrim.bsa_file SELECT * FROM skqe_af_bf ORDER BY 1, 2 ON CONFLICT DO NOTHING; TRUNCATE skqe_af_bf", error)))
-            return false;
+            return failed();
         members += bf.rows();
         ex.Int(id.first).Int(extractorOfKind_.at(b.content.kind));
         ex.Text(b.status == "ok" ? "ok" : b.status == "partial" ? "partial" : b.status == "corrupt" ? "unreadable" : "unsupported");
@@ -1434,10 +1684,13 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error) {
                        "SELECT content_id, extractor_id, $1, status, message FROM skqe_af_ex ORDER BY content_id, extractor_id "
                        "ON CONFLICT (content_id, extractor_id) DO NOTHING",
                        {Param::Int(runId_)}, nullptr, error)))
-        return false;
-    if (!write_.Exec("COMMIT", error)) return false;
+        return failed();
+    if (!write_.Exec("COMMIT", error)) return failed();
     bsasListed_ += listed;
     bsaFiles_ += members;
+    facts_ += factsHere;
+    damaged_ += overflows;
+    relinked_ += relinks;
     return true;
 }
 
@@ -1453,8 +1706,19 @@ CorpusAddFilesResult Run::Go() {
     if (n <= 0) n = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency()) - 2));
     std::vector<std::thread> readers;
     for (int i = 0; i < n; ++i) readers.emplace_back([this] { Reader(); });
-    std::thread writer([this] { Writer(); });
-    Plan();
+    std::thread writer([this] {
+        try {
+            Writer();
+        } catch (const std::exception& e) {
+            Fatal(std::string("the writer failed: ") + e.what());
+        }
+    });
+    try {
+        Plan();
+    } catch (const std::exception& e) {
+        Fatal(std::string("reading the input failed: ") + e.what());
+        work_.Finish();
+    }
     for (auto& t : readers) t.join();
     writes_.Close();
     writer.join();
@@ -1476,6 +1740,7 @@ CorpusAddFilesResult Run::Go() {
     res.bsasListed = bsasListed_;
     res.bsaFiles = bsaFiles_;
     res.bytesRead = bytes_;
+    res.relinked = relinked_;
     if (fatal_) {
         res.exitCode = 1;
         res.error = fatalWhy_;
