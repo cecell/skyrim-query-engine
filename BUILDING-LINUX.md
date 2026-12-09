@@ -1,7 +1,7 @@
 # Building skqe on Linux
 
 skqe (the library and the `skqe` command) builds on Linux with GCC 13+ or Clang. The
-plugin writer `skqe-w` and its tests build on Linux too (NIF support, the query panel and the GUI are Windows-only for now).
+plugin writer `skqe-w` and its tests build on Linux too, with NIF support (the query panel and the GUI are Windows-only for now).
 
 Tested on Ubuntu 24.04 (also under WSL 2): GCC 13.3, CMake 3.28, Ninja 1.11.
 
@@ -33,7 +33,7 @@ the Recycle Bin's size limits) print `skipped: <test>: <reason>` and do not coun
 
 | Option | Linux default | Notes |
 |---|---|---|
-| `SKQE_EDIT` | `ON` | skqe-w and its tests, as on Windows. Configure with `-DSKQE_NIF=OFF` (the NIF library is Windows-only for now). |
+| `SKQE_EDIT` | `ON` | skqe-w and its tests, as on Windows. The NIF library is built too (see "NIF support" below); `-DSKQE_NIF=OFF` leaves it out. |
 | `SKQE_MIMALLOC` | `AUTO` | As on Windows. |
 | `SKQE_FUZZ` | — | MSVC only (refused elsewhere). |
 | `SKQE_STATIC_LIBSTDCXX` | `OFF` | Links libstdc++ and libgcc in (release builds): the binary then needs only glibc. |
@@ -89,7 +89,7 @@ the same check when pruning an interrupted build's leftovers. Folder watching us
 
 ## skqe-w on Linux
 
-- Build as above (`-DSKQE_NIF=OFF`); the tests are `./build/skqeedit_tests build` (the argument is the folder holding the data files). The exe reads
+- Build as above; the tests are `./build/skqeedit_tests build` (the argument is the folder holding the data files). The exe reads
   `field_order.csv`, `catalog_open.csv`, `validation_rules.csv`, `persistence_reasons.csv` and `patterns.json` next to itself.
 - The journal is in `$XDG_DATA_HOME/skqe-w/journal` (else `~/.local/share/skqe-w/journal`); `SKQE_W_JOURNAL` or `--journal` name another. A journal kept
   under the old name (`.../skqeedit/journal`) is used as it is while there is no new folder.
@@ -97,3 +97,28 @@ the same check when pruning an interrupted build's leftovers. Folder watching us
 - `eslify` runs `pex` (not `pex.exe`) for compiled scripts: put the Linux build of pex next to skqe-w or on PATH, or give `--pex`, or run with `--no-scripts`.
 - Tests that need Windows-only things (a file held open without delete sharing, junctions, drive letters, batch files) print `(skipped: ...)`.
 - Build with `-DCMAKE_CXX_FLAGS=-Wformat` as CI does: on Linux a `%ls` given a narrow string silently ends the output.
+
+## NIF support (Rust)
+
+skqe-w reads and edits meshes through nif-ffi, a Rust static library from the public repository
+[cecell/nif-rs](https://github.com/cecell/nif-rs) (crate `crates/nif-ffi`), pinned by one commit in `CMakeLists.txt`
+(`SKQE_NIF_FFI_COMMIT`, tag v1.5.0). The same CMake code builds it on Windows (x86_64-pc-windows-msvc, static CRT) and Linux
+(x86_64-unknown-linux-gnu, no crt-static).
+
+1. Install Rust with rustup (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal`). The checkout's
+   `rust-toolchain.toml` pins 1.92.0, which rustup installs by itself on the first cargo run there.
+2. Clone the library at the pinned commit. The default place CMake looks is `$HOME/build/nif-rs-<first 7 characters of the commit>`
+   (Windows: `C:/projects/nif-rs-<short>`); `-DSKQE_NIF_FFI_DIR=<folder>` names another:
+   ```sh
+   git clone https://github.com/cecell/nif-rs "$HOME/build/nif-rs-3581248"
+   git -C "$HOME/build/nif-rs-3581248" checkout 3581248c7fb994d00cfff0f1453f3a6db9336c4d
+   ```
+3. Configure as above. `-DSKQE_NIF=AUTO` (the default) builds NIF when the checkout (at exactly the pinned commit, no changed file) and
+   cargo work, and otherwise warns and builds without it; `-DSKQE_NIF=ON` makes any problem stop the configure and makes the NIF tests
+   fail instead of skip; `-DSKQE_NIF=OFF` leaves it out.
+
+CMake runs `cargo fetch --locked` once (the only step that uses the network; nothing when the crates are already in cargo's cache), then
+builds with `cargo build --release --locked --offline`. The native libraries a Rust static library needs are listed in CMake
+(`SKQE_NIF_NATIVE_LIBS`): on Linux `gcc_s util rt pthread m dl` (and libc), what
+`cargo rustc -p nif-ffi --release -- --print native-static-libs` prints; on Windows `kernel32 ntdll userenv ws2_32 dbghelp`.
+`skqe-w --version` says `nif-ffi 1.5.0 (<commit>)` when it is built in.

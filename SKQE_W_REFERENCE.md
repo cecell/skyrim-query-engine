@@ -1607,8 +1607,9 @@ mesh over 64 MiB is refused. Exit 0 printed, 1 the mesh was refused (not found, 
 Skyrim LE/SE, or this build has no NIF support), 2 usage. `skqe-w nif version` and `skqe-w --version` name the library
 (`nif-ffi 1.5.0 (<commit>)`) or say "NIF support not built". Bounds are raw floats in the mesh's own space with
 the root node's own transform excluded (`aabb`), the variant with it (`aabb_root_transform_applied`) and the one
-without hidden shapes (`aabb_visible_only`); no rounding. The library is built from a pinned source checkout
-(`SKQE_NIF_FFI_DIR`, `SKQE_NIF=AUTO|ON|OFF`); a build without it works and skips every NIF feature and test (a
+without hidden shapes (`aabb_visible_only`); no rounding. The library is the Rust crate nif-ffi from the public repository
+cecell/nif-rs (tag v1.5.0), built from a checkout pinned by one commit (`SKQE_NIF_FFI_DIR`, `SKQE_NIF=AUTO|ON|OFF`; the
+release builds have it on Windows and Linux, see BUILDING-LINUX.md); a build without it works and skips every NIF feature and test (a
 failure when `SKQE_NIF=ON` or `SKQE_REQUIRE_NIF=1`).
 
 Test-only fault hooks: `SKQE_W_ESLIFY_FAIL_MOVE=<n>` (the n-th move of a commit fails) and `SKQE_W_ESLIFY_PATCH_CORRUPT=1` are compiled into every build, because the tests run the release skqe-w.exe; they do nothing unless `SKQE_W_TEST_HOOKS` is exactly `1`, and their value must be 1 to 9 digits and nothing else.
