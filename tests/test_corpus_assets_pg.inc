@@ -109,6 +109,7 @@ inline void RunRules() {
     CHECK(CorpusDataPath("00 Core/textures", "a.dds", &dp, &opt) && dp == "textures\\a.dds" && opt == "00 Core");
     CHECK(CorpusDataPath("Option A/Sub\\Data", "Mod.bsa", &dp, &opt) && dp == "Mod.bsa" && opt == "Option A/Sub");
     CHECK(CorpusDataPath("", "Mod.esp", &dp, &opt) && dp == "Mod.esp" && opt.empty());
+    CHECK(CorpusDataPath("Data/meshes/interface/objects", "a.nif", &dp, &opt) && dp == "meshes\\interface\\objects\\a.nif" && opt.empty());  // vanilla meshes\interface is not an installer folder (review 2)
     CHECK(CorpusDataPath("Optional", "Mod_DISTR.ini", &dp, &opt) && dp == "Mod_DISTR.ini" && opt == "Optional");
     // A game folder right under one of the same name, or under "Data", or a core folder under another game folder:
     // the first one was an installer folder.

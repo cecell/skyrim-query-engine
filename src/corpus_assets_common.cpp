@@ -38,7 +38,7 @@ const char* const kGameFolders[] = {
 // The core folders: one of these directly under a game folder of another name (or of the same name) means that game
 // folder was an installer folder (Sound/sound, DynDOLOD/meshes), except for the pairs in kNested.
 const char* const kCoreFolders[] = {"meshes", "textures", "sound", "music", "scripts", "interface", "strings", "video", "seq", "skse"};
-const char* const kNested[][2] = {{"scripts", "source"}, {"source", "scripts"}, {"textures", "interface"}};
+const char* const kNested[][2] = {{"scripts", "source"}, {"source", "scripts"}, {"textures", "interface"}, {"meshes", "interface"}};
 
 // Files that sit at a data root themselves: plugins and archives; INIs only with a distributor's suffix (an INI at an
 // archive's root is otherwise ENB, ReShade or a tool's).
