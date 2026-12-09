@@ -8,7 +8,7 @@ namespace eslify5 {
 // A Skyrim-relative path (backslashes) as a path under a folder: on Linux a backslash is a file name character, so the parts are split.
 std::filesystem::path SysRel(std::string rel) {
     for (char& c : rel)
-        if (c == '\') c = static_cast<char>(skqe::platform::kSep);
+        if (c == '\\') c = static_cast<char>(skqe::platform::kSep);
     return std::filesystem::path(skqe::platform::FromUtf8(rel));
 }
 
