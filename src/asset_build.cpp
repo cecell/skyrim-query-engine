@@ -21,6 +21,7 @@
 #include <asset/metadata.hpp>
 #include <bsa/reader.hpp>
 
+#include "asset_facts.h"
 #include "asset_readers.h"
 #include "db_build.h"
 #include "db_util.h"
@@ -1189,6 +1190,22 @@ std::vector<ArchiveLoad> PlanArchives(const std::vector<std::string>& archivesIn
         claim(base + " - Textures.bsa", "plugin", p);
     }
     return out;
+}
+
+// src/asset_facts.h: the reading above, for other writers of the same facts.
+bool HasFactReader(const std::string& ext) { return BytesNeeded(ext) > 0; }
+size_t FactProbeBytes(const std::string& ext) { return BytesNeeded(ext); }
+size_t FactMaxBytes(const std::string& ext) {
+    if (ext == "nif") return asset::kNifMaxBytes;
+    if (ext == "wav" || ext == "xwm" || ext == "fuz") return kAudioMax;
+    return BytesNeeded(ext);
+}
+std::string ReadFileFacts(const std::string& ext, const uint8_t* d, size_t n, bool whole, bool textures,
+                          std::vector<FactRow>* rows, bool* more) {
+    std::vector<TableRow> got;
+    std::string error = ReadFacts(0, ext, d, n, whole, textures, &got, more);
+    for (auto& t : got) rows->push_back({kTableNames[t.table], std::move(t.cells)});
+    return error;
 }
 
 }  // namespace assets

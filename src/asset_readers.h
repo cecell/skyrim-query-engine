@@ -63,6 +63,8 @@ std::vector<std::string> SplitArchiveList(const std::string& value);
 struct PexInfo {
     std::string scriptName, parentScript;  // parent '' when none
     int major = 0, minor = 0, gameId = 0;
+    uint64_t compiledAt = 0;  // the header's compilation time (seconds since 1970 as the compiler wrote it)
+    std::string sourceFile, userName, machineName;
 };
 constexpr size_t kPexMaxBytes = size_t{16} << 20;
 bool ReadPex(const uint8_t* d, size_t n, PexInfo* out, std::string* error);

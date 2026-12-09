@@ -1327,6 +1327,7 @@ void TestSyncMo2(const std::wstring& patterns) {
 #include "test_corpus.inc"
 #include "test_dump_strings.inc"
 #include "test_corpus_pg.inc"
+#include "test_corpus_assets_pg.inc"
 
 // skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
 // load order (two plugins, loose files and a BSA) and the two databases built from it,
@@ -2255,6 +2256,11 @@ int TestsMain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "corpusassets") {  // corpus add-files (PostgreSQL)
+        corpusassetstest::Run();
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "invalidrefs") {
         invalidrefs::Run(patterns);
         g_passed += synctest::passed;
@@ -2318,6 +2324,8 @@ int TestsMain(int argc, wchar_t** argv) {
     dumpstringstest::Run(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "corpuspgtest::Run");
     corpuspgtest::Run(patterns);
+    if (trace) fprintf(stderr, "test: %s\n", "corpusassetstest::Run");
+    corpusassetstest::Run();
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");

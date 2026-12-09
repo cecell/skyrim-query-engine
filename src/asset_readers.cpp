@@ -208,8 +208,20 @@ bool ReadPex(const uint8_t* d, size_t n, PexInfo* out, std::string* error) {
     out->major = c.U8();
     out->minor = c.U8();
     out->gameId = c.U16();
-    c.Skip(8);                                          // compilation time
-    for (int i = 0; i < 3; ++i) c.Skip(c.U16());        // source file, user, machine
+    const uint64_t hi = c.U32();  // compilation time (u64)
+    out->compiledAt = hi << 32 | c.U32();
+    {
+        const uint16_t len = c.U16();  // source file, user, machine
+        out->sourceFile = c.Text(len);
+    }
+    {
+        const uint16_t len = c.U16();
+        out->userName = c.Text(len);
+    }
+    {
+        const uint16_t len = c.U16();
+        out->machineName = c.Text(len);
+    }
     const uint16_t count = c.U16();
     std::vector<std::string> strings;
     strings.reserve(count);

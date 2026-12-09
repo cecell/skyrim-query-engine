@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "corpus.h"
+#include "corpus_assets_pg.h"
 #include "corpus_pg.h"
 #include "data_files.h"
 #include "pattern_engine.h"
@@ -68,6 +69,7 @@ int CorpusUsage() {
             "  skqe corpus cell <cell> --db <db> [--type REFR,NAVM,..|placed] [--with-reference] [--summary] [--json|--csv] [--out file]\n"
             "  skqe corpus who <Owner:ID> --db <db> [--type T,..] [--with-reference] [--json|--csv] [--out file]\n"
             "  skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]\n"
+            "  skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads N] [--kinds dds,nif,..] < list.tsv\n"
             "  skqe corpus pg-schema [--db <conninfo>]\n"
             "  skqe help corpus      (full explanation)\n");
     return 2;
@@ -79,7 +81,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
     if (argc < 3) return CorpusUsage();
     const std::string sub = U8(argv[2]);
     std::wstring in, out, db, reference, outPath, patterns;
-    std::string target, types, format = "text";
+    std::string target, types, kinds, format = "text";
     std::string shareRoot = "/volume1/Games";
     bool hasArchOut = false;
     int64_t archOut = 0;
@@ -100,6 +102,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--patterns") { if (!wnext(&patterns)) return CorpusUsage(); }
         else if (a == "--threads") { if (!wnext(&tmp)) return CorpusUsage(); threads = skqe::platform::WToI(tmp.c_str()); }
         else if (a == "--type") { if (!wnext(&tmp)) return CorpusUsage(); types = U8(tmp); }
+        else if (a == "--kinds") { if (!wnext(&tmp)) return CorpusUsage(); kinds = U8(tmp); }
         else if (a == "--sample") { if (!wnext(&tmp)) return CorpusUsage(); sample = skqe::platform::WToI(tmp.c_str()); }
         else if (a == "--share-root") { if (!wnext(&tmp)) return CorpusUsage(); shareRoot = U8(tmp); }
         else if (a == "--arch-out") {
@@ -127,6 +130,45 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else return CorpusUsage();
     }
 
+    if (sub == "add-files") {
+        if (!target.empty()) return CorpusUsage();
+        CorpusAddFilesOptions o;
+        std::string err;
+        if (!CorpusPgConninfo(U8(db), &o.conninfo, &err)) {
+            fprintf(stderr, "corpus add-files: %s\n", err.c_str());
+            return 1;
+        }
+        o.shareRoot = shareRoot;
+        o.threads = threads;
+        o.skqeBuild = std::string(SKQE_VERSION) + "+" + SKQE_GIT_COMMIT;
+        std::string cur;
+        for (char c : kinds + ",") {
+            if (c != ',') {
+                if (c != ' ') cur += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+                continue;
+            }
+            if (!cur.empty()) o.kinds.insert(cur);
+            cur.clear();
+        }
+        o.nextLine = [](std::string* line) {
+            line->clear();
+            int c;
+            while ((c = fgetc(stdin)) != EOF && c != '\n') line->push_back(static_cast<char>(c));
+            return c != EOF || !line->empty();
+        };
+        platform::SetBinaryStdout();
+        o.out = [](const std::string& s) {
+            printf("%s\n", s.c_str());
+            fflush(stdout);
+        };
+        o.err = [](const std::string& s) {
+            fprintf(stderr, "%s\n", s.c_str());
+            fflush(stderr);
+        };
+        const CorpusAddFilesResult r = CorpusAddFiles(o);
+        if (!r.error.empty()) fprintf(stderr, "corpus add-files: %s\n", r.error.c_str());
+        return r.exitCode;
+    }
     if (sub == "add" || sub == "pg-schema") {
         if (sub == "add" && target.empty()) return CorpusUsage();
         if (sub == "pg-schema" && !target.empty()) return CorpusUsage();
@@ -325,6 +367,32 @@ skqe corpus pg-schema [--db <conninfo>]
   Creates schema skyrim from the schema.sql built into skqe
   (corpus_pg_schema.sql), or says it is up to date. Needs pg_trgm (created
   in public when the role may). Never changes a newer schema.
+
+skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads N] [--kinds dds,nif,..] < list.tsv
+  Stores the non-plugin files of the corpus, many per call. stdin: one line
+  per file, "<arch_out_id><TAB><path on the share>" (a relative path is read
+  under --share-root). Skips plugins (corpus add's job), macOS "._" files,
+  and with --kinds every file whose extension is not of those kinds (dds nif
+  hkx bsa ba2 fuz wav xwm lip pex psc tri tga strings other). For each file:
+  SHA-256 and CRC-32 in one read; skyrim.content (kind from the bytes, else
+  the extension) and skyrim.file_content (the Data-relative path: 'Data/' and
+  the installer folders before it removed, those go in option; no path for
+  fomod and docs files); unless the content's extraction is at the current
+  version (skyrim.extractor.version "assets N; readers <commits>"), its
+  header facts by build-assets' readers into asset_dds, asset_nif (and its
+  texture paths), asset_hkx (and names), asset_audio, asset_lip, asset_tri
+  (and morphs), asset_tga, asset_pex. A BSA is listed once per content:
+  skyrim.bsa and every file in it in skyrim.bsa_file, each with its own
+  content and facts (a BA2: bsa.status 'unsupported'). A file stored with the
+  same size, mtime and CRC as its arch_out row, the same path and current
+  facts is not read again, so a rerun of the same list redoes nothing.
+  --threads: reader threads (default: the logical cores less two, at most 16).
+  Prints one JSON line per 1,000 files (progress, hashed, new_contents,
+  bytes_read, by_kind, errors, ...) and a summary line. A file that cannot be
+  read gives an error line "<arch_out_id><TAB><reason>" on stderr and nothing
+  is stored for it, so a rerun tries it again; damage in the bytes is stored
+  (extraction.status 'unreadable' / 'partial'). Exit 0 when every line was
+  processed or deliberately skipped, 1 otherwise.
 
 skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]
   Stores one plugin: its content (SHA-256) in skyrim.content, its
