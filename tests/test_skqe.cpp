@@ -47,7 +47,16 @@ using namespace skqe;
 
 namespace {
 
-int g_failed = 0, g_passed = 0;
+int g_failed = 0, g_passed = 0, g_skipped = 0;
+
+// A test (or part of one) that cannot run here (no test server, say): prints why and is counted in the last line.
+#define SKIP_TEST(...)          \
+    do {                        \
+        ++g_skipped;            \
+        printf("  (skipped: "); \
+        printf(__VA_ARGS__);    \
+        printf(")\n");          \
+    } while (0)
 
 #define CHECK(cond)                                                       \
     do {                                                                  \
@@ -1317,6 +1326,7 @@ void TestSyncMo2(const std::wstring& patterns) {
 #include "test_invalid_refs.inc"
 #include "test_corpus.inc"
 #include "test_dump_strings.inc"
+#include "test_corpus_pg.inc"
 
 // skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
 // load order (two plugins, loose files and a BSA) and the two databases built from it,
@@ -2240,6 +2250,11 @@ int TestsMain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "corpuspg") {  // corpus add (PostgreSQL)
+        corpuspgtest::Run(patterns);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "invalidrefs") {
         invalidrefs::Run(patterns);
         g_passed += synctest::passed;
@@ -2301,6 +2316,8 @@ int TestsMain(int argc, wchar_t** argv) {
     corpustest::Run(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "dumpstringstest::Run");
     dumpstringstest::Run(patterns);
+    if (trace) fprintf(stderr, "test: %s\n", "corpuspgtest::Run");
+    corpuspgtest::Run(patterns);
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");
@@ -2347,7 +2364,8 @@ int TestsMain(int argc, wchar_t** argv) {
     if (trace) fprintf(stderr, "test: %s\n", "TestSnapshots");
     TestSnapshots();
     if (!g_fixtureDir.empty()) RemoveFixture(g_fixtureDir);
-    printf("%d passed, %d failed\n", g_passed, g_failed);
+    if (g_skipped) printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+    else printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
 

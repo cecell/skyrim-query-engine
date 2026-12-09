@@ -29,6 +29,7 @@
 #include "asset_build.h"
 #include "asset_readers.h"
 #include "corpus.h"
+#include "corpus_decode.h"
 #include "db_util.h"
 #include "itm.h"
 #include "plugin.h"
@@ -450,6 +451,7 @@ struct Batch {
     std::vector<FormRow> forms;
     std::vector<StringRow> strings;
     std::vector<TableRow> rows;
+    std::vector<uint32_t> inflateFailed;  // record indexes of compressed records whose data does not inflate (corpus add)
     bool last = false;  // the plugin is done: facts below are set
     uint32_t crc = 0;
     int64_t formCount = 0;
@@ -902,6 +904,8 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                 size_t n = std::min<size_t>(U16(body + 4), size - 6);
                 row.edid = TextToUtf8(body + 6, strnlen(reinterpret_cast<const char*>(body + 6), n));
             }
+        } else {
+            batch.inflateFailed.push_back(static_cast<uint32_t>(i));
         }
         const int64_t key = row.key, id = row.id;
         batch.forms.push_back(std::move(row));

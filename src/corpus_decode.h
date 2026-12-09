@@ -1,0 +1,94 @@
+// One plugin through build-db's decoder in corpus mode (the engine `skqe corpus build --full` runs, src/db_build.cpp
+// DecodePlugin with db_build_corpus.inc's owner numbering), handed to a sink instead of SQLite. skqe corpus add
+// (src/corpus_pg.h) writes what it gets into PostgreSQL; anything else that wants a plugin's forms, references and
+// asset paths keyed without a load order can use it too.
+//
+// Keys are as in the SQLite corpus: form_key = owner number * 2^24 + object ID (24 bits), where the owner number is
+// the caller's number for the plugin a FormID points at (its masters, or itself). The caller chooses the numbers
+// (CorpusDecodeInput::ownerNo / masterOwnerNos), so the keys come out in its own numbering.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "db_schema.h"
+#include "db_util.h"
+#include "pattern_engine.h"
+
+namespace skqe {
+
+struct CorpusDecodeInput {
+    std::wstring path;                // the plugin file (string tables are looked for beside it, as skqe does)
+    int ownerNo = 0;                  // this plugin's own owner number (> 0)
+    std::vector<int> masterOwnerNos;  // its masters' owner numbers, in header order (CorpusReadHeader's masters)
+    std::string language = "english"; // the string tables read with it (its strings rows)
+};
+
+// A plugin's TES4 header as build-db reads it (src/db_build.cpp ReadHeader): what the caller needs before decoding.
+struct CorpusHeader {
+    bool exists = false;  // the file opened
+    bool read = false;    // its TES4 header read
+    bool master = false, light = false, localized = false;  // flags, and the .esm / .esl extension
+    uint32_t flags = 0;
+    bool hasFormVersion = false;
+    uint16_t formVersion = 0;
+    float hedrVersion = 0;
+    uint32_t numRecords = 0, nextObjectId = 0;
+    std::string author, description;
+    std::vector<std::string> masters;  // UTF-8, header order
+    int64_t size = 0;
+};
+CorpusHeader CorpusReadHeader(const std::wstring& path);
+
+struct CorpusDecodedForm {
+    uint32_t index = 0;  // the record's position in the file (1-based: 0 is the TES4 header)
+    int64_t key = 0;
+    uint32_t storedId = 0, flags = 0;
+    uint16_t formVersion = 0;
+    char type[4] = {0, 0, 0, 0};
+    int64_t parent = -1;  // key of the WRLD / CELL / DIAL it sits in, -1 = none
+    std::string edid;
+};
+
+// What the decoder hands over, in file order per kind. Every call is from the thread that called DecodeCorpusPlugin.
+class CorpusDecodeSink {
+public:
+    virtual ~CorpusDecodeSink() = default;
+    virtual void Form(const CorpusDecodedForm& f) = 0;
+    // A FormID inside record `index` (t_form_refs): what it references and the field (skqe's ref_paths type, path).
+    virtual void Ref(uint32_t index, int64_t refKey, const std::string& type, const std::string& path) = 0;
+    // A file a record names (build-db's asset_refs): normalized path (lower case, '\', from Data), and the field
+    // (record type, subrecord; "VMAD" for script names).
+    virtual void Asset(uint32_t index, const std::string& type, const std::string& field, const std::string& path) = 0;
+    // A subrecord build-db keeps raw (subrecord_raw): `reason` "no pattern" or "did not decode".
+    virtual void Raw(int64_t formKey, const std::string& type, const std::string& sig, const std::string& reason) = 0;
+    // A compressed record whose data does not inflate (its fields are lost).
+    virtual void InflateFailed(uint32_t index) = 0;
+    // A string of the plugin's string tables in CorpusDecodeInput::language (kind 0 strings, 1 dl, 2 il).
+    virtual void String(int kind, uint32_t id, const std::string& text) = 0;
+    // Phase 2 hook (the per-type tables): one row of schema.tables()[table] (cells as build-db binds them: the record's
+    // forms.id, FormRowId(0, index), first; child tables then the row's n), or table -1 = a subrecord_overflow row.
+    // The default ignores them.
+    virtual void FieldRow(int table, const std::vector<Cell>& cells) {
+        (void)table;
+        (void)cells;
+    }
+};
+
+struct CorpusDecodeResult {
+    std::string error;    // the plugin could not be read (build-db's load_error); nothing else is valid then
+    int64_t records = 0;  // records after the TES4 header
+    uint32_t crc32 = 0;
+};
+
+// The schema build-db (and the corpus) decode with.
+void CorpusSchema(const PatternCatalog& catalog, Schema* schema);
+
+// Decodes one plugin, every field of every record with every optional module as `corpus build --full` does, into
+// `sink`. COED's global-or-rank FormIDs become references when the owner is an NPC_ of this same plugin (the SQLite
+// corpus also knows the other plugins of the corpus).
+CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const PatternCatalog& catalog, const Schema& schema,
+                                      CorpusDecodeSink* sink);
+
+}  // namespace skqe

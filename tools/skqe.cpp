@@ -217,6 +217,7 @@ COMMANDS
   skqe build-db [options]          a SQLite database of a whole load order
   skqe corpus build|cell|who       index a mod collection (many copies, no load order) and
                                   ask which mods touch a cell or a form
+  skqe corpus add|pg-schema        one plugin into the NAS corpus's PostgreSQL (schema skyrim)
   skqe db add <module> --db x.db   add an optional module (navmesh, landscape...) later
   skqe db sync --db x.db           bring a database up to date in place (only what
                                   changed is read again; seconds instead of a rebuild)

@@ -182,7 +182,8 @@ add_library(skqe STATIC
     src/bashed_patch.cpp
     src/dbq.cpp
     src/corpus.cpp
-    src/dump_strings.cpp)
+    src/dump_strings.cpp
+    src/corpus_pg_common.cpp)
 target_include_directories(skqe PUBLIC src)
 
 # The data files built into the exe, so a release works on its own. Off for local
@@ -195,7 +196,7 @@ option(SKQE_EMBED_DATA "Build skqe's data files into the library" OFF)
 # set(SKQE_EMBED_DATA_FILES patterns.json CACHE STRING "" FORCE).
 set(SKQE_EMBED_DATA_FILES_DEFAULT
     patterns.json ut_reference.sql search_filters.txt dbq_families.json bash_tags.csv
-    bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt)
+    bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt corpus_pg_schema.sql)
 set(SKQE_EMBED_DATA_FILES "${SKQE_EMBED_DATA_FILES_DEFAULT}" CACHE STRING
     "With SKQE_EMBED_DATA=ON: the data/ files built in (names, ';'-separated)")
 if(SKQE_EMBED_DATA)
@@ -223,6 +224,40 @@ else()
     target_sources(skqe PRIVATE src/embedded_data_stub.cpp)
 endif()
 target_link_libraries(skqe PUBLIC sqlite3 PRIVATE bsa::reader asset::metadata)
+
+# PostgreSQL (libpq) for skqe corpus add / pg-schema (src/corpus_pg.h):
+#   SKQE_PG=AUTO (default) built when find_package(PostgreSQL) finds libpq; otherwise skqe builds and works as before
+#                          and those two commands say Postgres support is not built
+#   SKQE_PG=ON             libpq must be found
+#   SKQE_PG=OFF            never
+# Ubuntu: apt install libpq-dev. Windows: vcpkg's libpq with skqe's static CRT, built with the 14.44 toolset by the
+# overlay triplet cmake/triplets/x64-windows-static-v143.cmake:
+#   vcpkg install libpq:x64-windows-static-v143 --overlay-triplets=cmake/triplets
+#   cmake ... -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-v143
+set(SKQE_PG "AUTO" CACHE STRING "PostgreSQL support (skqe corpus add): AUTO, ON or OFF")
+set_property(CACHE SKQE_PG PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${SKQE_PG}" SKQE_PG_MODE)
+set(SKQE_PG_ON OFF)
+if(NOT SKQE_PG_MODE MATCHES "^(OFF|FALSE|NO|N|0)$")
+    find_package(PostgreSQL QUIET)
+    if(PostgreSQL_FOUND AND TARGET PostgreSQL::PostgreSQL)
+        set(SKQE_PG_ON ON)
+    elseif(SKQE_PG_MODE MATCHES "^(ON|TRUE|YES|Y|1)$")
+        message(FATAL_ERROR "SKQE_PG=ON but libpq was not found (libpq-dev on Ubuntu; vcpkg libpq on Windows)")
+    endif()
+endif()
+if(SKQE_PG_ON)
+    message(STATUS "PostgreSQL support (SKQE_PG): ON, libpq ${PostgreSQL_VERSION_STRING}")
+    target_sources(skqe PRIVATE src/corpus_pg.cpp)
+    target_link_libraries(skqe PRIVATE PostgreSQL::PostgreSQL)
+    target_compile_definitions(skqe PUBLIC SKQE_PG)
+    if(WIN32)
+        target_link_libraries(skqe PRIVATE ws2_32 crypt32)  # a static libpq / OpenSSL
+    endif()
+else()
+    message(STATUS "PostgreSQL support (SKQE_PG): OFF")
+    target_sources(skqe PRIVATE src/corpus_pg_stub.cpp)
+endif()
 if(WIN32)
     # The Windows side of src/platform: CNG (SHA-256), the shell (known folders, the Recycle Bin), COM, the registry.
     target_link_libraries(skqe PRIVATE bcrypt shell32 ole32 advapi32)
@@ -299,8 +334,8 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json)
 add_custom_target(skqe_dbq_families ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json)
-# skqe bash-tags' tag tables (and skqe-w profile's), next to the exes.
-foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt)
+# skqe bash-tags' tag tables (and skqe-w profile's), and the PostgreSQL schema skqe corpus pg-schema runs, next to the exes.
+foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt corpus_pg_schema.sql)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})

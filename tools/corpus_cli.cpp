@@ -1,13 +1,15 @@
-// skqe corpus build | cell | who: the command line over src/corpus.h.
+// skqe corpus build | cell | who | add | pg-schema: the command line over src/corpus.h and src/corpus_pg.h.
 #include "platform/platform.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "corpus.h"
+#include "corpus_pg.h"
 #include "data_files.h"
 #include "pattern_engine.h"
 
@@ -65,6 +67,8 @@ int CorpusUsage() {
             "  skqe corpus build --full --in <folder> --out <db> [--reference <Data folder>] [--threads N] [--sample N] [--quiet]\n"
             "  skqe corpus cell <cell> --db <db> [--type REFR,NAVM,..|placed] [--with-reference] [--summary] [--json|--csv] [--out file]\n"
             "  skqe corpus who <Owner:ID> --db <db> [--type T,..] [--with-reference] [--json|--csv] [--out file]\n"
+            "  skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]\n"
+            "  skqe corpus pg-schema [--db <conninfo>]\n"
             "  skqe help corpus      (full explanation)\n");
     return 2;
 }
@@ -76,6 +80,9 @@ int CorpusCommand(int argc, wchar_t** argv) {
     const std::string sub = U8(argv[2]);
     std::wstring in, out, db, reference, outPath, patterns;
     std::string target, types, format = "text";
+    std::string shareRoot = "/volume1/Games";
+    bool hasArchOut = false;
+    int64_t archOut = 0;
     int threads = 0, sample = 0;
     bool quiet = false, summary = false, withReference = false, full = false, explain = false;
     for (int i = 3; i < argc; ++i) {
@@ -94,6 +101,18 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--threads") { if (!wnext(&tmp)) return CorpusUsage(); threads = skqe::platform::WToI(tmp.c_str()); }
         else if (a == "--type") { if (!wnext(&tmp)) return CorpusUsage(); types = U8(tmp); }
         else if (a == "--sample") { if (!wnext(&tmp)) return CorpusUsage(); sample = skqe::platform::WToI(tmp.c_str()); }
+        else if (a == "--share-root") { if (!wnext(&tmp)) return CorpusUsage(); shareRoot = U8(tmp); }
+        else if (a == "--arch-out") {
+            if (!wnext(&tmp)) return CorpusUsage();
+            const std::string v = U8(tmp);
+            char* end = nullptr;
+            archOut = strtoll(v.c_str(), &end, 10);
+            if (v.empty() || *end || archOut <= 0) {
+                fprintf(stderr, "--arch-out takes an arch_out id (a positive number), not %s\n", v.c_str());
+                return 2;
+            }
+            hasArchOut = true;
+        }
         else if (a == "--full") full = true;
         else if (a == "--explain") explain = true;
         else if (a == "--json") format = "json";
@@ -108,6 +127,41 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else return CorpusUsage();
     }
 
+    if (sub == "add" || sub == "pg-schema") {
+        if (sub == "add" && target.empty()) return CorpusUsage();
+        if (sub == "pg-schema" && !target.empty()) return CorpusUsage();
+        std::string conninfo, err;
+        if (!CorpusPgConninfo(U8(db), &conninfo, &err)) {
+            fprintf(stderr, "corpus %s: %s\n", sub.c_str(), err.c_str());
+            return 1;
+        }
+        if (sub == "pg-schema") {
+            const CorpusPgSchemaResult r = CorpusPgSchema(conninfo);
+            if (r.exitCode) {
+                fprintf(stderr, "corpus pg-schema: %s\n", r.error.c_str());
+                return r.exitCode;
+            }
+            printf("%s\n", r.message.c_str());
+            return 0;
+        }
+        CorpusAddOptions o;
+        o.plugin = platform::FromUtf8(target);
+        o.hasArchOut = hasArchOut;
+        o.archOutId = archOut;
+        o.shareRoot = shareRoot;
+        o.conninfo = conninfo;
+        o.patterns = patterns;
+        o.extractorVersion = std::string(SKQE_VERSION) + "+" + SKQE_GIT_COMMIT;
+        const CorpusAddResult r = CorpusAdd(o);
+        for (const auto& w : r.warnings) fprintf(stderr, "corpus add: %s\n", w.c_str());
+        if (r.exitCode) {
+            fprintf(stderr, "corpus add: %s\n", r.error.c_str());
+            return r.exitCode;
+        }
+        platform::SetBinaryStdout();
+        printf("%s\n", r.json.c_str());
+        return 0;
+    }
     if (sub == "build" && full) {
         if (in.empty() || out.empty()) return CorpusUsage();
         CorpusDbOptions o;
@@ -264,4 +318,27 @@ skqe corpus who <Owner:ID> --db <db> [--type T,..] [--json|--csv]
 
   --json, --csv, --out <file> as the other commands. --explain (a full dump)
   also prints the main query's EXPLAIN QUERY PLAN.
+
+PostgreSQL (the NAS corpus database, schema skyrim; builds with SKQE_PG only):
+
+skqe corpus pg-schema [--db <conninfo>]
+  Creates schema skyrim from the schema.sql built into skqe
+  (corpus_pg_schema.sql), or says it is up to date. Needs pg_trgm (created
+  in public when the role may). Never changes a newer schema.
+
+skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]
+  Stores one plugin: its content (SHA-256) in skyrim.content, its
+  public.arch_out row (--arch-out, else found by its path under
+  --share-root) as skyrim.file_content, and, unless this skqe has already
+  decoded these bytes under this file name, everything the corpus engine
+  reads from it in one transaction: plugin, plugin_master, plugin_problem,
+  plugin_string, form, form_ref, asset_ref, text and text_use (and the
+  dictionaries plugin_name, path, ref_field), then skyrim.extraction.
+  Idempotent: a second run changes nothing. Prints one line of JSON:
+  content_id, plugin_id, arch_out_id (null when no row was found: the
+  content and plugin are still stored), decoded (false = already there),
+  decode_status, counts per table, ms, peak_mb.
+  --db: a libpq connection string or URI; else $SKQE_PG; else libpq's
+  defaults (PGHOST, PGDATABASE, ...). Passwords only in the pgpass file:
+  a connection string holding one is refused.
 )HELP";

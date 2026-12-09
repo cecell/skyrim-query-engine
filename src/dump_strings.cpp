@@ -147,6 +147,61 @@ std::vector<std::pair<std::string, std::string>> LocalizedFields(const PatternCa
     return out;
 }
 
+LocalizedFieldReader::LocalizedFieldReader(const PatternCatalog& catalog) : sigs_{"EDID", "EPFT"} {
+    for (const auto& [key, cls] : LocalizedFields(catalog)) {
+        const size_t dot = key.find('.');
+        byType_[key.substr(0, dot)][key.substr(dot + 1)] = cls;
+        sigs_.insert(key.substr(dot + 1));
+    }
+}
+
+void LocalizedFieldReader::Read(const Plugin& plug, const Record& r, std::vector<LocalizedFieldText>* out,
+                                std::string* edid) const {
+    out->clear();
+    edid->clear();
+    auto ty = byType_.find(r.type);
+    if (ty == byType_.end()) return;
+    const auto& mine = ty->second;
+    const Plugin::SigFilter wanted = [&](const std::string& s) { return sigs_.count(s) != 0; };
+    const std::vector<Field> fields = plug.Fields(r, nullptr, &wanted);
+    std::map<std::string, int> total, seen;
+    for (const Field& f : fields)
+        if (mine.count(f.sig)) ++total[f.sig];
+    int64_t epft = -1;
+    for (const Field& f : fields) {
+        if (f.sig == "EDID") {
+            if (f.value.IsString()) *edid = f.value.AsString();
+            continue;
+        }
+        if (f.sig == "EPFT") {
+            if (const Value* t = f.value.Find("type")) epft = t->AsInt();
+            if (!mine.count("EPFT")) continue;
+        }
+        auto cls = mine.find(f.sig);
+        if (cls == mine.end()) continue;
+        const int index = seen[f.sig]++;
+        if (!f.decoded || !f.value.IsString()) continue;
+        LocalizedFieldText t;
+        t.type = r.type;
+        t.sig = f.sig;
+        t.cls = cls->second;
+        t.index = index;
+        t.total = total[f.sig];
+        const std::string& s = f.value.AsString();
+        if (plug.localized()) {
+            if (!ParseLString(s, &t.id)) continue;  // text of a union arm that is not a localized string
+            if (t.id == 0) continue;
+            t.lstring = true;
+        } else {
+            // A union that holds a localized string in one arm only: the arm is the entry's function type.
+            if (r.type == "PERK" && f.sig == "EPF2" && epft == 6) continue;
+            if (r.type == "PERK" && f.sig == "EPFD" && epft != 7) continue;
+            t.text = s;
+        }
+        out->push_back(std::move(t));
+    }
+}
+
 bool CheckDumpStringsFlags(const DumpStringsOptions& opt, const std::string& flagsUsed, std::string* message,
                            std::string* note) {
     note->clear();
@@ -240,15 +295,8 @@ DumpStringsResult DumpStrings(const DumpStringsOptions& opt, const PatternCatalo
         res.error = "--similarity must be above 0 and at most 1";
         return res;
     }
-    // The fields: record type -> signature -> table class; every signature wanted from a record.
-    std::map<std::string, std::map<std::string, std::string>> byType;
-    std::set<std::string> sigs{"EDID", "EPFT"};
-    for (const auto& [key, cls] : LocalizedFields(catalog)) {
-        const size_t dot = key.find('.');
-        byType[key.substr(0, dot)][key.substr(dot + 1)] = cls;
-        sigs.insert(key.substr(dot + 1));
-    }
-    const Plugin::SigFilter wanted = [&](const std::string& s) { return sigs.count(s) != 0; };
+    const LocalizedFieldReader reader(catalog);
+    std::vector<LocalizedFieldText> found;
 
     std::vector<FormEntry> formEntries;
     std::unordered_map<std::string, size_t> formIndex;
@@ -278,50 +326,25 @@ DumpStringsResult DumpStrings(const DumpStringsOptions& opt, const PatternCatalo
                                     " string tables beside it or in its archive; its texts cannot be read");
         }
         for (const Record& r : plug->records()) {
-            auto ty = byType.find(r.type);
-            if (ty == byType.end()) continue;
-            const auto& mine = ty->second;
-            const std::vector<Field> fields = plug->Fields(r, nullptr, &wanted);
-            std::map<std::string, int> total, seen;
-            for (const Field& f : fields)
-                if (mine.count(f.sig)) ++total[f.sig];
+            if (!reader.Handles(r.type)) continue;
             std::string edid;
-            int64_t epft = -1;
+            reader.Read(*plug, r, &found, &edid);
             FormEntry entry;
-            for (const Field& f : fields) {
-                if (f.sig == "EDID") {
-                    if (f.value.IsString()) edid = f.value.AsString();
-                    continue;
-                }
-                if (f.sig == "EPFT") {
-                    if (const Value* t = f.value.Find("type")) epft = t->AsInt();
-                    if (!mine.count("EPFT")) continue;
-                }
-                auto cls = mine.find(f.sig);
-                if (cls == mine.end()) continue;
-                const int index = seen[f.sig]++;
-                if (!f.decoded || !f.value.IsString()) continue;
+            for (const LocalizedFieldText& lf : found) {
                 std::string text;
-                const std::string& s = f.value.AsString();
-                if (plug->localized()) {
-                    uint32_t id;
-                    if (!ParseLString(s, &id)) continue;  // text of a union arm that is not a localized string
-                    if (id == 0) continue;
-                    const std::string* found = st.Find(id, cls->second);
-                    if (!found) {
+                if (lf.lstring) {
+                    const std::string* t = st.Find(lf.id, lf.cls);
+                    if (!t) {
                         ++res.unresolved;
                         continue;
                     }
-                    text = *found;
+                    text = *t;
                 } else {
-                    // A union that holds a localized string in one arm only: the arm is the entry's function type.
-                    if (r.type == "PERK" && f.sig == "EPF2" && epft == 6) continue;
-                    if (r.type == "PERK" && f.sig == "EPFD" && epft != 7) continue;
-                    text = s;
+                    text = lf.text;
                 }
                 if (text.empty()) continue;
-                std::string field = r.type + "." + f.sig;
-                if (total[f.sig] > 1) field += "[" + std::to_string(index) + "]";
+                std::string field = r.type + "." + lf.sig;
+                if (lf.total > 1) field += "[" + std::to_string(lf.index) + "]";
                 ++res.fields;
                 const std::string form = plug->FormKey(r.formId);
                 entry.fields.emplace_back(field, text);

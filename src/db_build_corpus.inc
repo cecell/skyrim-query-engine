@@ -394,3 +394,197 @@ CorpusDbResult BuildCorpusDb(const CorpusDbOptions& opt) {
     say("done: %s", Utf8(opt.out).c_str());
     return res;
 }
+
+// ---- One plugin, decoded for a sink (src/corpus_decode.h: skqe corpus add) ----
+
+CorpusHeader CorpusReadHeader(const std::wstring& path) {
+    PluginInfo p;
+    p.path = path;
+    p.name = Utf8(path.substr(path.find_last_of(L"\\/") + 1));
+    CorpusHeader h;
+    h.read = ReadHeader(&p);
+    h.exists = p.exists;
+    h.size = p.size;
+    h.master = p.master;
+    h.light = p.light;
+    h.localized = p.localized;
+    h.flags = p.flags;
+    h.hasFormVersion = p.hasFormVersion;
+    h.formVersion = p.formVersion;
+    h.hedrVersion = p.hedrVersion;
+    h.numRecords = p.numRecords;
+    h.nextObjectId = p.nextObjectId;
+    h.author = p.author;
+    h.description = p.description;
+    h.masters = p.masters;
+    return h;
+}
+
+void CorpusSchema(const PatternCatalog& catalog, Schema* schema) { schema->Build(catalog, UsableName); }
+
+namespace {
+
+// A type or child table's columns that hold file paths (build-db's asset_refs, BuildAssetRefs): where each column's
+// value sits in a row's cells and how its names are read.
+struct AssetCol {
+    size_t cell;
+    std::string field;
+    const char* root;
+    bool vmad, fragments, text;
+};
+
+std::vector<std::vector<AssetCol>> AssetColumns(const Schema& schema) {
+    std::vector<std::vector<AssetCol>> out(schema.tables().size());
+    for (size_t t = 0; t < schema.tables().size(); ++t) {
+        const TableDef& td = schema.tables()[t];
+        // Cells: the key (forms.id or plugin_no), the child row's n for a child table, then the columns.
+        const size_t first = td.fs.empty() || td.IsHeader() ? 1 : 2;
+        for (size_t k = 0; k < td.columns.size(); ++k) {
+            const ColumnDef& col = td.columns[k];
+            AssetCol a;
+            if (!AssetColumn(td, col, &a.field, &a.root, &a.vmad)) continue;
+            a.cell = first + k;
+            a.fragments = col.path == "VMAD[4]";
+            a.text = col.kind == "text";
+            out[t].push_back(a);
+        }
+    }
+    return out;
+}
+
+// A cell as SQLite's sqlite3_column_text would give it back (what BuildAssetRefs reads).
+bool CellText(const Cell& c, std::string* out) {
+    switch (c.t) {
+        case Cell::T::Text:
+        case Cell::T::Blob: *out = c.s; return true;
+        case Cell::T::Int: *out = std::to_string(c.i); return true;
+        case Cell::T::Real: {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%.15g", c.d);
+            *out = buf;
+            if (out->find_first_of(".eEn") == std::string::npos) *out += ".0";
+            return true;
+        }
+        default: return false;
+    }
+}
+
+}  // namespace
+
+CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const PatternCatalog& catalog, const Schema& schema,
+                                      CorpusDecodeSink* sink) {
+    CorpusDecodeResult res;
+    std::vector<PluginInfo> all(1);
+    PluginInfo& info = all[0];
+    info.no = 0;
+    info.path = in.path;
+    info.name = Utf8(in.path.substr(in.path.find_last_of(L"\\/") + 1));
+    info.ownerNo = in.ownerNo;
+    info.masterOwnerNos = in.masterOwnerNos;
+    const std::unordered_map<std::string, int> noByName;
+    // Every field of every record: the optional modules too, as corpus build --full decodes them.
+    std::set<std::string> modules;
+    for (const auto& m : Schema::Modules()) modules.insert(m.first);
+
+    BatchQueue queue;
+    queue.SetProducers(1);
+    std::thread worker([&] {
+        std::string failure;
+        try {
+            DecodePlugin(info, all, noByName, in.language, catalog, schema, modules, true, false, &queue);
+        } catch (const std::exception& e) {
+            failure = e.what();
+        } catch (...) {
+            failure = "unexpected error";
+        }
+        if (!failure.empty()) {
+            Batch fail;
+            fail.last = true;
+            fail.error = "failed while decoding: " + failure;
+            queue.Push(std::move(fail));
+        }
+        queue.ProducerDone();
+    });
+
+    const std::vector<std::vector<AssetCol>> assetCols = AssetColumns(schema);
+    const int64_t idBase = FormRowId(0, 0);
+    auto indexOf = [&](int64_t id) { return static_cast<uint32_t>(id - idBase); };
+    std::unordered_map<int64_t, std::string> typeOf;  // form key -> record type (COED owners in this plugin)
+    std::vector<std::vector<Cell>> coed;
+    std::vector<std::string> names;
+    std::set<std::string> seen;
+    std::string text;
+    Batch b;
+    while (queue.Pop(&b)) {
+        for (const auto& f : b.forms) {
+            CorpusDecodedForm d;
+            d.index = indexOf(f.id);
+            d.key = f.key;
+            d.storedId = f.storedId;
+            d.flags = f.flags;
+            d.formVersion = f.formVersion;
+            memcpy(d.type, f.type, 4);
+            d.parent = f.parent;
+            d.edid = f.edid;
+            typeOf[f.key] = std::string(f.type, 4);  // copies of one key differ in type only in broken files: the last wins
+            sink->Form(d);
+        }
+        for (uint32_t i : b.inflateFailed) sink->InflateFailed(i);
+        for (const auto& s : b.strings) sink->String(s.kind, s.id, s.text);
+        for (const auto& r : b.rows) {
+            switch (r.table) {
+                case kRefsTable:  // forms.id, n, ref_key, type, path
+                    sink->Ref(indexOf(r.cells[0].i), r.cells[2].i, r.cells[3].s, r.cells[4].s);
+                    continue;
+                case kCoedTable: coed.push_back(r.cells); continue;
+                case kRawTable:  // form_key, plugin_no, type, sig, idx, bytes, reason
+                    sink->Raw(r.cells[0].i, r.cells[2].s, r.cells[3].s, r.cells[6].s);
+                    continue;
+                case kOverflowTable: sink->FieldRow(-1, r.cells); continue;
+                default: break;
+            }
+            if (r.table < 0) continue;
+            sink->FieldRow(r.table, r.cells);
+            const TableDef& td = schema.tables()[static_cast<size_t>(r.table)];
+            if (td.IsHeader()) continue;  // the TES4 header: not a form (BuildAssetRefs keys its rows 0)
+            // BuildAssetRefs, for this row.
+            for (const AssetCol& a : assetCols[static_cast<size_t>(r.table)]) {
+                if (a.cell >= r.cells.size() || !CellText(r.cells[a.cell], &text)) continue;
+                names.clear();
+                if (a.vmad || !a.text) {
+                    Value v;
+                    std::string ignored;
+                    if (text.empty() || text[0] != '[' || !ParseJson(text, &v, &ignored)) continue;
+                    if (a.vmad) ScriptNames(v, a.fragments, &names);
+                    else Strings(v, &names);
+                } else {
+                    names.push_back(text);
+                }
+                seen.clear();
+                for (const auto& n : names) {
+                    std::string p = assets::NormalizeAssetPath(n, a.root);
+                    if (p.empty() || p == a.root) continue;
+                    if (a.vmad) p += ".pex";
+                    if (!seen.insert(p).second) continue;
+                    sink->Asset(indexOf(r.cells[0].i), td.rt, a.field, p);
+                }
+            }
+        }
+        if (b.last) {
+            if (!b.error.empty()) res.error = b.error;
+            res.records = b.formCount;
+            res.crc32 = b.crc;
+        }
+    }
+    worker.join();
+    if (!res.error.empty()) return res;
+    // ResolveCoed with this plugin's forms: +4 is a Global's FormID when the owner is an NPC_.
+    for (const auto& c : coed) {
+        auto it = typeOf.find(c[2].i);
+        const uint32_t owner = static_cast<uint32_t>(c[2].i & 0xFFFFFF) | 1;
+        const uint32_t second = static_cast<uint32_t>(c[5].i);
+        if (CoedSecondKind(owner, it == typeOf.end() ? std::string() : it->second, second) != CoedSecond::Global) continue;
+        sink->Ref(indexOf(c[0].i), c[3].i, c[4].s, kCoedGlobalOrRankPath);
+    }
+    return res;
+}

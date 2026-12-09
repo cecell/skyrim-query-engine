@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +38,35 @@ struct DumpStringsResult {
 
 // The localized fields of the catalog: "RT.SIG" and the string table each reads ("strings", "dlstrings", "ilstrings").
 std::vector<std::pair<std::string, std::string>> LocalizedFields(const PatternCatalog& catalog);
+
+class Plugin;
+struct Record;
+
+// One localized field occurrence of a record (a field of LocalizedFields).
+struct LocalizedFieldText {
+    std::string type, sig;  // record type, subrecord ("WEAP", "FULL")
+    std::string cls;        // the table it reads: "strings", "dlstrings" or "ilstrings"
+    int index = 0;          // its occurrence among the record's `sig` fields, from 0
+    int total = 0;          // how many `sig` fields the record has
+    bool lstring = false;   // a localized plugin: `id` is a string ID (never 0); otherwise `text` is the text
+    uint32_t id = 0;
+    std::string text;       // a plain plugin's inline text (may be empty)
+};
+
+// The localized fields of records, as skqe dump-strings reads them (unions holding text in one arm only are
+// decided by the record's own fields). A localized plugin must be opened with a language that has no tables
+// ("none-no-such-language") so each field keeps its string ID.
+class LocalizedFieldReader {
+public:
+    explicit LocalizedFieldReader(const PatternCatalog& catalog);
+    bool Handles(const std::string& type) const { return byType_.count(type) != 0; }
+    // The record's localized fields in file order (`edid`: its EDID, empty when none).
+    void Read(const Plugin& plugin, const Record& r, std::vector<LocalizedFieldText>* out, std::string* edid) const;
+
+private:
+    std::map<std::string, std::map<std::string, std::string>> byType_;  // type -> sig -> table class
+    std::set<std::string> sigs_;
+};
 
 // Checks the suppression flags. Returns false with *message (the refusal: names the flags and what each
 // suppresses) when nothing would be written. *note gets what to tell the user when file 2 is only the texts.

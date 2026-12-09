@@ -38,6 +38,7 @@ the Recycle Bin's size limits) print `skipped: <test>: <reason>` and do not coun
 | `SKQE_FUZZ` | — | MSVC only (refused elsewhere). |
 | `SKQE_STATIC_LIBSTDCXX` | `OFF` | Links libstdc++ and libgcc in (release builds): the binary then needs only glibc. |
 | `SKQE_EMBED_DATA` | `OFF` | As on Windows: the data files built in (release builds). |
+| `SKQE_PG` | `AUTO` | PostgreSQL for `skqe corpus add` / `pg-schema`: on when libpq is found (`sudo apt install libpq-dev`). Off: those two commands say so, nothing else changes. Their tests run when `SKQE_TEST_PG` names a server whose role may create a database (`host=127.0.0.1 port=5432 user=me dbname=postgres`), else they are counted as skipped. |
 
 The compiler flags are `-Wall -Wextra`; MSVC's (`/utf-8 /W4 /permissive- /EHsc`) apply only
 under MSVC, and the Windows system libraries (bcrypt, shell32, ole32, advapi32) only on Windows.
