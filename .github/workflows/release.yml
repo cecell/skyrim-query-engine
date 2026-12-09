@@ -63,7 +63,7 @@ jobs:
           rem The data files are built into the release exe, so it works on its own.
           rem NIF is off on purpose: nif-ffi is built from a checkout of a private repository (see CMakeLists.txt) that this runner cannot clone.
           rem The release notes say so; the package step checks that skqe-w --version says the same.
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_NIF=OFF || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_NIF=OFF -DSKQE_PG=OFF || exit /b 1
           cmake --build build || exit /b 1
           ctest --test-dir build --output-on-failure || exit /b 1
           build\skqe.exe --version || exit /b 1
@@ -204,7 +204,7 @@ jobs:
 
       - name: Build and test
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=OFF -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=OFF -DSKQE_PG=OFF -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
           # Every skipped test is counted and printed; more than the 40 this runner has (no NIF, no pex, no game data) means a test stopped running.
