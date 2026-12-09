@@ -132,12 +132,12 @@ jobs:
           # NIF must be built in: --version names nif-ffi at the pinned commit.
           build/skqe-w --version | tee skqe-w-version.txt
           grep -Eq "nif-ffi [0-9.]+ \(${NIF_COMMIT:0:12}\)" skqe-w-version.txt
-          # Every skipped test is counted and printed; more than the 40 this runner has (no NIF, no pex, no game data) means a test stopped running.
+          # Every skipped test is counted and printed; more than the 28 this runner has (no pex, no game data, no Windows-only cases) means a test stopped running.
           set -o pipefail
           build/skqeedit_tests build | tee skqeedit_tests.log
           skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
           echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -z "$skipped" ] || [ "$skipped" -gt 40 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
+          if [ -z "$skipped" ] || [ "$skipped" -gt 28 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
           # skqe-w with the data files it reads next to itself, alone in a folder (as it is packaged), must find them all.
           mkdir pkgw
           cp build/skqe-w build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json pkgw/
