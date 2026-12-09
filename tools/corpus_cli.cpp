@@ -136,7 +136,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
             return 1;
         }
         if (sub == "pg-schema") {
-            const CorpusPgSchemaResult r = CorpusPgSchema(conninfo);
+            const CorpusPgSchemaResult r = CorpusPgSchema(conninfo, patterns);
             if (r.exitCode) {
                 fprintf(stderr, "corpus pg-schema: %s\n", r.error.c_str());
                 return r.exitCode;

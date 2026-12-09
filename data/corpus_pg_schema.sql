@@ -356,6 +356,41 @@ CREATE INDEX ON skyrim.form_ref (plugin_id, form_key);
 CREATE INDEX ON skyrim.asset_ref (path_id);
 CREATE INDEX ON skyrim.asset_ref (plugin_id, form_key);
 
+-- What build-db keeps of a record besides its type and child tables (skqe's subrecord_overflow / subrecord_raw):
+-- further occurrences of a subrecord the catalog says occurs once (as JSON), and subrecords with no pattern or whose
+-- bytes did not fit it. Keyed by form_key only (build-db keys them so too). skqe's per-type tables
+-- (skyrim.t_<type>..., about 690) are not in this file: skqe corpus pg-schema generates them from its catalog
+-- (schema_version component 'rec', its note the catalog fingerprint) and registers them in st_tables / st_columns.
+CREATE TABLE skyrim.t_subrecord_overflow (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    type        text NOT NULL,
+    sig         text NOT NULL,
+    value       jsonb
+) PARTITION BY HASH (plugin_id);
+CREATE TABLE skyrim.t_subrecord_raw (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    type        text NOT NULL,
+    sig         text NOT NULL,
+    idx         integer NOT NULL,                 -- the subrecord's position in the record
+    bytes       bytea NOT NULL,
+    reason      text NOT NULL                     -- 'no pattern' or 'did not decode'
+) PARTITION BY HASH (plugin_id);
+
+DO $$
+DECLARE t text; i int;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['t_subrecord_overflow', 't_subrecord_raw'] LOOP
+    FOR i IN 0..15 LOOP
+      EXECUTE format('CREATE TABLE skyrim.%I PARTITION OF skyrim.%I FOR VALUES WITH (MODULUS 16, REMAINDER %s)',
+                     t || '_p' || lpad(i::text, 2, '0'), t, i);
+    END LOOP;
+  END LOOP;
+END $$;
+CREATE INDEX ON skyrim.t_subrecord_overflow (plugin_id, form_key);
+CREATE INDEX ON skyrim.t_subrecord_raw (plugin_id, form_key);
+
 ------------------------------------------------------------------------------------------------------------------
 -- Player-visible text, for full-text search, translation memory and embeddings (search_vector.sql adds those).
 -- Each distinct text is stored once per language; text_use says where it appears (a record field of a plain
@@ -434,6 +469,18 @@ CREATE TABLE skyrim.string_entry (
 );
 CREATE INDEX ON skyrim.string_entry (text_id);
 
+-- The string files a localized plugin's texts are read from: one row per file, whether or not it gave the plugin a
+-- text (an empty ILSTRINGS gives none), so a repeated add knows what it has linked. language / kind: as the file was
+-- linked (a file registered under several languages counts once, under its preferred language).
+CREATE TABLE skyrim.plugin_strings (
+    plugin_id   bigint NOT NULL REFERENCES skyrim.plugin ON DELETE CASCADE,
+    content_id  bigint NOT NULL REFERENCES skyrim.content,
+    language    text NOT NULL,
+    kind        char(1) NOT NULL CHECK (kind IN ('S', 'D', 'I')),
+    PRIMARY KEY (plugin_id, content_id)
+);
+CREATE INDEX ON skyrim.plugin_strings (content_id);
+
 ------------------------------------------------------------------------------------------------------------------
 -- Nexus facts that public.nexus_dl does not hold (it maps an archive name to mod id, file id, version).
 ------------------------------------------------------------------------------------------------------------------
@@ -491,4 +538,4 @@ CREATE VIEW skyrim.content_holder AS
     FROM skyrim.bsa_file bf JOIN skyrim.file_content fc ON fc.content_id = bf.bsa_id
     WHERE bf.content_id IS NOT NULL;
 
-INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 5, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes');
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 6, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec)');

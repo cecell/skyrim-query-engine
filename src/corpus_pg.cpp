@@ -26,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <string_view>
 #include <map>
 #include <memory>
 #include <set>
@@ -151,6 +152,37 @@ public:
         if (out) *out = std::move(r);
         return true;
     }
+    // COPY ... FROM STDIN with rows in text format, fed by `feed` (called until it returns an empty chunk; a chunk is
+    // copied before the next call).
+    bool CopyFeed(const std::string& copySql, const std::function<std::string_view()>& feed, std::string* error) {
+        PgResult r(PQexec(c_, copySql.c_str()));
+        if (!r.get() || PQresultStatus(r.get()) != PGRES_COPY_IN) return Ok(r, copySql, error);
+        bool ok = true;
+        for (std::string_view chunk; ok && !(chunk = feed()).empty();) {
+            for (size_t at = 0; ok && at < chunk.size();) {
+                const size_t n = std::min<size_t>(chunk.size() - at, size_t{1} << 20);
+                ok = PQputCopyData(c_, chunk.data() + at, static_cast<int>(n)) == 1;
+                at += n;
+            }
+        }
+        if (PQputCopyEnd(c_, ok ? nullptr : "send failed") != 1) ok = false;
+        bool resultOk = true;
+        std::string msg;
+        while (PGresult* res = PQgetResult(c_)) {
+            if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+                resultOk = false;
+                msg = PQresultErrorMessage(res);
+            }
+            PQclear(res);
+        }
+        if (!ok || !resultOk) {
+            if (msg.empty()) msg = Message();
+            while (!msg.empty() && (msg.back() == '\n' || msg.back() == ' ')) msg.pop_back();
+            *error = msg + " (" + copySql.substr(0, 200) + ")";
+            return false;
+        }
+        return true;
+    }
     // COPY ... FROM STDIN with rows in text format.
     bool Copy(const std::string& copySql, const std::string& data, std::string* error) {
         PgResult r(PQexec(c_, copySql.c_str()));
@@ -243,6 +275,14 @@ public:
     }
     const std::string& data() const { return buf_; }
     int64_t rows() const { return rows_; }
+    // The text so far, to be sent or spilled; the row count stays.
+    void ClearText() { buf_.clear(); }
+    // A field already in COPY text form (escaped).
+    CopyRows& Raw(const std::string& escaped) {
+        Sep();
+        buf_ += escaped;
+        return *this;
+    }
 
 private:
     void Sep() {
@@ -323,8 +363,12 @@ struct Problem {
 };
 
 // The sink: keeps what the decoder hands over, compactly (rows are sent after the dictionaries are interned).
+class RecWriter;
 class Collector : public CorpusDecodeSink {
 public:
+    RecWriter* rec = nullptr;                 // the per-type rows go here
+    std::vector<int> copyOfIndex;             // record index -> copy_no
+    std::unordered_map<int64_t, int> copies;  // key -> records so far
     std::vector<CorpusDecodedForm> forms;
     std::vector<int64_t> keyOfIndex;  // record index -> key (-1 = none)
     std::vector<RefRow> refs;
@@ -335,10 +379,15 @@ public:
     std::vector<uint32_t> inflateFailed;
 
     void Form(const CorpusDecodedForm& f) override {
-        if (keyOfIndex.size() <= f.index) keyOfIndex.resize(f.index + 1, -1);
+        if (keyOfIndex.size() <= f.index) {
+            keyOfIndex.resize(f.index + 1, -1);
+            copyOfIndex.resize(f.index + 1, 0);
+        }
         keyOfIndex[f.index] = f.key;
+        copyOfIndex[f.index] = copies[f.key]++;  // records come in file order: the n-th of its FormID
         forms.push_back(f);
     }
+    void FieldRow(int table, const std::vector<Cell>& cells) override;
     void Ref(uint32_t index, int64_t refKey, const std::string& type, const std::string& path) override {
         refs.push_back({index, refKey, fields->Add(FieldKey(type, path))});
     }
@@ -355,6 +404,17 @@ public:
 };
 
 const char kKindLetter[3] = {'S', 'D', 'I'};
+
+// The language a string file's texts are filed under when its bytes serve several (an untranslated DLSTRINGS in a
+// translation): english when it is one of them, else the first by name. The same for every order of adds.
+std::string PreferredLanguage(const std::vector<std::string>& langs) {
+    std::string best;
+    for (const auto& l : langs) {
+        if (l == "english") return l;
+        if (best.empty() || l < best) best = l;
+    }
+    return best;
+}
 
 int KindOfLetter(const std::string& s) {
     for (int c = 0; c < 3; ++c)
@@ -524,6 +584,26 @@ int64_t ExtractorId(Pg& db, const char* name, const std::string& version, const 
         return 0;
     }
     return r.Int(0, 0);
+}
+
+#include "corpus_pg_rec.inc"
+
+void Collector::FieldRow(int table, const std::vector<Cell>& cells) {
+    if (!rec) return;
+    if (table < 0) {
+        rec->Row(table, cells, 0, 0);
+        return;
+    }
+    const int64_t id = cells.empty() || cells[0].t != Cell::T::Int ? 0 : cells[0].i;
+    const int64_t base = FormRowId(0, 0);
+    if (id < base) {  // a TES4 header table: keyed by the plugin only
+        rec->Row(table, cells, 0, 0);
+        return;
+    }
+    const uint32_t index = static_cast<uint32_t>(id - base);
+    const int64_t key = KeyOf(index);
+    if (key < 0) return;
+    rec->Row(table, cells, key, copyOfIndex[index]);
 }
 
 // ---------------------------------------------------------------- localized texts
@@ -704,11 +784,73 @@ CREATE TABLE IF NOT EXISTS skyrim.string_entry (
 );
 CREATE INDEX IF NOT EXISTS string_entry_text_id_idx ON skyrim.string_entry (text_id);
 )SQL"},
+    {5, R"SQL(
+CREATE TABLE IF NOT EXISTS skyrim.t_subrecord_overflow (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    type        text NOT NULL,
+    sig         text NOT NULL,
+    value       jsonb
+) PARTITION BY HASH (plugin_id);
+CREATE TABLE IF NOT EXISTS skyrim.t_subrecord_raw (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    type        text NOT NULL,
+    sig         text NOT NULL,
+    idx         integer NOT NULL,
+    bytes       bytea NOT NULL,
+    reason      text NOT NULL
+) PARTITION BY HASH (plugin_id);
+DO $$
+DECLARE t text; i int;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['t_subrecord_overflow', 't_subrecord_raw'] LOOP
+    FOR i IN 0..15 LOOP
+      EXECUTE format('CREATE TABLE IF NOT EXISTS skyrim.%I PARTITION OF skyrim.%I FOR VALUES WITH (MODULUS 16, REMAINDER %s)',
+                     t || '_p' || lpad(i::text, 2, '0'), t, i);
+    END LOOP;
+  END LOOP;
+END $$;
+CREATE INDEX IF NOT EXISTS t_subrecord_overflow_plugin_id_form_key_idx ON skyrim.t_subrecord_overflow (plugin_id, form_key);
+CREATE INDEX IF NOT EXISTS t_subrecord_raw_plugin_id_form_key_idx ON skyrim.t_subrecord_raw (plugin_id, form_key);
+CREATE TABLE IF NOT EXISTS skyrim.plugin_strings (
+    plugin_id   bigint NOT NULL REFERENCES skyrim.plugin ON DELETE CASCADE,
+    content_id  bigint NOT NULL REFERENCES skyrim.content,
+    language    text NOT NULL,
+    kind        char(1) NOT NULL CHECK (kind IN ('S', 'D', 'I')),
+    PRIMARY KEY (plugin_id, content_id)
+);
+CREATE INDEX IF NOT EXISTS plugin_strings_content_id_idx ON skyrim.plugin_strings (content_id);
+-- The links phase 1 made, from its text_use rows (a file that gave a plugin no text is linked again on its next add).
+INSERT INTO skyrim.plugin_strings (plugin_id, content_id, language, kind)
+SELECT DISTINCT ON (u.plugin_id, u.strings_content_id) u.plugin_id, u.strings_content_id, t.language, u.from_strings
+FROM skyrim.text_use u JOIN skyrim.text t USING (text_id)
+WHERE u.strings_content_id IS NOT NULL AND u.from_strings IS NOT NULL
+ORDER BY u.plugin_id, u.strings_content_id, t.language
+ON CONFLICT DO NOTHING;
+)SQL"},
 };
 
 }  // namespace
 
-CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo) {
+namespace {
+// The per-type tables of the catalog the data files hold, after the core schema.
+bool PgSchemaRec(Pg& db, const std::wstring& patterns, std::string* message, std::string* error) {
+    std::string patternsText;
+    const std::string version = CorpusExtractorVersion(patterns, 0, &patternsText, error);
+    if (version.empty()) return false;
+    PatternCatalog catalog;
+    std::string perr;
+    if (!catalog.Load(patternsText, &perr)) {
+        *error = "patterns: " + perr;
+        return false;
+    }
+    const std::string note = "layout " + std::to_string(kRecLayout) + "; " + version.substr(version.find("catalog"));
+    return EnsureRec(db, catalog, note, message, error);
+}
+}  // namespace
+
+CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstring& patterns) {
     CorpusPgSchemaResult res;
     auto fail = [&](const std::string& e) {
         res.exitCode = 1;
@@ -726,8 +868,10 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo) {
     if (r.Text(0, 0) == "t") {
         if (!db.Query("SELECT version FROM skyrim.schema_version WHERE component = 'core'", {}, &r, &error)) return fail(error);
         const int have = r.Rows() ? static_cast<int>(r.Int(0, 0)) : 0;
+        std::string recMessage;
         if (have == version) {
-            res.message = "schema skyrim is up to date (core version " + std::to_string(have) + ")";
+            if (!PgSchemaRec(db, patterns, &recMessage, &error)) return fail(error);
+            res.message = "schema skyrim is up to date (core version " + std::to_string(have) + ")\n" + recMessage;
             return res;
         }
         if (have > version)
@@ -748,7 +892,9 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo) {
                 return fail(error);
             }
         }
-        res.message = "upgraded schema skyrim from core version " + std::to_string(have) + " to " + std::to_string(version);
+        if (!PgSchemaRec(db, patterns, &recMessage, &error)) return fail(error);
+        res.message = "upgraded schema skyrim from core version " + std::to_string(have) + " to " + std::to_string(version) + "\n" +
+                      recMessage;
         return res;
     }
     // schema.sql indexes with gin_trgm_ops (pg_trgm, in public as nas-corpus keeps it).
@@ -763,7 +909,9 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo) {
         return fail(error);
     }
     if (!db.Exec("COMMIT", &error)) return fail(error);
-    res.message = "created schema skyrim (core version " + std::to_string(version) + ")";
+    std::string recMessage;
+    if (!PgSchemaRec(db, patterns, &recMessage, &error)) return fail(error);
+    res.message = "created schema skyrim (core version " + std::to_string(version) + ")\n" + recMessage;
     return res;
 }
 
@@ -864,6 +1012,12 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
         if (r.Rows() == 0 || (want > 0 && r.Int(0, 0) != want))
             return fail("schema skyrim is core version " + (r.Rows() ? r.Text(0, 0) : std::string("?")) + ", this skqe writes " +
                         std::to_string(want) + " (skqe corpus pg-schema upgrades it)");
+        const std::string recNote = "layout " + std::to_string(kRecLayout) + "; " + extractorVersion.substr(extractorVersion.find("catalog"));
+        if (!db.Query("SELECT note FROM skyrim.schema_version WHERE component = 'rec'", {}, &r, &error)) return fail(error);
+        if (r.Rows() == 0 || r.Null(0, 0) || r.Text(0, 0) != recNote)
+            return fail("schema skyrim's per-type tables are not those of this skqe's catalog (" +
+                        (r.Rows() && !r.Null(0, 0) ? r.Text(0, 0) : std::string("none")) + ", this skqe: " + recNote +
+                        "): run skqe corpus pg-schema");
     }
     auto newRun = [&]() -> bool {
         if (runId) return true;
@@ -1113,8 +1267,9 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
             for (const auto& t : langs)
                 if (language.empty() && t->language == want) language = want;
         if (language.empty()) language = langs.empty() ? "english" : langs.front()->language;
-        int64_t files = 0, fresh = 0, decodedFiles = 0;
+        int64_t files = 0, fresh = 0, decodedFiles = 0, refiled = 0;
         int64_t stringsExtractor = 0;
+        std::map<int64_t, StrContent> foundBy;  // one per content: its preferred language
         for (const auto& t : langs) {
             for (int c = 0; c < 3; ++c) {
                 const StringFile& f = t->tables.file(c);
@@ -1129,7 +1284,6 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                 bool sfresh = false;
                 if (!contentRow(fsha, static_cast<int64_t>(f.bytes.size()), "strings", &sid, &sfresh)) return fail(error);
                 fresh += sfresh;
-                found.push_back({sid, t->language, c});
                 // A loose file in the plugin's archive: its own file_content row (Data path Strings\<file name>).
                 if (!f.inBsa && archId) {
                     const std::filesystem::path fp(f.path);
@@ -1156,6 +1310,17 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                               "language = $3) ON CONFLICT DO NOTHING",
                               {Param::Int(sid), Param::Int(selfName), t->language, std::string(1, kKindLetter[c])}, nullptr, &error))
                     return fail(error);
+                // The language its texts are filed under: the preferred one of every name it is registered under.
+                std::string best;
+                {
+                    PgResult q;
+                    if (!db.Query("SELECT DISTINCT language FROM skyrim.string_table WHERE content_id = $1", {Param::Int(sid)}, &q, &error))
+                        return fail(error);
+                    std::vector<std::string> ls;
+                    for (int i = 0; i < q.Rows(); ++i) ls.push_back(q.Text(i, 0));
+                    best = PreferredLanguage(ls);
+                }
+                foundBy[sid] = {sid, best, c};
                 // Its entries, once per content and strings version, under the content's lock.
                 if (!stringsExtractor) {
                     stringsExtractor = ExtractorId(db, kStringsExtractor, stringsVersion, "{strings}", "{string_entry,text}",
@@ -1165,7 +1330,71 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                 const char* haveEntries = "SELECT 1 FROM skyrim.extraction WHERE content_id = $1 AND extractor_id = $2";
                 PgResult q;
                 if (!db.Query(haveEntries, {Param::Int(sid), Param::Int(stringsExtractor)}, &q, &error)) return fail(error);
-                if (q.Rows()) continue;
+                if (q.Rows()) {
+                    // Entries there: filed under another language than the preferred one now (a new name of the same
+                    // bytes came) -> filed again, with the text_use rows that point at them.
+                    PgResult l;
+                    if (!db.Query("SELECT t.language FROM skyrim.string_entry e JOIN skyrim.text t USING (text_id) WHERE "
+                                  "e.content_id = $1 LIMIT 1",
+                                  {Param::Int(sid)}, &l, &error))
+                        return fail(error);
+                    if (l.Rows() == 0 || l.Text(0, 0) == best) continue;
+                    if (!newRun() || !db.Exec("BEGIN", &error)) return fail(error);
+                    inTx = true;
+                    PgResult e;
+                    if (!LockContent(db, sid, &error) ||
+                        !db.Query("SELECT e.id, e.text_id, t.body, t.language FROM skyrim.string_entry e JOIN skyrim.text t "
+                                  "USING (text_id) WHERE e.content_id = $1 ORDER BY e.id",
+                                  {Param::Int(sid)}, &e, &error))
+                        return fail(error);
+                    if (e.Rows() && e.Text(0, 3) != best) {
+                        Dict texts;
+                        std::vector<std::pair<int64_t, uint32_t>> rows;  // id, local text
+                        std::vector<int64_t> olds;
+                        for (int i = 0; i < e.Rows(); ++i) {
+                            rows.emplace_back(e.Int(i, 0), texts.Add(best + '\t' + e.Text(i, 2)));
+                            olds.push_back(e.Int(i, 1));
+                        }
+                        std::vector<int64_t> textIds;
+                        int64_t textsNew = 0;
+                        {
+                            Pg dict;
+                            if (!dict.Connect(opt.conninfo, &error) || !InternTexts(dict, texts, &textIds, &textsNew, &error))
+                                return fail(error);
+                        }
+                        std::string ids = "{", news = "{", oldA = "{", newA = "{";
+                        std::set<std::pair<int64_t, int64_t>> pairs;
+                        for (size_t i = 0; i < rows.size(); ++i) {
+                            ids += (i ? "," : "") + std::to_string(rows[i].first);
+                            news += (i ? "," : "") + std::to_string(textIds[rows[i].second]);
+                            pairs.insert({olds[i], textIds[rows[i].second]});
+                        }
+                        bool first = true;
+                        for (const auto& [o, n] : pairs) {
+                            oldA += (first ? "" : ",") + std::to_string(o);
+                            newA += (first ? "" : ",") + std::to_string(n);
+                            first = false;
+                        }
+                        ids += "}";
+                        news += "}";
+                        oldA += "}";
+                        newA += "}";
+                        if (!db.Query("UPDATE skyrim.string_entry e SET text_id = m.n FROM unnest($2::bigint[], $3::bigint[]) "
+                                      "AS m(id, n) WHERE e.content_id = $1 AND e.id = m.id",
+                                      {Param::Int(sid), ids, news}, nullptr, &error) ||
+                            !db.Query("UPDATE skyrim.text_use u SET text_id = m.n FROM unnest($2::bigint[], $3::bigint[]) AS m(o, n) "
+                                      "WHERE u.plugin_id IN (SELECT plugin_id FROM skyrim.plugin_strings WHERE content_id = $1) "
+                                      "AND u.strings_content_id = $1 AND u.text_id = m.o",
+                                      {Param::Int(sid), oldA, newA}, nullptr, &error) ||
+                            !db.Query("UPDATE skyrim.plugin_strings SET language = $2 WHERE content_id = $1",
+                                      {Param::Int(sid), best}, nullptr, &error))
+                            return fail(error);
+                        ++refiled;
+                    }
+                    if (!db.Exec("COMMIT", &error)) return fail(error);
+                    inTx = false;
+                    continue;
+                }
                 if (!newRun() || !db.Exec("BEGIN", &error)) return fail(error);
                 inTx = true;
                 if (!LockContent(db, sid, &error) ||
@@ -1177,7 +1406,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                     std::vector<std::pair<uint32_t, const std::string*>> sorted;
                     for (const auto& [id, text] : t->tables.table(c)) sorted.emplace_back(id, &text);
                     std::sort(sorted.begin(), sorted.end());
-                    for (const auto& [id, text] : sorted) rows.emplace_back(id, texts.Add(t->language + '\t' + PgText(*text)));
+                    for (const auto& [id, text] : sorted) rows.emplace_back(id, texts.Add(best + '\t' + PgText(*text)));
                     std::vector<int64_t> textIds;
                     int64_t textsNew = 0;
                     {
@@ -1205,8 +1434,10 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                 inTx = false;
             }
         }
+        for (const auto& [sid, sc] : foundBy) found.push_back(sc);
         strings = Value::Map();
         strings.Set("files", Value::Int(files));
+        if (refiled) strings.Set("refiled", Value::Int(refiled));
         strings.Set("new_contents", Value::Int(fresh));
         strings.Set("decoded", Value::Int(decodedFiles));
     }
@@ -1259,12 +1490,17 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     };
     auto linkedTo = [&](int64_t pid, std::vector<StrContent>* out) -> bool {
         PgResult q;
-        if (!db.Query("SELECT DISTINCT u.strings_content_id, s.language, s.kind FROM skyrim.text_use u JOIN skyrim.string_table s "
-                      "ON s.content_id = u.strings_content_id WHERE u.plugin_id = $1 AND u.strings_content_id IS NOT NULL",
+        if (!db.Query("SELECT content_id, language, kind FROM skyrim.plugin_strings WHERE plugin_id = $1 ORDER BY content_id",
                       {Param::Int(pid)}, &q, &error))
             return false;
         for (int i = 0; i < q.Rows(); ++i) out->push_back({q.Int(i, 0), q.Text(i, 1), KindOfLetter(q.Text(i, 2))});
         return true;
+    };
+    auto recordLinks = [&](int64_t pid, const std::vector<StrContent>& list, const std::set<int64_t>& which) -> bool {
+        CopyRows ps;
+        for (const auto& c : list)
+            if (which.count(c.contentId)) ps.Int(pid).Int(c.contentId).Text(c.language).Text(std::string(1, kKindLetter[c.kind])).End();
+        return ps.rows() == 0 || db.Copy("COPY skyrim.plugin_strings (plugin_id, content_id, language, kind) FROM STDIN", ps.data(), &error);
     };
     auto finishStrings = [&](int64_t linked) {
         if (strings.IsNull()) return;
@@ -1349,7 +1585,15 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
         for (const auto& c : linked) emit.erase(c.contentId);
         std::vector<TextUse> uses;
         int64_t sent = 0;
-        if (!stringUses(all, emit, &uses) || !SendTextUses(db, havePlugin, uses, {}, fieldIds, &sent, &error)) return false;
+        if (emit.empty()) {  // all linked meanwhile
+            if (!db.Exec("COMMIT", &error)) return false;
+            inTx = false;
+            finishStrings(0);
+            return true;
+        }
+        if (!stringUses(all, emit, &uses) || !SendTextUses(db, havePlugin, uses, {}, fieldIds, &sent, &error) ||
+            !recordLinks(havePlugin, all, emit))
+            return false;
         if (!db.Exec("COMMIT", &error)) return false;
         inTx = false;
         counts.Set("text_use", Value::Int(sent));
@@ -1395,8 +1639,15 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     if (!loadCatalog()) return fail(error);
     Schema schema;
     CorpusSchema(*catalog, &schema);
+    // The plugin's id now, so its per-type rows are written as COPY text while it decodes.
+    int64_t pid = 0;
+    if (!db.Query("SELECT nextval(pg_get_serial_sequence('skyrim.plugin', 'plugin_id'))", {}, &r, &error)) return fail(error);
+    pid = r.Int(0, 0);
+    RecWriter rec(schema);
+    rec.pluginId = pid;
     Collector col;
     col.fields = &fields;
+    col.rec = &rec;
     std::vector<Problem> problems;
     CorpusDecodeResult dec;
     std::unique_ptr<Plugin> plugin;  // its records and header facts, for the texts
@@ -1435,12 +1686,15 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     for (uint32_t i : col.inflateFailed) problems.push_back({"record_inflate_failed", "a compressed record does not inflate", col.KeyOf(i)});
     for (const auto& [k, v] : col.raws)
         problems.push_back({k.first, k.second + ": " + std::to_string(v.first) + (v.first == 1 ? " occurrence" : " occurrences"), v.second});
+    if (!unreadable)
+        for (const auto& [where, n] : rec.mismatches)
+            problems.push_back({"field_value_mismatch", where + ": " + std::to_string(n) + " values its column's type cannot hold (stored NULL)", -1});
     if (plugin && plugin->trailingOffset() < plugin->size())
         problems.push_back({"trailing_bytes", std::to_string(plugin->size() - plugin->trailingOffset()) + " bytes after the last record", -1});
-    // A finding is damage unless it only says the catalog lacks a pattern.
+    // A finding is damage unless it only says the catalog lacks a pattern or a column's type lacks room.
     bool damaged = false;
     for (const auto& p : problems)
-        if (p.code != "field_unknown" && p.code != "unreadable") damaged = true;
+        if (p.code != "field_unknown" && p.code != "unreadable" && p.code != "field_value_mismatch") damaged = true;
     status = unreadable ? "unreadable" : damaged ? "damaged" : "ok";
 
     // Texts: the player-visible localized fields (dump-strings' list): inline in a plain plugin, by string ID in a
@@ -1487,16 +1741,16 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
             info ? Param::Int(info->overrideCount) : Param::Null(),
             status,
             extractorVersion,
+            Param::Int(pid),
         };
         if (!db.Query("INSERT INTO skyrim.plugin (content_id, name_id, is_reference, hedr_version, form_version, header_flags, "
                       "is_master, is_light, is_localized, record_count, next_object_id, author, description, intv, incc, "
-                      "onam_count, decode_status, decoder_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, "
-                      "$14, $15, $16, $17, $18) RETURNING plugin_id",
+                      "onam_count, decode_status, decoder_version, plugin_id) OVERRIDING SYSTEM VALUE VALUES ($1, $2, $3, $4, $5, "
+                      "$6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING plugin_id",
                       p, &r, &error))
             return fail(error);
         res.pluginId = r.Int(0, 0);
     }
-    const int64_t pid = res.pluginId;
 
     // Bulk rows.
     auto send = [&](const char* table, const std::string& copySql, const CopyRows& rows) {
@@ -1570,9 +1824,16 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
         uses.insert(uses.end(), stringUseRows.begin(), stringUseRows.end());
         int64_t sent = 0;
         if (!SendTextUses(db, pid, uses, textIds, fieldIds, &sent, &error)) return fail(error);
+        if (plugin && plugin->localized() && !recordLinks(pid, allStrings, emitStrings)) return fail(error);
         counts.Set("text_use", Value::Int(sent));
     }
-    // Phase 2 (skqe's per-type tables, skyrim.t_<type>...) goes here: the same Collector would keep its FieldRow rows.
+    // skqe's per-type tables (skyrim.t_<type>...) and the overflow / raw subrecords.
+    {
+        int64_t rows = 0, tables = 0;
+        if (!unreadable && !rec.Send(db, &rows, &tables, &error)) return fail(error);
+        counts.Set("t_rows", Value::Int(rows));
+        counts.Set("t_tables", Value::Int(tables));
+    }
     counts.Set("plugin_name_new", Value::Int(namesNew));
     counts.Set("ref_field_new", Value::Int(fieldsNew));
     counts.Set("path_new", Value::Int(pathsNew));

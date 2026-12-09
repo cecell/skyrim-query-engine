@@ -539,6 +539,7 @@ CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const Pattern
                 case kCoedTable: coed.push_back(r.cells); continue;
                 case kRawTable:  // form_key, plugin_no, type, sig, idx, bytes, reason
                     sink->Raw(r.cells[0].i, r.cells[2].s, r.cells[3].s, r.cells[6].s);
+                    sink->FieldRow(-2, r.cells);
                     continue;
                 case kOverflowTable: sink->FieldRow(-1, r.cells); continue;
                 default: break;

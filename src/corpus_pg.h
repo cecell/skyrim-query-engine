@@ -54,7 +54,8 @@ struct CorpusPgSchemaResult {
 };
 
 // Creates schema skyrim from the built-in schema.sql, or checks / upgrades an existing one.
-CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo);
+// Then the per-type tables of the catalog (`patterns`, else the data files): created or completed (component 'rec').
+CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstring& patterns = std::wstring());
 
 // Runs SQL on a connection of its own (for tests and tools): every row of the last statement's result as text
 // (NULL as "\N") in *rows when given. Several statements are allowed when no rows are wanted.

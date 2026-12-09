@@ -28,7 +28,7 @@ bool CorpusPgQuery(const std::string&, const std::string&, std::vector<std::vect
     return false;
 }
 
-CorpusPgSchemaResult CorpusPgSchema(const std::string&) {
+CorpusPgSchemaResult CorpusPgSchema(const std::string&, const std::wstring&) {
     CorpusPgSchemaResult r;
     r.exitCode = 1;
     r.error = kNotBuilt;

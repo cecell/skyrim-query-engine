@@ -23,7 +23,7 @@ namespace skqe {
 // files and data files: a decoder fix, a new or changed table or column, a changed problem code or text rule. Every
 // plugin is then decoded again by the next corpus add of its file. Changes that leave the rows as they were (speed,
 // messages, refactoring) must not bump it.
-constexpr int kCorpusDecoderVersion = 1;
+constexpr int kCorpusDecoderVersion = 2;  // 2: the per-type tables (skyrim.t_<type>...), subrecord overflow / raw
 
 // The same for corpus add's reading of string files (skyrim.string_entry: extractor 'skqe-strings', version
 // "strings <N>"). Bump it when the rows of the same string file would change.
@@ -79,7 +79,8 @@ public:
     // A string of the plugin's string tables in CorpusDecodeInput::language (kind 0 strings, 1 dl, 2 il).
     virtual void String(int kind, uint32_t id, const std::string& text) = 0;
     // Phase 2 hook (the per-type tables): one row of schema.tables()[table] (cells as build-db binds them: the record's
-    // forms.id, FormRowId(0, index), first; child tables then the row's n), or table -1 = a subrecord_overflow row.
+    // forms.id, FormRowId(0, index), first; child tables then the row's n), table -1 = a subrecord_overflow row
+    // (form_key, plugin_no, type, sig, JSON) or -2 = a subrecord_raw row (form_key, plugin_no, type, sig, idx, bytes, reason).
     // The default ignores them.
     virtual void FieldRow(int table, const std::vector<Cell>& cells) {
         (void)table;
