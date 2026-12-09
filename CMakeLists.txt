@@ -196,7 +196,8 @@ option(SKQE_EMBED_DATA "Build skqe's data files into the library" OFF)
 # set(SKQE_EMBED_DATA_FILES patterns.json CACHE STRING "" FORCE).
 set(SKQE_EMBED_DATA_FILES_DEFAULT
     patterns.json ut_reference.sql search_filters.txt dbq_families.json bash_tags.csv
-    bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt corpus_pg_schema.sql)
+    bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt corpus_pg_schema.sql
+    localized_fields.csv)
 set(SKQE_EMBED_DATA_FILES "${SKQE_EMBED_DATA_FILES_DEFAULT}" CACHE STRING
     "With SKQE_EMBED_DATA=ON: the data/ files built in (names, ';'-separated)")
 if(SKQE_EMBED_DATA)
@@ -335,7 +336,8 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json)
 add_custom_target(skqe_dbq_families ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json)
 # skqe bash-tags' tag tables (and skqe-w profile's), and the PostgreSQL schema skqe corpus pg-schema runs, next to the exes.
-foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt corpus_pg_schema.sql)
+foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt corpus_pg_schema.sql
+    localized_fields.csv)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})

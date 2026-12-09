@@ -512,10 +512,30 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo) {
         if (have > version)
             return fail("schema skyrim is core version " + std::to_string(have) + ", newer than this skqe's " +
                         std::to_string(version));
-        // Upgrades: one step per core version, each run in its own transaction with its schema_version row. None yet
-        // (version 3 is the first this skqe writes).
-        return fail("schema skyrim is core version " + std::to_string(have) + " and this skqe has no upgrade from it to " +
-                    std::to_string(version));
+        // Upgrades: kUpgrades[v] takes core version v to v + 1, each in its own transaction with its schema_version
+        // row, so a database ends where a fresh schema.sql of `version` would.
+        static const std::map<int, const char*> kUpgrades = {
+            {3, "ALTER TABLE skyrim.file_content ADD COLUMN IF NOT EXISTS crc integer;"},
+        };
+        int at = have;
+        while (at < version) {
+            auto step = kUpgrades.find(at);
+            if (step == kUpgrades.end())
+                return fail("schema skyrim is core version " + std::to_string(at) + " and this skqe has no upgrade from it to " +
+                            std::to_string(version));
+            const std::string sql = std::string("BEGIN; ") + step->second +
+                                    " UPDATE skyrim.schema_version SET version = " + std::to_string(at + 1) +
+                                    ", applied_at = now(), note = coalesce(note, '') || '; upgraded to " +
+                                    std::to_string(at + 1) + " by skqe' WHERE component = 'core'; COMMIT;";
+            if (!db.Exec(sql, &error)) {
+                std::string ignored;
+                db.Exec("ROLLBACK", &ignored);
+                return fail(error);
+            }
+            ++at;
+        }
+        res.message = "upgraded schema skyrim from core version " + std::to_string(have) + " to " + std::to_string(version);
+        return res;
     }
     // schema.sql indexes with gin_trgm_ops (pg_trgm, in public as nas-corpus keeps it).
     if (!db.Query("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'", {}, &r, &error)) return fail(error);
@@ -563,6 +583,18 @@ CorpusAddResult CorpusAdd(const CorpusAddOptions& opt) {
     // The file: name, bytes' hash.
     const std::wstring path = opt.plugin;
     const std::string fileName = platform::ToUtf8(std::filesystem::path(path).filename().wstring());
+    // macOS junk ("._Name.esp": a resource fork AppleDouble file, not a plugin): nothing is read or written.
+    if (fileName.rfind("._", 0) == 0) {
+        Value v = Value::Map();
+        res.skipped = "macos_resource_fork";
+        v.Set("skipped", Value::Str(res.skipped));
+        v.Set("file", Value::Str(PgText(fileName)));
+        v.Set("decoded", Value::Bool(false));
+        v.Set("ms", Value::Int(static_cast<int64_t>(
+                        std::llround(std::chrono::duration<double, std::milli>(Clock::now() - t0).count()))));
+        WriteJson(v, &res.json);
+        return res;
+    }
     std::string sha;
     int64_t size = 0;
     {
@@ -630,8 +662,8 @@ CorpusAddResult CorpusAdd(const CorpusAddOptions& opt) {
     // 2. Its arch_out row, and the archive's language.
     int64_t archOut = 0;
     std::string archLang, archRel, archNote;
-    Param archMtime = Param::Null();
-    const std::string selArch = "SELECT o.id, o.rel_path, o.filename, o.mtime, a.lang FROM public.arch_out o "
+    Param archMtime = Param::Null(), archCrc = Param::Null();
+    const std::string selArch = "SELECT o.id, o.rel_path, o.filename, o.mtime, a.lang, o.crc FROM public.arch_out o "
                                 "JOIN public.archives a ON a.id = o.fk_arch ";
     if (opt.hasArchOut) {
         if (!db.Query(selArch + "WHERE o.id = $1", {Param::Int(opt.archOutId)}, &r, &error)) return fail(error);
@@ -696,6 +728,7 @@ CorpusAddResult CorpusAdd(const CorpusAddOptions& opt) {
         archRel = r.Null(0, 1) ? std::string() : r.Text(0, 1);
         if (!r.Null(0, 3)) archMtime = Param(r.Text(0, 3));
         archLang = r.Null(0, 4) ? std::string() : Lower(r.Text(0, 4));
+        if (!r.Null(0, 5)) archCrc = Param(r.Text(0, 5));
         if (opt.hasArchOut && Lower(r.Text(0, 2)) != Lower(fileName))
             res.warnings.push_back("arch_out " + std::to_string(archOut) + " is named " + r.Text(0, 2) + ", the file " + fileName);
     } else {
@@ -716,31 +749,38 @@ CorpusAddResult CorpusAdd(const CorpusAddOptions& opt) {
             return fail(error.empty() ? "the path row vanished" : error);
         pathId = r.Int(0, 0);
         const std::string option = InstallerFolder(archRel);
-        if (!db.Query("INSERT INTO skyrim.file_content AS fc (arch_out_id, content_id, data_path_id, option, size_bytes, mtime) "
-                      "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (arch_out_id) DO UPDATE SET content_id = EXCLUDED.content_id, "
+        // The file was hashed just now, so a row whose crc or size no longer matches arch_out (nas-corpus keeps an
+        // arch_out id when an archive is replaced under its name) is linked again to what the bytes are now.
+        if (!db.Query("INSERT INTO skyrim.file_content AS fc (arch_out_id, content_id, data_path_id, option, size_bytes, mtime, crc) "
+                      "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (arch_out_id) DO UPDATE SET content_id = EXCLUDED.content_id, "
                       "data_path_id = EXCLUDED.data_path_id, option = EXCLUDED.option, size_bytes = EXCLUDED.size_bytes, "
-                      "mtime = EXCLUDED.mtime, hashed_at = now() "
-                      "WHERE (fc.content_id, fc.data_path_id, fc.option, fc.size_bytes, fc.mtime) IS DISTINCT FROM "
-                      "(EXCLUDED.content_id, EXCLUDED.data_path_id, EXCLUDED.option, EXCLUDED.size_bytes, EXCLUDED.mtime) "
+                      "mtime = EXCLUDED.mtime, crc = EXCLUDED.crc, hashed_at = now() "
+                      "WHERE (fc.content_id, fc.data_path_id, fc.option, fc.size_bytes, fc.mtime, fc.crc) IS DISTINCT FROM "
+                      "(EXCLUDED.content_id, EXCLUDED.data_path_id, EXCLUDED.option, EXCLUDED.size_bytes, EXCLUDED.mtime, EXCLUDED.crc) "
                       "RETURNING (xmax = 0)",
                       {Param::Int(archOut), Param::Int(contentId), Param::Int(pathId), option.empty() ? Param::Null() : Param(option),
-                       Param::Int(size), archMtime},
+                       Param::Int(size), archMtime, archCrc},
                       &r, &error))
             return fail(error);
         fileContent = r.Rows() == 0 ? "unchanged" : r.Text(0, 0) == "t" ? "inserted" : "updated";
     }
 
-    // 3. The extractor, and whether this content and name are decoded by it.
+    // 3. The extractor (what decides the decoded rows: the decoder's version and the data files), and whether this
+    // content and name are decoded by it. Which skqe build first used a version is kept in its description.
     int64_t extractorId = 0;
+    std::string patternsText;
+    const std::string extractorVersion = CorpusExtractorVersion(opt.patterns, opt.decoderVersionForTest, &patternsText, &error);
+    if (extractorVersion.empty()) return fail(error);
     const char* findExtractor = "SELECT extractor_id FROM skyrim.extractor WHERE name = $1 AND version = $2";
-    if (!db.Query(findExtractor, {kExtractor, opt.extractorVersion}, &r, &error)) return fail(error);
+    if (!db.Query(findExtractor, {kExtractor, extractorVersion}, &r, &error)) return fail(error);
     if (r.Rows() == 0) {
         if (!db.Query("INSERT INTO skyrim.extractor (name, version, applies_to, writes, description) VALUES ($1, $2, "
                       "'{plugin}', '{plugin_name,plugin,plugin_master,plugin_problem,plugin_string,form,form_ref,ref_field,"
-                      "asset_ref,path,text,text_use}', 'skqe corpus add: one plugin decoded by skqe''s corpus engine') "
-                      "ON CONFLICT (name, version) DO NOTHING",
-                      {kExtractor, opt.extractorVersion}, nullptr, &error) ||
-            !db.Query(findExtractor, {kExtractor, opt.extractorVersion}, &r, &error) || r.Rows() == 0)
+                      "asset_ref,path,text,text_use}', 'skqe corpus add: one plugin decoded by skqe''s corpus engine; first "
+                      "used by skqe ' || $3) ON CONFLICT (name, version) DO NOTHING",
+                      {kExtractor, extractorVersion, opt.skqeBuild.empty() ? std::string("(unknown build)") : opt.skqeBuild},
+                      nullptr, &error) ||
+            !db.Query(findExtractor, {kExtractor, extractorVersion}, &r, &error) || r.Rows() == 0)
             return fail(error.empty() ? "the extractor row vanished" : error);
     }
     extractorId = r.Int(0, 0);
@@ -766,6 +806,8 @@ CorpusAddResult CorpusAdd(const CorpusAddOptions& opt) {
         v.Set("file_content", Value::Str(fileContent));
         if (!status.empty()) v.Set("decode_status", Value::Str(status));
         v.Set("counts", counts);
+        v.Set("extractor", Value::Str(extractorVersion));
+        if (!opt.skqeBuild.empty()) v.Set("skqe", Value::Str(opt.skqeBuild));
         if (!archNote.empty()) v.Set("note", Value::Str(archNote));
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         v.Set("ms", Value::Int(static_cast<int64_t>(std::llround(ms))));
@@ -815,19 +857,11 @@ CorpusAddResult CorpusAdd(const CorpusAddOptions& opt) {
         }
     }
 
-    // The catalog and the decoder.
+    // The catalog (read with the extractor version above) and the decoder.
     PatternCatalog catalog;
     {
-        std::string text;
-        if (opt.patterns.empty()) {
-            if (!ReadDataFile(L"patterns.json", &text)) return fail("cannot find patterns.json (in SKQE_DATA, next to the exe, or built in)");
-        } else {
-            std::vector<uint8_t> b;
-            if (!platform::ReadWholeFile(opt.patterns, &b)) return fail("cannot read " + platform::ToUtf8(opt.patterns));
-            text.assign(b.begin(), b.end());
-        }
         std::string perr;
-        if (!catalog.Load(text, &perr)) return fail("patterns: " + perr);
+        if (!catalog.Load(patternsText, &perr)) return fail("patterns: " + perr);
     }
     Schema schema;
     CorpusSchema(catalog, &schema);

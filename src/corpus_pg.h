@@ -26,7 +26,8 @@ struct CorpusAddOptions {
     std::string shareRoot = "/volume1/Games";   // the share public.paths.path is relative to
     std::string conninfo;                       // as CorpusPgConninfo resolved it
     std::wstring patterns;                      // the catalog; empty = data files (src/data_files.h)
-    std::string extractorVersion;               // skyrim.extractor.version: skqe's version + commit
+    std::string skqeBuild;                      // skqe's version + commit: information only (extractor description, JSON)
+    int decoderVersionForTest = 0;              // TEST ONLY: > 0 replaces kCorpusDecoderVersion
     // TEST ONLY: called on the connection's thread once the content's advisory lock is held, before anything is
     // checked or decoded (two parallel adds of one file).
     std::function<void()> afterLockForTest;
@@ -41,6 +42,7 @@ struct CorpusAddResult {
     int64_t contentId = 0, pluginId = 0, archOutId = 0;  // 0 = none
     bool decoded = false;
     std::string decodeStatus;  // plugin.decode_status
+    std::string skipped;       // why nothing was done ("macos_resource_fork"), empty otherwise
 };
 
 CorpusAddResult CorpusAdd(const CorpusAddOptions& opt);
@@ -58,6 +60,13 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo);
 // (NULL as "\N") in *rows when given. Several statements are allowed when no rows are wanted.
 bool CorpusPgQuery(const std::string& conninfo, const std::string& sql, std::vector<std::vector<std::string>>* rows,
                    std::string* error);
+
+// skyrim.extractor.version of corpus add: "decoder <kCorpusDecoderVersion>; catalog <12 hex>", the hex the start of
+// the SHA-256 of the data files that decide the decoded rows (patterns.json, localized_fields.csv,
+// bethesda_plugins.txt; patterns.json from `patterns` when given). A commit that changes none of them keeps the
+// version, so nothing is decoded again. `decoder` > 0 replaces kCorpusDecoderVersion (tests). *patternsText gets the
+// catalog's text. Empty with *error when a file is missing.
+std::string CorpusExtractorVersion(const std::wstring& patterns, int decoder, std::string* patternsText, std::string* error);
 
 // The schema text pg-schema runs (data/corpus_pg_schema.sql) and the core version it declares; empty when not found.
 std::string CorpusPgSchemaText(int* coreVersion);

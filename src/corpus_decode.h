@@ -18,6 +18,13 @@
 
 namespace skqe {
 
+// The version of what DecodeCorpusPlugin and corpus add make of a plugin (part of skyrim.extractor.version, with a
+// hash of the data files, see CorpusExtractorVersion). BUMP IT whenever the decoded rows change for the same input
+// files and data files: a decoder fix, a new or changed table or column, a changed problem code or text rule. Every
+// plugin is then decoded again by the next corpus add of its file. Changes that leave the rows as they were (speed,
+// messages, refactoring) must not bump it.
+constexpr int kCorpusDecoderVersion = 1;
+
 struct CorpusDecodeInput {
     std::wstring path;                // the plugin file (string tables are looked for beside it, as skqe does)
     int ownerNo = 0;                  // this plugin's own owner number (> 0)

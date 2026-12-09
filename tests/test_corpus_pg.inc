@@ -98,7 +98,18 @@ inline void Run(const std::wstring& patterns) {
         CHECK(b.exitCode == 0 && b.message.find("up to date") != std::string::npos);
         int version = 0;
         const std::string text = CorpusPgSchemaText(&version);
-        CHECK(version == 3 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "3");
+        CHECK(version == 4 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "4");
+        // A core 3 database (no file_content.crc) is upgraded to 4; a newer one is refused.
+        CHECK(CorpusPgQuery(db.conninfo, "ALTER TABLE skyrim.file_content DROP COLUMN crc; UPDATE skyrim.schema_version SET version = 3",
+                            nullptr, &err));
+        const CorpusPgSchemaResult up = CorpusPgSchema(db.conninfo);
+        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 4") == 0);
+        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "4");
+        CHECK(db.One("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'skyrim' AND table_name = 'file_content' "
+                     "AND column_name = 'crc'") == "1");
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 5", nullptr, &err));
+        CHECK(CorpusPgSchema(db.conninfo).exitCode != 0);
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 4", nullptr, &err));
         const fs::path docs = "C:/projects/shared-skyrim-assets/docs/corpus-pg/schema.sql";
         std::error_code ec;
         if (tfs::exists(docs, ec)) {
@@ -167,7 +178,7 @@ inline void Run(const std::wstring& patterns) {
         o.conninfo = db.conninfo;
         o.patterns = patterns;
         o.shareRoot = root;
-        o.extractorVersion = "test";
+        o.skqeBuild = "test";
         if (archOut) {
             o.hasArchOut = true;
             o.archOutId = archOut;
@@ -283,7 +294,7 @@ inline void Run(const std::wstring& patterns) {
             o.plugin = (loose / "par" / "Par.esp").wstring();
             o.conninfo = db.conninfo;
             o.patterns = patterns;
-            o.extractorVersion = "test";
+            o.skqeBuild = "test";
             o.afterLockForTest = [&] {
                 ++locked;
                 skqe::platform::SleepMs(400);  // hold the lock while the other call reaches it
@@ -312,8 +323,8 @@ INSERT INTO public.archives (fk_path, name, type, file_name, mtime, size, fk_out
   SELECT (SELECT id FROM public.paths WHERE path = 'mods/archives'), 'ArchA', '7z', 'ArchA.7z', now(), 1, id, 'german' FROM public.paths WHERE path = 'mods/extracted/123';
 INSERT INTO public.archives (fk_path, name, type, file_name, mtime, size, fk_out_path)
   SELECT (SELECT id FROM public.paths WHERE path = 'mods/archives'), 'ArchB', 'zip', 'ArchB.zip', now(), 1, id FROM public.paths WHERE path = 'mods/extracted/124';
-INSERT INTO public.arch_out (fk_arch, rel_path, filename, size, mtime)
-  SELECT id, '00 Core/Data', 'Arch.esp', 1, '2026-01-02 03:04:05+00' FROM public.archives WHERE name = 'ArchA';
+INSERT INTO public.arch_out (fk_arch, rel_path, filename, size, mtime, crc)
+  SELECT id, '00 Core/Data', 'Arch.esp', 1, '2026-01-02 03:04:05+00', 12345 FROM public.archives WHERE name = 'ArchA';
 INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 Core/Data', 'Unrelated.esp', 1 FROM public.archives WHERE name = 'ArchA';
 INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', 'Other.esp', 1 FROM public.archives WHERE name = 'ArchB';
 )SQL", nullptr, &err));
@@ -323,8 +334,8 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', '
         CHECK(r.exitCode == 0 && r.decoded && r.archOutId == want && r.warnings.empty());
         const std::string a = std::to_string(r.archOutId);
         CHECK(db.One("SELECT p.path || '|' || coalesce(fc.option, '-') || '|' || fc.size_bytes || '|' || (fc.mtime = '2026-01-02 03:04:05+00') "
-                     "FROM skyrim.file_content fc JOIN skyrim.path p ON p.path_id = fc.data_path_id WHERE fc.arch_out_id = " + a) ==
-              "Arch.esp|00 Core|" + std::to_string(ar.size()) + "|true");
+                     "|| '|' || fc.crc FROM skyrim.file_content fc JOIN skyrim.path p ON p.path_id = fc.data_path_id WHERE fc.arch_out_id = " + a) ==
+              "Arch.esp|00 Core|" + std::to_string(ar.size()) + "|true|12345");
         CHECK(db.One("SELECT share_path FROM skyrim.file_location WHERE arch_out_id = " + a) == "mods/extracted/123/ArchA/00 Core/Data/Arch.esp");
         CHECK(db.One("SELECT t.language FROM skyrim.text_use u JOIN skyrim.text t USING (text_id) WHERE u.plugin_id = " +
                      std::to_string(r.pluginId)) == "german");
@@ -343,6 +354,63 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', '
         // A wrong --arch-out: stored anyway, said so.
         const CorpusAddResult wrong = add(file, "/nowhere", 999999);
         CHECK(wrong.exitCode == 0 && wrong.archOutId == 0 && !wrong.warnings.empty());
+        // The archive is replaced under its name: nas-corpus keeps the arch_out id, with a new crc and size. The file
+        // is hashed and its file_content row linked to the new content; the old content stays.
+        Bytes ar2 = Header({}).add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("ArchSword2")))));
+        Put(file, ar2.b);
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE public.arch_out SET crc = 67890, size = " + std::to_string(ar2.size()) + " WHERE id = " + a,
+                            nullptr, &err));
+        const CorpusAddResult replaced = add(file, root);
+        CHECK(replaced.exitCode == 0 && replaced.decoded && replaced.archOutId == want && replaced.contentId != r.contentId);
+        CHECK(json(replaced).Find("file_content") && json(replaced).Find("file_content")->AsString() == "updated");
+        CHECK(db.One("SELECT content_id || '|' || crc || '|' || size_bytes FROM skyrim.file_content WHERE arch_out_id = " + a) ==
+              std::to_string(replaced.contentId) + "|67890|" + std::to_string(ar2.size()));
+        CHECK(db.N("SELECT count(*) FROM skyrim.content WHERE content_id = " + std::to_string(r.contentId)) == 1);
+        CHECK(db.One("SELECT edid FROM skyrim.form WHERE plugin_id = " + std::to_string(replaced.pluginId)) == "ArchSword2");
+    }
+
+    // 6b. macOS junk: "._" files are skipped, nothing written.
+    {
+        Put(loose / "mac" / "._Small.esp", small.b);
+        const std::string before = Snapshot(db);
+        const CorpusAddResult r = add(loose / "mac" / "._Small.esp");
+        CHECK(r.exitCode == 0 && r.skipped == "macos_resource_fork" && !r.decoded && r.contentId == 0);
+        CHECK(json(r).Find("skipped") && json(r).Find("skipped")->AsString() == "macos_resource_fork");
+        CHECK(Snapshot(db) == before);
+    }
+
+    // 6c. The extractor version: "decoder N; catalog <hex>". The same version redoes nothing; a bumped decoder
+    // version decodes again (and replaces the plugin's rows), once.
+    {
+        auto addV = [&](const fs::path& p, int decoder) {
+            CorpusAddOptions o;
+            o.plugin = p.wstring();
+            o.conninfo = db.conninfo;
+            o.patterns = patterns;
+            o.skqeBuild = "test";
+            o.decoderVersionForTest = decoder;
+            return CorpusAdd(o);
+        };
+        std::string ignored, pt;
+        const std::string v1 = CorpusExtractorVersion(patterns, 0, &pt, &ignored);
+        CHECK(v1.size() == std::string("decoder 1; catalog 0123456789ab").size() && v1.rfind("decoder 1; catalog ", 0) == 0);
+        CHECK(db.One("SELECT string_agg(DISTINCT version, ',') FROM skyrim.extractor") == v1);
+        CHECK(db.One("SELECT description FROM skyrim.extractor").find("first used by skqe test") != std::string::npos);
+        const fs::path f = loose / "Small.esp";
+        const std::string before = Snapshot(db);
+        CHECK(!addV(f, 0).decoded && Snapshot(db) == before);
+        const CorpusAddResult bumped = addV(f, 2);
+        CHECK(bumped.exitCode == 0 && bumped.decoded && bumped.contentId == s1.contentId && bumped.pluginId != s1.pluginId);
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE plugin_id = " + std::to_string(s1.pluginId)) == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(s1.pluginId)) == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(bumped.pluginId)) == 3);
+        CHECK(db.N("SELECT count(*) FROM skyrim.extraction e JOIN skyrim.extractor x USING (extractor_id) WHERE e.content_id = " +
+                   std::to_string(s1.contentId) + " AND x.version = '" + v1.substr(0, 8) + "2" + v1.substr(9) + "'") == 1);
+        // The content's other name went with the old version; its own add decodes it again.
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE content_id = " + std::to_string(s1.contentId)) == 1);
+        CHECK(addV(loose / "other" / "Renamed.esp", 2).decoded);
+        const std::string after = Snapshot(db);
+        CHECK(!addV(f, 2).decoded && !addV(loose / "other" / "Renamed.esp", 2).decoded && Snapshot(db) == after);
     }
 
     // 7. No match under the share root: stored without a file_content row.

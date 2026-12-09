@@ -151,7 +151,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
         o.shareRoot = shareRoot;
         o.conninfo = conninfo;
         o.patterns = patterns;
-        o.extractorVersion = std::string(SKQE_VERSION) + "+" + SKQE_GIT_COMMIT;
+        o.skqeBuild = std::string(SKQE_VERSION) + "+" + SKQE_GIT_COMMIT;
         const CorpusAddResult r = CorpusAdd(o);
         for (const auto& w : r.warnings) fprintf(stderr, "corpus add: %s\n", w.c_str());
         if (r.exitCode) {
@@ -329,12 +329,15 @@ skqe corpus pg-schema [--db <conninfo>]
 skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]
   Stores one plugin: its content (SHA-256) in skyrim.content, its
   public.arch_out row (--arch-out, else found by its path under
-  --share-root) as skyrim.file_content, and, unless this skqe has already
-  decoded these bytes under this file name, everything the corpus engine
+  --share-root) as skyrim.file_content (linked again when the bytes at that
+  arch_out id changed), and, unless the same decoder version and data files
+  (skyrim.extractor.version "decoder N; catalog <hash>") already decoded
+  these bytes under this file name, everything the corpus engine
   reads from it in one transaction: plugin, plugin_master, plugin_problem,
   plugin_string, form, form_ref, asset_ref, text and text_use (and the
   dictionaries plugin_name, path, ref_field), then skyrim.extraction.
-  Idempotent: a second run changes nothing. Prints one line of JSON:
+  Idempotent: a second run changes nothing. A macOS "._" file is skipped
+  ("skipped":"macos_resource_fork", nothing written). Prints one line of JSON:
   content_id, plugin_id, arch_out_id (null when no row was found: the
   content and plugin are still stored), decoded (false = already there),
   decode_status, counts per table, ms, peak_mb.

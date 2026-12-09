@@ -115,7 +115,10 @@ CREATE TABLE skyrim.file_content (
     option      text,                             -- the installer folder it sits under, if any
     hashed_at   timestamptz NOT NULL DEFAULT now(),
     size_bytes  bigint NOT NULL,                  -- the size hashed; differs from arch_out.size if the file changed
-    mtime       timestamptz                       -- arch_out.mtime when hashed (a later change means re-hash)
+    mtime       timestamptz,                      -- arch_out.mtime when hashed (a later change means re-hash)
+    crc         integer                           -- arch_out.crc when hashed: nas-corpus keeps an arch_out id when an
+                                                  -- archive is replaced under its name, so a changed crc or size
+                                                  -- means the bytes changed (corpus add hashes and links it again)
 );
 CREATE INDEX ON skyrim.file_content (content_id);
 CREATE INDEX ON skyrim.file_content (data_path_id);
@@ -466,4 +469,4 @@ CREATE VIEW skyrim.content_holder AS
     FROM skyrim.bsa_file bf JOIN skyrim.file_content fc ON fc.content_id = bf.bsa_id
     WHERE bf.content_id IS NOT NULL;
 
-INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 3, 'draft 3, 2026-12-09: schema skyrim in database corpus');
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 4, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc');
