@@ -323,8 +323,11 @@ PostgreSQL (the NAS corpus database, schema skyrim; builds with SKQE_PG only):
 
 skqe corpus pg-schema [--db <conninfo>]
   Creates schema skyrim from the schema.sql built into skqe
-  (corpus_pg_schema.sql), or says it is up to date. Needs pg_trgm (created
-  in public when the role may). Never changes a newer schema.
+  (corpus_pg_schema.sql), or upgrades it in place, or says it is up to date;
+  then creates skqe's per-type tables (t_<type>..., from the catalog: about
+  690) or adds what a newer catalog has (component rec), and fills the data
+  dictionary (st_tables, st_columns). Needs pg_trgm (created in public when
+  the role may). Never changes a newer schema, never rewrites a table.
 
 skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]
   Stores one plugin: its content (SHA-256) in skyrim.content, its
@@ -334,8 +337,9 @@ skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [-
   (skyrim.extractor.version "decoder N; catalog <hash>") already decoded
   these bytes under this file name, everything the corpus engine
   reads from it in one transaction: plugin, plugin_master, plugin_problem,
-  plugin_string, form, form_ref, asset_ref, text and text_use (and the
-  dictionaries plugin_name, path, ref_field), then skyrim.extraction.
+  form, form_ref, asset_ref, the per-type tables, text and text_use (and
+  the dictionaries plugin_name, path, ref_field); a localized plugin's string
+  files are contents of their own (string_table, string_entry).
   Idempotent: a second run changes nothing. A macOS "._" file is skipped
   ("skipped":"macos_resource_fork", nothing written). Prints one line of JSON:
   content_id, plugin_id, arch_out_id (null when no row was found: the
