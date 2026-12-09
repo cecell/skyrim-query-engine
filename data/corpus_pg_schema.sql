@@ -95,15 +95,18 @@ CREATE INDEX ON skyrim.content (kind);
 -- mesh texture slots. The paths of files on disk stay in public.arch_out (rel_path, filename).
 CREATE TABLE skyrim.path (
     path_id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    path        text NOT NULL UNIQUE,             -- as found, '\' separated as the game writes them
+    path        text NOT NULL,                    -- as found, '\' separated as the game writes them; unique by md5
     key         text NOT NULL,                    -- lower case, '\' separated: what the game compares
     dir         text NOT NULL,
     name        text NOT NULL,
     ext         text NOT NULL                     -- without the dot, '' when none
 );
-CREATE INDEX ON skyrim.path (key);
-CREATE INDEX ON skyrim.path (name);
-CREATE INDEX ON skyrim.path (ext);
+-- Uniqueness and equality lookups go through md5 / hash indexes: a btree entry holds at most about 2,700 bytes, and
+-- a damaged plugin can name a longer path. Look a path up with md5(path) = md5($1) AND path = $1.
+CREATE UNIQUE INDEX path_path_md5 ON skyrim.path (md5(path));
+CREATE INDEX path_key_hash ON skyrim.path USING hash (key);
+CREATE INDEX path_name_hash ON skyrim.path USING hash (name);
+CREATE INDEX path_ext_hash ON skyrim.path USING hash (ext);
 CREATE INDEX path_key_trgm ON skyrim.path USING gin (key gin_trgm_ops);
 
 -- The content of a file extracted from an archive (public.arch_out), and where the game would see it.
@@ -243,7 +246,8 @@ CREATE TABLE skyrim.plugin_name (
     name_id     integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name        text NOT NULL                     -- as first seen: 'Skyrim.esm'
 );
-CREATE UNIQUE INDEX plugin_name_lower ON skyrim.plugin_name (lower(name));
+-- By md5 for the same reason as skyrim.path: look a name up with md5(lower(name)) = md5(lower($1)).
+CREATE UNIQUE INDEX plugin_name_lower_md5 ON skyrim.plugin_name (md5(lower(name)));
 
 CREATE TABLE skyrim.plugin (
     plugin_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -259,6 +263,8 @@ CREATE TABLE skyrim.plugin (
     author text, description text,
     intv integer, incc integer, onam_count integer,
     decode_status text,                           -- 'ok', 'damaged', 'unreadable'; findings in skyrim.plugin_problem
+    decoder_version text,                         -- what decoded it: skyrim.extractor.version of 'skqe-plugin'
+                                                  -- ('decoder 1; catalog ...'); another version decodes it again
     UNIQUE (content_id, name_id)
 );
 CREATE INDEX ON skyrim.plugin (name_id);
@@ -282,15 +288,8 @@ CREATE TABLE skyrim.plugin_problem (               -- what skqe found wrong in t
 CREATE INDEX ON skyrim.plugin_problem (plugin_id);
 CREATE INDEX ON skyrim.plugin_problem (code);
 
--- Text of localized plugins (their STRINGS / DLSTRINGS / ILSTRINGS, one set per language).
-CREATE TABLE skyrim.plugin_string (
-    plugin_id   bigint NOT NULL REFERENCES skyrim.plugin ON DELETE CASCADE,
-    language    text NOT NULL,                    -- 'english', 'polish', ...
-    kind        char(1) NOT NULL CHECK (kind IN ('S', 'D', 'I')),
-    id          bigint NOT NULL,
-    text        text NOT NULL,
-    PRIMARY KEY (plugin_id, language, kind, id)
-);
+-- (The text of localized plugins is in skyrim.string_table / string_entry, after skyrim.text: string files are
+-- contents of their own, since translations ship new string files beside the same plugin bytes.)
 
 ------------------------------------------------------------------------------------------------------------------
 -- Records. A form is named without a load order: form_key = owner name_id * 2^24 + object id
@@ -302,7 +301,7 @@ CREATE TABLE skyrim.plugin_string (
 CREATE TABLE skyrim.form (
     plugin_id   bigint NOT NULL,
     form_key    bigint NOT NULL,
-    copy_no     smallint NOT NULL DEFAULT 0,      -- 1, 2... for further records of the same FormID in one file
+    copy_no     integer NOT NULL DEFAULT 0,       -- 1, 2... for further records of the same FormID in one file
     stored_formid bigint NOT NULL,                -- as in the file (master index + object id)
     type        char(4) NOT NULL,
     flags       bigint NOT NULL,
@@ -384,11 +383,12 @@ CREATE TABLE skyrim.text (
     ts_config   regconfig NOT NULL,               -- copied from text_language when the row is made
     body        text NOT NULL,
     body_md5    uuid NOT NULL,                    -- md5(body)::uuid: a compact unique key for long texts
-    tsv         tsvector GENERATED ALWAYS AS (to_tsvector(ts_config, body)) STORED,
+    -- full text for bodies up to 200,000 bytes (a tsvector holds at most 1 MB); longer ones only by body / md5
+    tsv         tsvector GENERATED ALWAYS AS (CASE WHEN octet_length(body) <= 200000 THEN to_tsvector(ts_config, body) END) STORED,
     UNIQUE (language, body_md5)
 );
 CREATE INDEX text_tsv ON skyrim.text USING gin (tsv);
-CREATE INDEX text_body_trgm ON skyrim.text USING gin (body gin_trgm_ops);
+CREATE INDEX text_body_trgm ON skyrim.text USING gin (body gin_trgm_ops) WHERE octet_length(body) <= 200000;
 
 -- Where a text appears: a field of a record (field_id, index within the field), or a string-table entry.
 CREATE TABLE skyrim.text_use (
@@ -397,7 +397,8 @@ CREATE TABLE skyrim.text_use (
     form_key    bigint NOT NULL,                  -- the record (for a string-table entry: the record that uses it)
     field_id    integer NOT NULL REFERENCES skyrim.ref_field,  -- 'WEAP.FULL', 'BOOK.DESC', 'INFO.NAM1', ...
     idx         integer NOT NULL DEFAULT 0,       -- the n-th occurrence of that field in the record
-    from_strings char(1)                          -- 'S'/'D'/'I' when it came from a string table, NULL when inline
+    from_strings char(1),                         -- 'S'/'D'/'I' when it came from a string table, NULL when inline
+    strings_content_id bigint                     -- that string file (skyrim.string_table.content_id)
 ) PARTITION BY HASH (plugin_id);
 
 DO $$
@@ -411,6 +412,27 @@ END $$;
 CREATE INDEX ON skyrim.text_use (text_id);
 CREATE INDEX ON skyrim.text_use (plugin_id, form_key);
 CREATE INDEX ON skyrim.text_use (form_key, field_id);
+
+-- A localized plugin's string file (STRINGS / DLSTRINGS / ILSTRINGS): a content of kind 'strings' of its own, found
+-- beside a plugin (loose in Strings\, or in its BSAs) and named <plugin>_<language>.<kind>. Its entries are stored
+-- once per content however many plugins and archives use it; text_use.strings_content_id says which file a
+-- localized plugin's text came from.
+CREATE TABLE skyrim.string_table (
+    content_id  bigint NOT NULL REFERENCES skyrim.content,
+    name_id     integer NOT NULL REFERENCES skyrim.plugin_name,  -- the plugin it was found for
+    language    text NOT NULL,                    -- from the file name: 'english', 'polish', ...
+    kind        char(1) NOT NULL CHECK (kind IN ('S', 'D', 'I')),
+    PRIMARY KEY (content_id, name_id, language)
+);
+CREATE INDEX ON skyrim.string_table (name_id);
+
+CREATE TABLE skyrim.string_entry (
+    content_id  bigint NOT NULL REFERENCES skyrim.content,
+    id          bigint NOT NULL,                  -- the string ID
+    text_id     bigint NOT NULL REFERENCES skyrim.text,
+    PRIMARY KEY (content_id, id)
+);
+CREATE INDEX ON skyrim.string_entry (text_id);
 
 ------------------------------------------------------------------------------------------------------------------
 -- Nexus facts that public.nexus_dl does not hold (it maps an archive name to mod id, file id, version).
@@ -469,4 +491,4 @@ CREATE VIEW skyrim.content_holder AS
     FROM skyrim.bsa_file bf JOIN skyrim.file_content fc ON fc.content_id = bf.bsa_id
     WHERE bf.content_id IS NOT NULL;
 
-INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 4, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc');
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 5, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes');

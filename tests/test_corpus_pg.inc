@@ -7,6 +7,7 @@
 // plugin, the same bytes twice (decoded once), the same bytes under two names, two parallel adds of one file, an
 // arch_out match by path (and by --arch-out), no arch_out match; forms and keys equal the SQLite corpus engine's.
 // Included by tests/test_skqe.cpp after the Bytes builders.
+#include <functional>
 #include <thread>
 
 #include "corpus.h"
@@ -46,7 +47,7 @@ struct Db {
 inline std::string Snapshot(const Db& db) {
     std::string out;
     for (const char* t : {"content", "file_content", "path", "plugin_name", "plugin", "plugin_master", "plugin_problem",
-                          "plugin_string", "form", "form_ref", "asset_ref", "ref_field", "text", "text_use", "extractor",
+                          "string_table", "string_entry", "form", "form_ref", "asset_ref", "ref_field", "text", "text_use", "extractor",
                           "extraction", "run", "text_language"})
         out += std::string(t) + "=" + db.One(std::string("SELECT count(*) FROM skyrim.") + t) + " ";
     out += "maxrun=" + db.One("SELECT coalesce(max(run_id), 0) FROM skyrim.run") +
@@ -98,18 +99,25 @@ inline void Run(const std::wstring& patterns) {
         CHECK(b.exitCode == 0 && b.message.find("up to date") != std::string::npos);
         int version = 0;
         const std::string text = CorpusPgSchemaText(&version);
-        CHECK(version == 4 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "4");
+        CHECK(version == 5 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "5");
+        // What a fresh schema is: every column (with its type and generation) and every index of schema skyrim.
+        const std::string shape =
+            "SELECT (SELECT string_agg(table_name || '.' || column_name || ' ' || data_type || ' ' || coalesce(generation_expression, ''), "
+            "'; ' ORDER BY table_name, column_name) FROM information_schema.columns WHERE table_schema = 'skyrim') || ' | ' || "
+            "(SELECT string_agg(indexdef, '; ' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'skyrim')";
+        const std::string fresh = db.One(shape);
         // A core 3 database (no file_content.crc) is upgraded to 4; a newer one is refused.
         CHECK(CorpusPgQuery(db.conninfo, "ALTER TABLE skyrim.file_content DROP COLUMN crc; UPDATE skyrim.schema_version SET version = 3",
                             nullptr, &err));
         const CorpusPgSchemaResult up = CorpusPgSchema(db.conninfo);
-        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 4") == 0);
-        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "4");
+        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 5") == 0);
+        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "5");
+        CHECK(db.One(shape) == fresh);  // the upgrade steps end where schema.sql does
         CHECK(db.One("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'skyrim' AND table_name = 'file_content' "
                      "AND column_name = 'crc'") == "1");
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 5", nullptr, &err));
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 6", nullptr, &err));
         CHECK(CorpusPgSchema(db.conninfo).exitCode != 0);
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 4", nullptr, &err));
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 5", nullptr, &err));
         const fs::path docs = "C:/projects/shared-skyrim-assets/docs/corpus-pg/schema.sql";
         std::error_code ec;
         if (tfs::exists(docs, ec)) {
@@ -148,12 +156,14 @@ inline void Run(const std::wstring& patterns) {
     Put(loose / "other" / "Renamed.esp", small.b);
 
     // A localized plugin with English and German tables.
+    std::vector<uint8_t> locBytes;
     {
         Bytes hedr;
         hedr.f32(1.71f).u32(1).u32(0x801);
         Bytes loc = Rec("TES4", 0, Sub("HEDR", hedr), 0x80);
         loc.add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("LocSword")).add(Sub("FULL", Bytes().u32(1))).add(Sub("DESC", Bytes().u32(2))))));
         Put(loose / "loc" / "Loc.esp", loc.b);
+        locBytes = loc.b;
         Put(loose / "loc" / "Strings" / "Loc_english.STRINGS", WriteStringFile(0, {{1, "Iron Sword"}}));
         Put(loose / "loc" / "Strings" / "Loc_english.DLSTRINGS", WriteStringFile(1, {{2, "A sword."}}));
         Put(loose / "loc" / "Strings" / "Loc_german.STRINGS", WriteStringFile(0, {{1, "Eisenschwert"}}));
@@ -224,7 +234,8 @@ inline void Run(const std::wstring& patterns) {
                  "JOIN skyrim.text t USING (text_id) JOIN skyrim.ref_field r USING (field_id) WHERE u.plugin_id = " + pid1) ==
           "english:Test Dagger:WEAP.FULL:0:-");
     CHECK(db.One("SELECT count(*) FROM skyrim.text WHERE tsv @@ to_tsquery('english', 'dagger')") == "1");
-    CHECK(db.One("SELECT status FROM skyrim.extraction") == "ok" && db.N("SELECT count(*) FROM skyrim.plugin_problem") == 0);
+    CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + pid1).rfind("decoder 1; catalog ", 0) == 0);
+    CHECK(db.N("SELECT count(*) FROM skyrim.plugin_problem") == 0 && db.N("SELECT count(*) FROM skyrim.extraction") == 0);
     CHECK(db.One("SELECT status FROM skyrim.run WHERE run_id = (SELECT max(run_id) FROM skyrim.run)") == "ok");
     {
         const std::string before = Snapshot(db);
@@ -239,7 +250,6 @@ inline void Run(const std::wstring& patterns) {
         const CorpusAddResult r = add(loose / "other" / "Renamed.esp");
         CHECK(r.exitCode == 0 && r.decoded && r.contentId == s1.contentId && r.pluginId != s1.pluginId);
         CHECK(db.N("SELECT count(*) FROM skyrim.content") == 1 && db.N("SELECT count(*) FROM skyrim.plugin") == 2);
-        CHECK(db.N("SELECT count(*) FROM skyrim.extraction") == 1);
         CHECK(db.One("SELECT string_agg(n.name, ',' ORDER BY n.name) FROM skyrim.form f JOIN skyrim.plugin_name n ON n.name_id = f.form_key >> 24 "
                      "WHERE f.plugin_id = " + std::to_string(r.pluginId) + " AND f.is_new") == "Renamed.esp,Renamed.esp");
         const std::string before = Snapshot(db);
@@ -252,14 +262,29 @@ inline void Run(const std::wstring& patterns) {
         const CorpusAddResult r = add(loose / "loc" / "Loc.esp");
         CHECK(r.exitCode == 0 && r.decoded && r.decodeStatus == "ok");
         const std::string p = std::to_string(r.pluginId);
-        CHECK(db.One("SELECT string_agg(language || kind || id || '=' || text, ',' ORDER BY language, kind, id) FROM skyrim.plugin_string "
-                     "WHERE plugin_id = " + p) == "englishD2=A sword.,englishS1=Iron Sword,germanS1=Eisenschwert");
+        CHECK(db.One("SELECT string_agg(s.language || s.kind || e.id || '=' || t.body, ',' ORDER BY s.language, s.kind, e.id) "
+                     "FROM skyrim.string_table s JOIN skyrim.string_entry e USING (content_id) JOIN skyrim.text t USING (text_id) "
+                     "JOIN skyrim.plugin_name n USING (name_id) WHERE n.name = 'Loc.esp'") == "englishD2=A sword.,englishS1=Iron Sword,germanS1=Eisenschwert");
+        CHECK(db.N("SELECT count(*) FROM skyrim.content WHERE kind = 'strings'") == 3);
+        CHECK(db.N("SELECT count(DISTINCT strings_content_id) FROM skyrim.text_use WHERE plugin_id = " + p) == 3);
+        CHECK(json(r).Find("strings") && json(r).Find("strings")->Find("files")->AsInt() == 3 &&
+              json(r).Find("strings")->Find("unresolved")->AsInt() == 1);  // german has no DLSTRINGS for ID 2
         CHECK(db.One("SELECT string_agg(t.language || ':' || r.path || ':' || u.from_strings || ':' || t.body, ',' ORDER BY t.language, r.path) "
                      "FROM skyrim.text_use u JOIN skyrim.text t USING (text_id) JOIN skyrim.ref_field r USING (field_id) WHERE u.plugin_id = " + p) ==
               "english:WEAP.DESC:D:A sword.,english:WEAP.FULL:S:Iron Sword,german:WEAP.FULL:S:Eisenschwert");
         CHECK(db.One("SELECT ts_config::text FROM skyrim.text WHERE body = 'Eisenschwert'") == "german");
-        // German has no DLSTRINGS: ID 2 is not found there.
-        CHECK(db.One("SELECT code || ' ' || detail FROM skyrim.plugin_problem WHERE plugin_id = " + p).find("strings_unresolved german") == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin_problem WHERE plugin_id = " + p) == 0);  // missing IDs are not damage
+        // A translation: the same plugin bytes beside a Polish table only. Not decoded again; its table is added and
+        // linked to the plugin; adding it again changes nothing.
+        Put(dir / "translation" / "loc_pl" / "Loc.esp", std::vector<uint8_t>(locBytes.begin(), locBytes.end()));
+        Put(dir / "translation" / "loc_pl" / "Strings" / "Loc_polish.STRINGS", WriteStringFile(0, {{1, "Zelazny miecz"}}));
+        const CorpusAddResult pl = add(dir / "translation" / "loc_pl" / "Loc.esp");
+        CHECK(pl.exitCode == 0 && !pl.decoded && pl.pluginId == r.pluginId);
+        CHECK(json(pl).Find("strings") && json(pl).Find("strings")->Find("linked")->AsInt() == 1 && count(json(pl), "text_use") == 1);
+        CHECK(db.One("SELECT t.body || ':' || u.from_strings FROM skyrim.text_use u JOIN skyrim.text t USING (text_id) WHERE u.plugin_id = " + p +
+                     " AND t.language = 'polish'") == "Zelazny miecz:S");
+        const std::string before = Snapshot(db);
+        CHECK(!add(dir / "translation" / "loc_pl" / "Loc.esp").decoded && !add(loose / "loc" / "Loc.esp").decoded && Snapshot(db) == before);
     }
 
     // 4. Damaged and unreadable.
@@ -272,13 +297,11 @@ inline void Run(const std::wstring& patterns) {
         CHECK(db.One("SELECT to_hex(form_key & 16777215) FROM skyrim.plugin_problem WHERE code = 'record_inflate_failed' AND plugin_id = " + p) == "801");
         CHECK(db.One("SELECT string_agg(copy_no::text || coalesce(edid, '-'), ',' ORDER BY copy_no) FROM skyrim.form WHERE plugin_id = " + p +
                      " AND form_key & 16777215 = 2048") == "0First,1Again");
-        CHECK(db.One("SELECT e.status FROM skyrim.extraction e JOIN skyrim.plugin p USING (content_id) WHERE p.plugin_id = " + p) == "partial");
         const CorpusAddResult u = add(loose / "bad" / "Broken.esp");
         CHECK(u.exitCode == 0 && u.decoded && u.decodeStatus == "unreadable");
         const std::string q = std::to_string(u.pluginId);
         CHECK(db.One("SELECT code FROM skyrim.plugin_problem WHERE plugin_id = " + q) == "unreadable");
         CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + q) == 0);
-        CHECK(db.One("SELECT e.status FROM skyrim.extraction e JOIN skyrim.plugin p USING (content_id) WHERE p.plugin_id = " + q) == "unreadable");
         const std::string before = Snapshot(db);
         CHECK(!add(loose / "bad" / "Broken.esp").decoded && Snapshot(db) == before);
     }
@@ -331,11 +354,18 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', '
         const std::string root = skqe::platform::ToUtf8(share.generic_wstring());
         const int64_t want = db.N("SELECT id FROM public.arch_out WHERE filename = 'Arch.esp'");
         const CorpusAddResult r = add(file, root);
-        CHECK(r.exitCode == 0 && r.decoded && r.archOutId == want && r.warnings.empty());
+        // arch_out says crc 12345 and size 1: the bytes differ, which is said (and the row records the bytes' CRC-32).
+        CHECK(r.exitCode == 0 && r.decoded && r.archOutId == want && r.warnings.size() == 1);
+        CHECK(json(r).Find("crc_mismatch") && json(r).Find("crc_mismatch")->Find("arch_out_crc")->AsInt() == 12345);
+        const std::string crc1 = std::to_string(static_cast<int32_t>(CorpusCrc32(0, ar.b.data(), ar.b.size())));
         const std::string a = std::to_string(r.archOutId);
         CHECK(db.One("SELECT p.path || '|' || coalesce(fc.option, '-') || '|' || fc.size_bytes || '|' || (fc.mtime = '2026-01-02 03:04:05+00') "
                      "|| '|' || fc.crc FROM skyrim.file_content fc JOIN skyrim.path p ON p.path_id = fc.data_path_id WHERE fc.arch_out_id = " + a) ==
-              "Arch.esp|00 Core|" + std::to_string(ar.size()) + "|true|12345");
+              "Arch.esp|00 Core|" + std::to_string(ar.size()) + "|true|" + crc1);
+        // Matching crc and size: nothing said.
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE public.arch_out SET crc = " + crc1 + ", size = " + std::to_string(ar.size()) +
+                                             " WHERE id = " + a, nullptr, &err));
+        CHECK(json(add(file, root)).Find("crc_mismatch") == nullptr);
         CHECK(db.One("SELECT share_path FROM skyrim.file_location WHERE arch_out_id = " + a) == "mods/extracted/123/ArchA/00 Core/Data/Arch.esp");
         CHECK(db.One("SELECT t.language FROM skyrim.text_use u JOIN skyrim.text t USING (text_id) WHERE u.plugin_id = " +
                      std::to_string(r.pluginId)) == "german");
@@ -351,6 +381,27 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', '
         CHECK(db.One("SELECT coalesce(option, '-') FROM skyrim.file_content WHERE arch_out_id = " + std::to_string(other)) == "-");
         const CorpusAddResult byId = add(file, "/nowhere", want);
         CHECK(byId.exitCode == 0 && byId.archOutId == want && !byId.decoded);
+        // A localized plugin with a loose string file in the archive: the string file gets its own file_content row.
+        {
+            Bytes hedr;
+            hedr.f32(1.71f).u32(1).u32(0x801);
+            Bytes al = Rec("TES4", 0, Sub("HEDR", hedr), 0x80);
+            al.add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("ArchLocSword")).add(Sub("FULL", Bytes().u32(7))))));
+            const fs::path dataDir = share / "mods" / "extracted" / "123" / "ArchA" / "00 Core" / "Data";
+            Put(dataDir / "ArchLoc.esp", al.b);
+            Put(dataDir / "Strings" / "ArchLoc_english.STRINGS", WriteStringFile(0, {{7, "Archive sword"}}));
+            CHECK(CorpusPgQuery(db.conninfo, R"SQL(
+INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 Core/Data', 'ArchLoc.esp', 1 FROM public.archives WHERE name = 'ArchA';
+INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 Core/Data/Strings', 'ArchLoc_english.STRINGS', 1 FROM public.archives WHERE name = 'ArchA';
+)SQL", nullptr, &err));
+            const CorpusAddResult al1 = add(dataDir / "ArchLoc.esp", root);
+            CHECK(al1.exitCode == 0 && al1.decoded && al1.archOutId > 0);
+            CHECK(db.One("SELECT p.path || '|' || coalesce(fc.option, '-') || '|' || c.kind FROM skyrim.file_content fc JOIN skyrim.path p ON "
+                         "p.path_id = fc.data_path_id JOIN skyrim.content c USING (content_id) JOIN public.arch_out o ON o.id = fc.arch_out_id "
+                         "WHERE o.filename = 'ArchLoc_english.STRINGS'") == "Strings\\ArchLoc_english.STRINGS|00 Core|strings");
+            CHECK(db.One("SELECT t.body FROM skyrim.text_use u JOIN skyrim.text t USING (text_id) WHERE u.plugin_id = " +
+                         std::to_string(al1.pluginId)) == "Archive sword");
+        }
         // A wrong --arch-out: stored anyway, said so.
         const CorpusAddResult wrong = add(file, "/nowhere", 999999);
         CHECK(wrong.exitCode == 0 && wrong.archOutId == 0 && !wrong.warnings.empty());
@@ -358,13 +409,15 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', '
         // is hashed and its file_content row linked to the new content; the old content stays.
         Bytes ar2 = Header({}).add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("ArchSword2")))));
         Put(file, ar2.b);
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE public.arch_out SET crc = 67890, size = " + std::to_string(ar2.size()) + " WHERE id = " + a,
+        const std::string crc2 = std::to_string(static_cast<int32_t>(CorpusCrc32(0, ar2.b.data(), ar2.b.size())));
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE public.arch_out SET crc = " + crc2 + ", size = " + std::to_string(ar2.size()) + " WHERE id = " + a,
                             nullptr, &err));
         const CorpusAddResult replaced = add(file, root);
         CHECK(replaced.exitCode == 0 && replaced.decoded && replaced.archOutId == want && replaced.contentId != r.contentId);
         CHECK(json(replaced).Find("file_content") && json(replaced).Find("file_content")->AsString() == "updated");
         CHECK(db.One("SELECT content_id || '|' || crc || '|' || size_bytes FROM skyrim.file_content WHERE arch_out_id = " + a) ==
-              std::to_string(replaced.contentId) + "|67890|" + std::to_string(ar2.size()));
+              std::to_string(replaced.contentId) + "|" + crc2 + "|" + std::to_string(ar2.size()));
+        CHECK(json(replaced).Find("crc_mismatch") == nullptr);
         CHECK(db.N("SELECT count(*) FROM skyrim.content WHERE content_id = " + std::to_string(r.contentId)) == 1);
         CHECK(db.One("SELECT edid FROM skyrim.form WHERE plugin_id = " + std::to_string(replaced.pluginId)) == "ArchSword2");
     }
@@ -394,8 +447,8 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', '
         std::string ignored, pt;
         const std::string v1 = CorpusExtractorVersion(patterns, 0, &pt, &ignored);
         CHECK(v1.size() == std::string("decoder 1; catalog 0123456789ab").size() && v1.rfind("decoder 1; catalog ", 0) == 0);
-        CHECK(db.One("SELECT string_agg(DISTINCT version, ',') FROM skyrim.extractor") == v1);
-        CHECK(db.One("SELECT description FROM skyrim.extractor").find("first used by skqe test") != std::string::npos);
+        CHECK(db.One("SELECT string_agg(DISTINCT version, ',') FROM skyrim.extractor WHERE name = 'skqe-plugin'") == v1);
+        CHECK(db.One("SELECT description FROM skyrim.extractor WHERE name = 'skqe-plugin'").find("first used by skqe test") != std::string::npos);
         const fs::path f = loose / "Small.esp";
         const std::string before = Snapshot(db);
         CHECK(!addV(f, 0).decoded && Snapshot(db) == before);
@@ -404,13 +457,133 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '', '
         CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE plugin_id = " + std::to_string(s1.pluginId)) == 0);
         CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(s1.pluginId)) == 0);
         CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(bumped.pluginId)) == 3);
-        CHECK(db.N("SELECT count(*) FROM skyrim.extraction e JOIN skyrim.extractor x USING (extractor_id) WHERE e.content_id = " +
-                   std::to_string(s1.contentId) + " AND x.version = '" + v1.substr(0, 8) + "2" + v1.substr(9) + "'") == 1);
-        // The content's other name went with the old version; its own add decodes it again.
-        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE content_id = " + std::to_string(s1.contentId)) == 1);
-        CHECK(addV(loose / "other" / "Renamed.esp", 2).decoded);
+        const std::string v2 = v1.substr(0, 8) + "2" + v1.substr(9);
+        CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + std::to_string(bumped.pluginId)) == v2);
+        // Only that (content, name): the other name of the same bytes keeps its rows and its version.
+        CHECK(db.One("SELECT p.decoder_version FROM skyrim.plugin p JOIN skyrim.plugin_name n USING (name_id) WHERE n.name = 'Renamed.esp'") == v1);
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE content_id = " + std::to_string(s1.contentId)) == 2);
         const std::string after = Snapshot(db);
-        CHECK(!addV(f, 2).decoded && !addV(loose / "other" / "Renamed.esp", 2).decoded && Snapshot(db) == after);
+        CHECK(!addV(f, 2).decoded && Snapshot(db) == after);
+        // A, B, A: back to the first version decodes again (the rows are B's), once.
+        const CorpusAddResult back = addV(f, 0);
+        CHECK(back.exitCode == 0 && back.decoded);
+        CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + std::to_string(back.pluginId)) == v1);
+        CHECK(!addV(f, 0).decoded && !addV(loose / "other" / "Renamed.esp", 0).decoded);
+    }
+
+    // 6d. Plugins that once could never be added: 33,000 records of one FormID (copy_no past smallint), a 6,000-byte
+    // asset path and a 3,000-byte master name (past a btree entry), a 1.4 MB text (a tsvector past 1 MB).
+    {
+        Bytes many = Header({});
+        Bytes recs;
+        for (int i = 0; i < 33000; ++i) recs.add(Rec("KYWD", 0x800, Bytes()));
+        many.add(Group("KYWD", 0, recs));
+        Put(loose / "never" / "Many.esp", many.b);
+        const CorpusAddResult a1 = add(loose / "never" / "Many.esp");
+        CHECK(a1.exitCode == 0 && a1.decoded && a1.decodeStatus == "damaged");
+        CHECK(db.N("SELECT max(copy_no) FROM skyrim.form WHERE plugin_id = " + std::to_string(a1.pluginId)) == 32999);
+
+        const std::string longPath = "Long\\" + std::string(6000, 'a') + ".nif";
+        Bytes lp = Header({}).add(Group("STAT", 0, Rec("STAT", 0x800, Sub("EDID", Zstring("LongPath")).add(Sub("MODL", Zstring(longPath.c_str()))))));
+        Put(loose / "never" / "LongPath.esp", lp.b);
+        const CorpusAddResult a2 = add(loose / "never" / "LongPath.esp");
+        CHECK(a2.exitCode == 0 && a2.decoded);
+        CHECK(db.N("SELECT octet_length(p.path) FROM skyrim.asset_ref a JOIN skyrim.path p USING (path_id) WHERE a.plugin_id = " +
+                   std::to_string(a2.pluginId)) > 6000);
+        CHECK(!add(loose / "never" / "LongPath.esp").decoded);
+
+        const std::string longName = std::string(3000, 'm') + ".esm";
+        Bytes ln = Header({longName.c_str()}).add(Group("KYWD", 0, Rec("KYWD", 0x00000800, Bytes())));
+        Put(loose / "never" / "LongMaster.esp", ln.b);
+        const CorpusAddResult a3 = add(loose / "never" / "LongMaster.esp");
+        CHECK(a3.exitCode == 0 && a3.decoded);
+        CHECK(db.N("SELECT octet_length(n.name) FROM skyrim.plugin_master m JOIN skyrim.plugin_name n USING (name_id) WHERE m.plugin_id = " +
+                   std::to_string(a3.pluginId)) == 3004);
+        CHECK(db.N("SELECT count(*) FROM skyrim.form f JOIN skyrim.plugin_name n ON n.name_id = f.form_key >> 24 WHERE f.plugin_id = " +
+                   std::to_string(a3.pluginId) + " AND octet_length(n.name) = 3004") == 1);
+
+        std::string body;
+        char w[16];
+        for (int i = 0; i < 180000; ++i) {
+            snprintf(w, sizeof(w), "w%06d ", i);
+            body += w;
+        }
+        Bytes desc;
+        desc.add(Sub("XXXX", Bytes().u32(static_cast<uint32_t>(body.size() + 1)))).sig("DESC").u16(0).raw(body.c_str(), body.size() + 1);
+        Bytes bk = Header({}).add(Group("BOOK", 0, Rec("BOOK", 0x800, Sub("EDID", Zstring("BigBook")).add(desc))));
+        Put(loose / "never" / "BigText.esp", bk.b);
+        const CorpusAddResult a4 = add(loose / "never" / "BigText.esp");
+        CHECK(a4.exitCode == 0 && a4.decoded);
+        CHECK(db.One("SELECT (octet_length(t.body) > 1000000)::text || (t.tsv IS NULL)::text FROM skyrim.text_use u JOIN skyrim.text t "
+                     "USING (text_id) WHERE u.plugin_id = " + std::to_string(a4.pluginId)) == "truetrue");
+    }
+
+    // 6e. Reading failures are not results: the file goes away, or changes, while it is decoded -> exit 1, nothing of
+    // the plugin stored; the next add stores it.
+    {
+        Bytes tr = Header({}).add(Group("KYWD", 0, Rec("KYWD", 0x800, Sub("EDID", Zstring("Transient")))));
+        const fs::path f = loose / "transient" / "Transient.esp", away = loose / "transient" / "Transient.away";
+        Put(f, tr.b);
+        auto addHook = [&](const std::function<void()>& hook) {
+            CorpusAddOptions o;
+            o.plugin = f.wstring();
+            o.conninfo = db.conninfo;
+            o.patterns = patterns;
+            o.skqeBuild = "test";
+            o.afterLockForTest = hook;
+            return CorpusAdd(o);
+        };
+        const std::string before = db.One("SELECT count(*) FROM skyrim.plugin");
+        const CorpusAddResult gone = addHook([&] { tfs::rename(f, away); });
+        tfs::rename(away, f);
+        CHECK(gone.exitCode != 0 && gone.error.find("try again") != std::string::npos);
+        CHECK(db.One("SELECT count(*) FROM skyrim.plugin") == before);
+        const CorpusAddResult changed = addHook([&] {
+            Bytes other = Header({}).add(Group("KYWD", 0, Rec("KYWD", 0x800, Sub("EDID", Zstring("Transient2")))));
+            Put(f, other.b);
+        });
+        CHECK(changed.exitCode != 0 && changed.error.find("changed while it was read") != std::string::npos);
+        CHECK(db.One("SELECT count(*) FROM skyrim.plugin") == before);
+        Put(f, tr.b);
+        // The lock is skqe's two-key one; and neither a role's timeouts nor a client encoding from the environment
+        // touch the add.
+        std::string locks;
+        skqe::platform::SetEnv("PGOPTIONS", L"-c statement_timeout=20 -c idle_in_transaction_session_timeout=20");
+        skqe::platform::SetEnv("PGCLIENTENCODING", L"LATIN1");
+        const CorpusAddResult ok = addHook([&] {
+            skqe::platform::SleepMs(300);  // idle in the transaction far longer than the role's timeout
+            skqe::platform::SetEnv("PGOPTIONS", std::wstring());
+            locks = db.One("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 1936421221 AND objsubid = 2");
+            skqe::platform::SetEnv("PGOPTIONS", L"-c statement_timeout=20 -c idle_in_transaction_session_timeout=20");
+        });
+        skqe::platform::SetEnv("PGOPTIONS", std::wstring());
+        skqe::platform::SetEnv("PGCLIENTENCODING", std::wstring());
+        CHECK(ok.exitCode == 0 && ok.decoded);
+        if (ok.exitCode) fprintf(stderr, "  %s\n", ok.error.c_str());
+        CHECK(locks == "1");
+        Bytes cafe = Header({}).add(Group("KYWD", 0, Rec("KYWD", 0x800, Sub("EDID", Zstring("caf\xC3\xA9")))));
+        Put(loose / "transient" / "Cafe.esp", cafe.b);
+        skqe::platform::SetEnv("PGCLIENTENCODING", L"LATIN1");
+        const CorpusAddResult enc = add(loose / "transient" / "Cafe.esp");
+        skqe::platform::SetEnv("PGCLIENTENCODING", std::wstring());
+        CHECK(enc.exitCode == 0 && db.One("SELECT encode(convert_to(edid, 'UTF8'), 'hex') FROM skyrim.form WHERE plugin_id = " +
+                                          std::to_string(enc.pluginId)) == "636166c3a9");
+    }
+
+    // 6f. Dictionaries are looked up before they are inserted: a new plugin of known fields, paths and texts spends no
+    // identity value but its own name's.
+    {
+        const auto seq = [&](const char* table, const char* col) {
+            return db.N(std::string("SELECT coalesce(pg_sequence_last_value(pg_get_serial_sequence('skyrim.") + table + "', '" + col +
+                        "')::regclass), 0)");
+        };
+        const int64_t f0 = seq("ref_field", "field_id"), p0 = seq("path", "path_id"), t0 = seq("text", "text_id"),
+                      n0 = seq("plugin_name", "name_id");
+        Put(loose / "again" / "Small4.esp", small.b);
+        const CorpusAddResult r = add(loose / "again" / "Small4.esp");
+        CHECK(r.exitCode == 0 && r.decoded);
+        CHECK(seq("ref_field", "field_id") == f0 && seq("path", "path_id") == p0 && seq("text", "text_id") == t0 &&
+              seq("plugin_name", "name_id") == n0 + 1);
     }
 
     // 7. No match under the share root: stored without a file_content row.

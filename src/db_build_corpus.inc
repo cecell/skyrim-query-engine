@@ -514,8 +514,8 @@ CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const Pattern
     std::vector<std::string> names;
     std::set<std::string> seen;
     std::string text;
-    Batch b;
-    while (queue.Pop(&b)) {
+    std::string consumerError;  // the sink or this loop failed (out of memory): the rest is drained, not consumed
+    auto consume = [&](Batch& b) {
         for (const auto& f : b.forms) {
             CorpusDecodedForm d;
             d.index = indexOf(f.id);
@@ -570,6 +570,18 @@ CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const Pattern
                 }
             }
         }
+    };
+    Batch b;
+    while (queue.Pop(&b)) {
+        if (consumerError.empty()) {
+            try {
+                consume(b);
+            } catch (const std::exception& e) {
+                consumerError = e.what();
+            } catch (...) {
+                consumerError = "unexpected error";
+            }
+        }
         if (b.last) {
             if (!b.error.empty()) res.error = b.error;
             res.records = b.formCount;
@@ -577,6 +589,13 @@ CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const Pattern
         }
     }
     worker.join();
+    if (!consumerError.empty() && res.error.empty()) res.error = "failed while decoding: " + consumerError;
+    // Reading errors are not verdicts about the bytes: Plugin::Open's "cannot open / cannot read the file", an
+    // exception while decoding (out of memory, say), and a master list that changed between two reads.
+    if (!res.error.empty())
+        res.transient = res.error == "cannot open the file" || res.error == "cannot read the file" ||
+                        res.error.rfind("failed while decoding", 0) == 0 ||
+                        res.error == "its master list does not read the same twice";
     if (!res.error.empty()) return res;
     // ResolveCoed with this plugin's forms: +4 is a Global's FormID when the owner is an NPC_.
     for (const auto& c : coed) {

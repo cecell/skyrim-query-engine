@@ -68,6 +68,9 @@ bool CorpusPgQuery(const std::string& conninfo, const std::string& sql, std::vec
 // catalog's text. Empty with *error when a file is missing.
 std::string CorpusExtractorVersion(const std::wstring& patterns, int decoder, std::string* patternsText, std::string* error);
 
+// CRC-32 (zlib's, as nas-corpus's arch_out.crc), continued from `crc` (0 to start).
+uint32_t CorpusCrc32(uint32_t crc, const uint8_t* p, size_t n);
+
 // The schema text pg-schema runs (data/corpus_pg_schema.sql) and the core version it declares; empty when not found.
 std::string CorpusPgSchemaText(int* coreVersion);
 

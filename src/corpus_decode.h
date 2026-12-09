@@ -25,6 +25,10 @@ namespace skqe {
 // messages, refactoring) must not bump it.
 constexpr int kCorpusDecoderVersion = 1;
 
+// The same for corpus add's reading of string files (skyrim.string_entry: extractor 'skqe-strings', version
+// "strings <N>"). Bump it when the rows of the same string file would change.
+constexpr int kCorpusStringsVersion = 1;
+
 struct CorpusDecodeInput {
     std::wstring path;                // the plugin file (string tables are looked for beside it, as skqe does)
     int ownerNo = 0;                  // this plugin's own owner number (> 0)
@@ -85,6 +89,9 @@ public:
 
 struct CorpusDecodeResult {
     std::string error;    // the plugin could not be read (build-db's load_error); nothing else is valid then
+    // The error is about reading, not about the bytes (the file could not be opened or mapped, memory ran out, it
+    // changed while read): try again later, store nothing. False = the bytes are not a readable plugin.
+    bool transient = false;
     int64_t records = 0;  // records after the TES4 header
     uint32_t crc32 = 0;
 };
