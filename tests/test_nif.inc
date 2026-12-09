@@ -1271,12 +1271,12 @@ void TestNifCli() {
 
     // Which file: a relative name under the Data folder, and the same name under the current folder, is refused.
     put(dir / L"data" / L"meshes" / L"z" / L"cube.nif", cubeBytes);
-    out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --data " + Q(dir / L"data"), &rc, &err);
+    out = RunSkqeeditRc(L"nif inspect " + Q(std::filesystem::path(L"meshes") / L"z" / L"cube.nif") + L" --what header --data " + Q(dir / L"data"), &rc, &err);
     CHECK(rc == 0 && Contains(err, Sep("data\\meshes\\z\\cube.nif")));  // only under Data: that one, and it says so
     put(dir / L"cwd" / L"meshes" / L"z" / L"cube.nif", cubeBytes);
     {
         CwdGuard here(dir / L"cwd");  // the current folder is put back when the block ends, whatever happens in it
-        out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --data " + Q(dir / L"data"), &rc, &err);
+        out = RunSkqeeditRc(L"nif inspect " + Q(std::filesystem::path(L"meshes") / L"z" / L"cube.nif") + L" --what header --data " + Q(dir / L"data"), &rc, &err);
         CHECK(rc == 1 && out.empty() && Contains(err, "current folder") && Contains(err, Sep("cwd\\meshes")) && Contains(err, Sep("data\\meshes")));
     }
     out = RunSkqeeditRc(L"nif inspect " + Q(dir / L"data" / L"meshes" / L"z" / L"cube.nif") + L" --what header --data " + Q(dir / L"data"), &rc, &err);
