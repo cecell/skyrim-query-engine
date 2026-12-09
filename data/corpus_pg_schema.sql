@@ -265,6 +265,7 @@ CREATE TABLE skyrim.plugin (
     decode_status text,                           -- 'ok', 'damaged', 'unreadable'; findings in skyrim.plugin_problem
     decoder_version text,                         -- what decoded it: skyrim.extractor.version of 'skqe-plugin'
                                                   -- ('decoder 1; catalog ...'); another version decodes it again
+    rec_tables  text[],                           -- the per-type tables (t_...) it has rows in: what a re-decode deletes
     UNIQUE (content_id, name_id)
 );
 CREATE INDEX ON skyrim.plugin (name_id);
@@ -538,4 +539,4 @@ CREATE VIEW skyrim.content_holder AS
     FROM skyrim.bsa_file bf JOIN skyrim.file_content fc ON fc.content_id = bf.bsa_id
     WHERE bf.content_id IS NOT NULL;
 
-INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 6, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec)');
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 7, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec); 7: plugin.rec_tables');

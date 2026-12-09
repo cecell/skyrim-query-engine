@@ -20,6 +20,8 @@
 #include <libpq-fe.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -154,7 +156,9 @@ public:
     }
     // COPY ... FROM STDIN with rows in text format, fed by `feed` (called until it returns an empty chunk; a chunk is
     // copied before the next call).
-    bool CopyFeed(const std::string& copySql, const std::function<std::string_view()>& feed, std::string* error) {
+    // When *aborted is set after the feed (a read error), the COPY is ended with an error: the server keeps nothing.
+    bool CopyFeed(const std::string& copySql, const std::function<std::string_view()>& feed, std::string* error,
+                  const bool* aborted = nullptr) {
         PgResult r(PQexec(c_, copySql.c_str()));
         if (!r.get() || PQresultStatus(r.get()) != PGRES_COPY_IN) return Ok(r, copySql, error);
         bool ok = true;
@@ -165,7 +169,8 @@ public:
                 at += n;
             }
         }
-        if (PQputCopyEnd(c_, ok ? nullptr : "send failed") != 1) ok = false;
+        const bool abort = aborted && *aborted;
+        if (PQputCopyEnd(c_, !ok ? "send failed" : abort ? "the data could not be read back" : nullptr) != 1) ok = false;
         bool resultOk = true;
         std::string msg;
         while (PGresult* res = PQgetResult(c_)) {
@@ -175,7 +180,7 @@ public:
             }
             PQclear(res);
         }
-        if (!ok || !resultOk) {
+        if (!ok || !resultOk || abort) {
             if (msg.empty()) msg = Message();
             while (!msg.empty() && (msg.back() == '\n' || msg.back() == ' ')) msg.pop_back();
             *error = msg + " (" + copySql.substr(0, 200) + ")";
@@ -829,6 +834,7 @@ WHERE u.strings_content_id IS NOT NULL AND u.from_strings IS NOT NULL
 ORDER BY u.plugin_id, u.strings_content_id, t.language
 ON CONFLICT DO NOTHING;
 )SQL"},
+    {6, "ALTER TABLE skyrim.plugin ADD COLUMN IF NOT EXISTS rec_tables text[];"},
 };
 
 }  // namespace
@@ -895,6 +901,10 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
         if (!PgSchemaRec(db, patterns, &recMessage, &error)) return fail(error);
         res.message = "upgraded schema skyrim from core version " + std::to_string(have) + " to " + std::to_string(version) + "\n" +
                       recMessage;
+        if (have <= 5)
+            res.message += "\nnote: the 5 -> 6 step held locks on skyrim.plugin and skyrim.content for its whole run (it reads "
+                           "text_use once to fill plugin_strings): every corpus add waited meanwhile. Stop the workers and the "
+                           "watcher before it runs.";
         return res;
     }
     // schema.sql indexes with gin_trgm_ops (pg_trgm, in public as nas-corpus keeps it).
@@ -1630,6 +1640,39 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     std::vector<StrContent> carried;
     if (havePlugin) {
         if (!linkedTo(havePlugin, &carried)) return fail(error);
+        // Its per-type rows: from the tables it recorded; a plugin of a build that did not record them (rec_tables
+        // NULL) but may have per-type rows (any decoder version past 1) is looked for in every t_ table.
+        {
+            PgResult q;
+            if (!db.Query("SELECT rec_tables, decoder_version FROM skyrim.plugin WHERE plugin_id = $1", {Param::Int(havePlugin)}, &q, &error))
+                return fail(error);
+            std::vector<std::string> tables;
+            if (q.Rows() && !q.Null(0, 0)) {
+                std::string a = q.Text(0, 0);  // {t_a,t_b}
+                std::string cur;
+                for (char ch : a.substr(1, a.size() >= 2 ? a.size() - 2 : 0)) {
+                    if (ch == ',') {
+                        tables.push_back(cur);
+                        cur.clear();
+                    } else if (ch != '"') {
+                        cur += ch;
+                    }
+                }
+                if (!cur.empty()) tables.push_back(cur);
+            } else if (q.Rows() && !q.Null(0, 1) && q.Text(0, 1).rfind("decoder 1;", 0) != 0) {
+                PgResult all;
+                if (!db.Query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'skyrim' "
+                              "WHERE c.relname LIKE 't\\_%' AND c.relkind IN ('r', 'p') AND NOT c.relispartition",
+                              {}, &all, &error))
+                    return fail(error);
+                for (int i = 0; i < all.Rows(); ++i) tables.push_back(all.Text(i, 0));
+            }
+            for (const auto& t : tables) {
+                if (t.empty() || t.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) continue;
+                if (!db.Query("DELETE FROM skyrim." + RecQ(t) + " WHERE plugin_id = $1", {Param::Int(havePlugin)}, nullptr, &error))
+                    return fail(error);
+            }
+        }
         for (const char* t : {"form", "form_ref", "asset_ref", "text_use"})
             if (!db.Query(std::string("DELETE FROM skyrim.") + t + " WHERE plugin_id = $1", {Param::Int(havePlugin)}, nullptr, &error))
                 return fail(error);
@@ -1645,6 +1688,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     pid = r.Int(0, 0);
     RecWriter rec(schema);
     rec.pluginId = pid;
+    if (opt.spillBytesForTest) rec.spillBytes = opt.spillBytesForTest;
     Collector col;
     col.fields = &fields;
     col.rec = &rec;
@@ -1742,11 +1786,12 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
             status,
             extractorVersion,
             Param::Int(pid),
+            unreadable ? std::string("{}") : rec.WrittenArray(),
         };
         if (!db.Query("INSERT INTO skyrim.plugin (content_id, name_id, is_reference, hedr_version, form_version, header_flags, "
                       "is_master, is_light, is_localized, record_count, next_object_id, author, description, intv, incc, "
-                      "onam_count, decode_status, decoder_version, plugin_id) OVERRIDING SYSTEM VALUE VALUES ($1, $2, $3, $4, $5, "
-                      "$6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING plugin_id",
+                      "onam_count, decode_status, decoder_version, plugin_id, rec_tables) OVERRIDING SYSTEM VALUE VALUES ($1, $2, $3, $4, "
+                      "$5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::text[]) RETURNING plugin_id",
                       p, &r, &error))
             return fail(error);
         res.pluginId = r.Int(0, 0);
@@ -1830,7 +1875,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     // skqe's per-type tables (skyrim.t_<type>...) and the overflow / raw subrecords.
     {
         int64_t rows = 0, tables = 0;
-        if (!unreadable && !rec.Send(db, &rows, &tables, &error)) return fail(error);
+        if (!unreadable && !rec.Send(db, &rows, &tables, &error)) return fail("cannot store the per-type rows: " + error);
         counts.Set("t_rows", Value::Int(rows));
         counts.Set("t_tables", Value::Int(tables));
     }

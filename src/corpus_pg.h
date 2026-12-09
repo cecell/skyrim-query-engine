@@ -28,6 +28,7 @@ struct CorpusAddOptions {
     std::wstring patterns;                      // the catalog; empty = data files (src/data_files.h)
     std::string skqeBuild;                      // skqe's version + commit: information only (extractor description, JSON)
     int decoderVersionForTest = 0;              // TEST ONLY: > 0 replaces kCorpusDecoderVersion
+    size_t spillBytesForTest = 0;               // TEST ONLY: > 0 replaces the 32 MB a table's rows spill to a file past
     // TEST ONLY: called on the connection's thread once the content's advisory lock is held, before anything is
     // checked or decoded (two parallel adds of one file).
     std::function<void()> afterLockForTest;
