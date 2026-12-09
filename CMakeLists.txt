@@ -17,9 +17,10 @@ endif()
 # to that repo, then bump this pin. Fetched before the project-wide flags so
 # it builds with its own.
 include(FetchContent)
+set(SKQE_BSA_READER_TAG 88e40b4022050d0ea7d850a7804c56dcca58b77f)  # v0.1.1 (also skqe corpus add-files' extractor version)
 FetchContent_Declare(bsa_reader
     GIT_REPOSITORY https://github.com/cecell/bsa-reader.git
-    GIT_TAG 88e40b4022050d0ea7d850a7804c56dcca58b77f)  # v0.1.1
+    GIT_TAG ${SKQE_BSA_READER_TAG})
 FetchContent_MakeAvailable(bsa_reader)
 # beth-asset-metadata (GPL-3.0, github.com/cecell/beth-asset-metadata): DDS,
 # TGA, NIF (header and texture paths), WAV / XWM / FUZ header facts for
@@ -183,8 +184,12 @@ add_library(skqe STATIC
     src/dbq.cpp
     src/corpus.cpp
     src/dump_strings.cpp
-    src/corpus_pg_common.cpp)
+    src/corpus_pg_common.cpp
+    src/corpus_assets_common.cpp)
 target_include_directories(skqe PUBLIC src)
+# The reader pins name skqe corpus add-files' extractor version.
+set_source_files_properties(src/corpus_assets_common.cpp PROPERTIES COMPILE_DEFINITIONS
+    "SKQE_BAM_COMMIT=\"${SKQE_ASSET_METADATA_TAG}\";SKQE_BSA_READER_COMMIT=\"${SKQE_BSA_READER_TAG}\"")
 
 # The data files built into the exe, so a release works on its own. Off for local
 # builds: skqe then reads them from SKQE_DATA or next to the exe, and editing one
@@ -249,7 +254,7 @@ if(NOT SKQE_PG_MODE MATCHES "^(OFF|FALSE|NO|N|0)$")
 endif()
 if(SKQE_PG_ON)
     message(STATUS "PostgreSQL support (SKQE_PG): ON, libpq ${PostgreSQL_VERSION_STRING}")
-    target_sources(skqe PRIVATE src/corpus_pg.cpp)
+    target_sources(skqe PRIVATE src/corpus_pg.cpp src/corpus_assets_pg.cpp)
     target_link_libraries(skqe PRIVATE PostgreSQL::PostgreSQL)
     target_compile_definitions(skqe PUBLIC SKQE_PG)
     if(WIN32)
@@ -257,7 +262,7 @@ if(SKQE_PG_ON)
     endif()
 else()
     message(STATUS "PostgreSQL support (SKQE_PG): OFF")
-    target_sources(skqe PRIVATE src/corpus_pg_stub.cpp)
+    target_sources(skqe PRIVATE src/corpus_pg_stub.cpp src/corpus_assets_pg_stub.cpp)
 endif()
 if(WIN32)
     # The Windows side of src/platform: CNG (SHA-256), the shell (known folders, the Recycle Bin), COM, the registry.
