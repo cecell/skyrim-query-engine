@@ -30,21 +30,37 @@ std::string ExtOf(const std::string& name) {
     return dot == std::string::npos || dot == 0 ? std::string() : LowerAscii(name.substr(dot + 1));
 }
 
-// The folders at the top of Data that mods ship (a component of one of these names starts the Data path when no
-// "Data" folder comes first).
-const char* const kTopFolders[] = {
-    "meshes",  "textures",  "scripts",   "sound",          "music",         "interface",  "strings",
-    "seq",     "skse",      "shadersfx", "lodsettings",    "grass",         "calientetools", "dialogueviews",
-    "video",   "source",    "lightplacer", "nemesis_engine", "pandora_engine", "dyndolod", "mcm",
-    "netscriptframework", "seasons", "skyproc patchers"};
+// The folders at the top of Data that mods ship: a folder that directly holds one of these is a data root.
+const char* const kGameFolders[] = {
+    "meshes", "textures", "sound", "music", "scripts", "interface", "strings", "seq", "skse", "shadersfx",
+    "lodsettings", "grass", "video", "materials", "calientetools", "nemesis_engine", "pandora_engine", "source",
+    "dialogueviews", "lightplacer", "dyndolod", "mcm", "netscriptframework", "seasons", "skyproc patchers"};
+// The core folders: one of these directly under a game folder of another name (or of the same name) means that game
+// folder was an installer folder (Sound/sound, DynDOLOD/meshes), except for the pairs in kNested.
+const char* const kCoreFolders[] = {"meshes", "textures", "sound", "music", "scripts", "interface", "strings", "video", "seq", "skse"};
+const char* const kNested[][2] = {{"scripts", "source"}, {"source", "scripts"}, {"textures", "interface"}};
 
-// Files that sit at the Data root itself: plugins, archives, and the INIs of SKSE distributors (_DISTR, _KID, _SWAP,
-// _FLM, ...) and of the game.
-const char* const kRootExts[] = {"esp", "esm", "esl", "bsa", "ba2", "ini"};
+// Files that sit at a data root themselves: plugins and archives; INIs only with a distributor's suffix (an INI at an
+// archive's root is otherwise ENB, ReShade or a tool's).
+const char* const kRootExts[] = {"esp", "esm", "esl", "bsa", "ba2"};
+const char* const kIniSuffixes[] = {"_distr", "_kid", "_swap", "_flm", "_srd", "_desc", "_ipm", "_lid", "_seed", "_ostim"};
 
-bool IsTopFolder(const std::string& lower) {
-    for (const char* t : kTopFolders)
+template <size_t N>
+bool In(const std::string& lower, const char* const (&list)[N]) {
+    for (const char* t : list)
         if (lower == t) return true;
+    return false;
+}
+
+bool AtDataRoot(const std::string& fileName) {
+    const std::string ext = ExtOf(fileName);
+    if (In(ext, kRootExts)) return true;
+    if (ext != "ini") return false;
+    const std::string stem = LowerAscii(fileName.substr(0, fileName.size() - 4));
+    for (const char* sfx : kIniSuffixes) {
+        const size_t n = strlen(sfx);
+        if (stem.size() > n && stem.compare(stem.size() - n, n, sfx) == 0) return true;
+    }
     return false;
 }
 
@@ -73,38 +89,53 @@ bool CorpusDataPath(const std::string& relPath, const std::string& fileName, std
     }
     if (!cur.empty()) dirs.push_back(cur);
     if (fileName.empty()) return false;
+    std::vector<std::string> low;
     for (const auto& d : dirs) {
-        const std::string l = LowerAscii(d);
-        if (l == "fomod" || l == "__macosx") return false;
+        low.push_back(LowerAscii(d));
+        if (low.back() == "fomod" || low.back() == "__macosx") return false;
     }
+    // The root: the folders [0, r). dirs[r] is the first game folder whose next folder does not say it was an installer
+    // folder; or, for a root-level file, the file's own folder.
+    size_t root = std::string::npos;
+    for (size_t i = 0; i < dirs.size() && root == std::string::npos; ++i) {
+        if (!In(low[i], kGameFolders)) continue;
+        if (i + 1 < dirs.size()) {
+            const std::string& next = low[i + 1];
+            bool nested = false;
+            for (const auto& pr : kNested) nested = nested || (low[i] == pr[0] && next == pr[1]);
+            if (!nested && (next == low[i] || next == "data" || In(next, kCoreFolders))) continue;
+        }
+        root = i;
+    }
+    if (root == std::string::npos) {
+        if (!AtDataRoot(fileName)) return false;
+        root = dirs.size();
+    }
+    size_t optEnd = root;
+    if (optEnd > 0 && low[optEnd - 1] == "data") --optEnd;
     auto join = [](const std::vector<std::string>& parts, size_t from, size_t to, char sep) {
         std::string s;
         for (size_t i = from; i < to; ++i) s += (i > from ? std::string(1, sep) : std::string()) + parts[i];
         return s;
     };
-    // The first folder that is either "Data" (dropped) or a top-level Data folder (kept): the installer folders are
-    // the ones before it.
-    for (size_t i = 0; i < dirs.size(); ++i) {
-        const std::string l = LowerAscii(dirs[i]);
-        if (l != "data" && !IsTopFolder(l)) continue;
-        *option = join(dirs, 0, i, '/');
-        std::vector<std::string> rest(dirs.begin() + static_cast<std::ptrdiff_t>(i + (l == "data" ? 1 : 0)), dirs.end());
-        rest.push_back(fileName);
-        *dataPath = join(rest, 0, rest.size(), '\\');
-        return true;
-    }
+    *option = join(dirs, 0, optEnd, '/');
+    std::vector<std::string> rest(dirs.begin() + static_cast<std::ptrdiff_t>(root), dirs.end());
+    rest.push_back(fileName);
+    *dataPath = join(rest, 0, rest.size(), '\\');
+    return true;
+}
+
+std::string CorpusKindOfName(const std::string& fileName) {
     const std::string ext = ExtOf(fileName);
-    for (const char* e : kRootExts) {
-        if (ext == e) {
-            *option = join(dirs, 0, dirs.size(), '/');
-            *dataPath = fileName;
-            return true;
-        }
-    }
-    return false;
+    for (const char* k : {"dds", "nif", "hkx", "bsa", "ba2", "fuz", "wav", "xwm", "lip", "pex", "psc", "tri", "tga"})
+        if (ext == k) return ext;
+    if (ext == "strings" || ext == "dlstrings" || ext == "ilstrings") return "strings";
+    if (ext == "esp" || ext == "esm" || ext == "esl") return "plugin";
+    return "other";
 }
 
 std::string CorpusContentKind(const uint8_t* d, size_t n, const std::string& fileName) {
+    if (n == 0) return "empty";  // one content for every empty file: no name may decide its kind
     if (n >= 4) {
         if (memcmp(d, "DDS ", 4) == 0) return "dds";
         if (memcmp(d, "BSA\0", 4) == 0) return "bsa";
@@ -122,12 +153,7 @@ std::string CorpusContentKind(const uint8_t* d, size_t n, const std::string& fil
         case asset::Kind::Dds: return "dds";
         default: break;
     }
-    const std::string ext = ExtOf(fileName);
-    for (const char* k : {"dds", "nif", "hkx", "bsa", "ba2", "fuz", "wav", "xwm", "lip", "pex", "psc", "tri", "tga"})
-        if (ext == k) return ext;
-    if (ext == "strings" || ext == "dlstrings" || ext == "ilstrings") return "strings";
-    if (ext == "esp" || ext == "esm" || ext == "esl") return "plugin";
-    return "other";
+    return CorpusKindOfName(fileName);
 }
 
 }  // namespace skqe

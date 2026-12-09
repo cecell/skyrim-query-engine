@@ -110,8 +110,23 @@ inline void RunRules() {
     CHECK(CorpusDataPath("Option A/Sub\\Data", "Mod.bsa", &dp, &opt) && dp == "Mod.bsa" && opt == "Option A/Sub");
     CHECK(CorpusDataPath("", "Mod.esp", &dp, &opt) && dp == "Mod.esp" && opt.empty());
     CHECK(CorpusDataPath("Optional", "Mod_DISTR.ini", &dp, &opt) && dp == "Mod_DISTR.ini" && opt == "Optional");
-    CHECK(CorpusDataPath("textures/data", "a.dds", &dp, &opt) && dp == "textures\\data\\a.dds" && opt.empty());
-    CHECK(CorpusDataPath("Data", "readme.txt", &dp, &opt) && dp == "readme.txt");  // in Data: game data
+    // A game folder right under one of the same name, or under "Data", or a core folder under another game folder:
+    // the first one was an installer folder.
+    CHECK(CorpusDataPath("Optional/Sound/sound/fx", "x.wav", &dp, &opt) && dp == "sound\\fx\\x.wav" && opt == "Optional/Sound");
+    CHECK(CorpusDataPath("Patches/DynDOLOD/meshes/lod", "x.nif", &dp, &opt) && dp == "meshes\\lod\\x.nif" && opt == "Patches/DynDOLOD");
+    CHECK(CorpusDataPath("Textures/Data/textures", "a.dds", &dp, &opt) && dp == "textures\\a.dds" && opt == "Textures");
+    CHECK(CorpusDataPath("My Mod/Data/Textures/x", "a.dds", &dp, &opt) && dp == "Textures\\x\\a.dds" && opt == "My Mod");
+    CHECK(CorpusDataPath("Data/Scripts/Source", "a.psc", &dp, &opt) && dp == "Scripts\\Source\\a.psc" && opt.empty());
+    CHECK(CorpusDataPath("Source/Scripts", "a.psc", &dp, &opt) && dp == "Source\\Scripts\\a.psc" && opt.empty());
+    CHECK(CorpusDataPath("textures/interface", "a.dds", &dp, &opt) && dp == "textures\\interface\\a.dds" && opt.empty());
+    CHECK(CorpusDataPath("/00 Core\\meshes/", "a.nif", &dp, &opt) && dp == "meshes\\a.nif" && opt == "00 Core");
+    // Outside any data root: ENB / ReShade files, tools, docs.
+    CHECK(!CorpusDataPath("enbseries", "enbeffect.fx.ini", &dp, &opt) && dp.empty() && opt.empty());
+    CHECK(!CorpusDataPath("", "enblocal.ini", &dp, &opt) && !CorpusDataPath("", "d3d11.dll", &dp, &opt));
+    CHECK(!CorpusDataPath("Option A", "x.ini", &dp, &opt));
+    CHECK(!CorpusDataPath("Tools/Data/cfg", "tool.json", &dp, &opt));
+    CHECK(!CorpusDataPath("Data", "readme.txt", &dp, &opt));
+    CHECK(CorpusDataPath("Data", "Mod_KID.ini", &dp, &opt) && dp == "Mod_KID.ini" && opt.empty());
     CHECK(!CorpusDataPath("", "readme.txt", &dp, &opt) && dp.empty() && opt.empty());
     CHECK(!CorpusDataPath("Docs", "manual.pdf", &dp, &opt));
     CHECK(!CorpusDataPath("fomod", "ModuleConfig.xml", &dp, &opt));
@@ -126,7 +141,8 @@ inline void RunRules() {
     CHECK(kind(Str(Riff("WAVE", 1, 1, 44100, 88200, 16, 100)), "x") == "wav");
     CHECK(kind(Str(Riff("XWMA", 0x161, 2, 44100, 8000, 16, 100, {1})), "x") == "xwm");
     CHECK(kind("FUZE\x01", "x") == "fuz" && kind(Str(Pex("A", "B", false)), "x") == "pex" && kind(Str(FaceGenTri()), "x") == "tri");
-    CHECK(kind("", "a.LIP") == "lip" && kind("x", "a.psc") == "psc" && kind("x", "a.DLSTRINGS") == "strings" && kind("x", "a.txt") == "other");
+    CHECK(kind("", "a.LIP") == "empty" && kind("", "a.bsa") == "empty" && CorpusKindOfName("a.LIP") == "lip");
+    CHECK(kind("x", "a.lip") == "lip" && kind("x", "a.psc") == "psc" && kind("x", "a.DLSTRINGS") == "strings" && kind("x", "a.txt") == "other");
     const std::string v = CorpusAssetExtractorVersion();
     CHECK(v.rfind("assets " + std::to_string(kAssetDecoderVersion) + "; readers ", 0) == 0 && v.size() == 18 + 12 + 2 + 12 && v.find("unknown") == std::string::npos);
     CHECK(CorpusAssetExtractorVersion(7).rfind("assets 7; ", 0) == 0);
@@ -319,6 +335,9 @@ inline void Run() {
         fuz += Str(h) + Str(Lip()) + xwm;
     }
     const std::string bsaBytes = Bsa("textures\\sub", {{"b.dds", ddsB}, {"c.dds", ddsA}, {"bad.dds", "DDS junk"}});
+    std::string ddsHuge = Dds(4, 4);  // a mip count of 0xFFFFFFFF: fits no integer column
+    for (int i = 0; i < 4; ++i) ddsHuge[28 + i] = static_cast<char>(0xFF);
+    ddsHuge[10] = 0x02;  // flags: DDSD_MIPMAPCOUNT, so the count is read
     struct F {
         const char* mod;
         const char* rel;
@@ -347,6 +366,9 @@ inline void Run() {
         {"ModA", "Data/scripts/source", "Test.psc", "Scriptname Test"},                 // 19
         {"ModB", "00 Core/textures", "a.dds", ddsA},                                    // 20 same bytes as 1
         {"ModB", "00 Core", "ModA.bsa", bsaBytes},                                      // 21 same BSA
+        {"ModB", "00 Core/meshes", "empty.nif", ""},                                    // 22 empty
+        {"ModB", "00 Core", "Empty.bsa", ""},                                           // 23 the same empty content
+        {"ModB", "00 Core/textures", "huge.dds", ddsHuge},                              // 24 a number too large
     };
     // nas-corpus's rows: one output folder, two archives, a file each.
     const std::string setup =
@@ -408,7 +430,7 @@ inline void Run() {
                       "skyrim.path p ON p.path_id = f.data_path_id WHERE f.arch_out_id = " + std::to_string(archOut));
     };
     const char* kinds[] = {"", "dds", "dds", "nif", "hkx", "hkx", "wav", "xwm", "fuz", "lip", "pex", "tri", "tga", "bsa", "<none>",
-                           "other", "other", "<none>", "ba2", "psc", "dds", "bsa"};
+                           "other", "other", "<none>", "ba2", "psc", "dds", "bsa", "empty", "empty", "dds"};
     for (int64_t i = 1; i <= total; ++i) CHECK(kindOf(i) == kinds[i]);
     CHECK(pathOf(1) == "textures\\a.dds / NULL" && pathOf(20) == "textures\\a.dds / 00 Core");
     CHECK(pathOf(13) == "ModA.bsa / NULL" && pathOf(21) == "ModA.bsa / 00 Core");
@@ -428,6 +450,12 @@ inline void Run() {
           "textures\\armor\\a.dds,textures\\armor\\a_n.dds,textures\\effects\\glow.dds,textures\\effects\\gradient.dds");
     CHECK(status(4) == "unreadable" && db.One("SELECT is_valid FROM skyrim.asset_hkx WHERE content_id = " + contentOf(4)) == "f");
     CHECK(status(5) == "unsupported");
+    // Empty files: one content of kind 'empty', whatever their names; no facts, no BSA row.
+    CHECK(contentOf(22) == contentOf(23) && status(22) == "\\N" &&
+          db.N("SELECT count(*) FROM skyrim.bsa WHERE content_id = " + contentOf(22)) == 0);
+    // A value no column holds: NULL, extraction 'partial', the run goes on.
+    CHECK(status(24) == "partial" && db.One("SELECT coalesce(mips::text, 'null') || ' ' || width FROM skyrim.asset_dds WHERE content_id = " +
+                                            contentOf(24)) == "null 4");
     CHECK(status(6) == "ok" && db.One("SELECT container || ' ' || codec || ' ' || sample_rate || ' ' || round(duration::numeric, 2) FROM "
                                       "skyrim.asset_audio WHERE content_id = " + contentOf(6)) == "wav PCM 44100 3.00");
     CHECK(status(7) == "ok" && db.One("SELECT container || ' ' || round(duration::numeric, 2) FROM skyrim.asset_audio WHERE content_id = " +
@@ -522,7 +550,7 @@ inline void Run() {
     const int64_t assetEx = db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%'");
     Out o6;
     const CorpusAddFilesResult r6 = AddFiles(db, root, input, &o6, nullptr, 2);
-    CHECK(r6.exitCode == 0 && r6.alreadyThere == 3 && r6.newContents == 0);  // fomod, readme, psc: kinds without a reader
+    CHECK(r6.exitCode == 0 && r6.alreadyThere == 5 && r6.newContents == 0);  // fomod, readme, psc, 2 empty: no reader
     CHECK(r6.bsasListed == 2);
     CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%'") == assetEx);
     CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%' AND "
@@ -549,7 +577,122 @@ inline void Run() {
             CHECK(part(c1, t) == part(c2, t));
         Out c;
         CHECK(AddFiles(db2, root, input, &c, nullptr, 2).alreadyThere == processed);
+
+        // 8. Three runs at once across a version change (2 -> 3): no failure, every fact of version 3, the same rows.
+        const std::string before3 = Counts(db2);
+        Out d[3];
+        CorpusAddFilesResult rd[3];
+        std::vector<std::thread> ts;
+        for (int k = 0; k < 3; ++k) ts.emplace_back([&, k] { rd[k] = AddFiles(db2, root, input, &d[k], nullptr, 3, 2); });
+        for (auto& t : ts) t.join();
+        for (int k = 0; k < 3; ++k) CHECK(rd[k].exitCode == 0 && d[k].errors.empty() && rd[k].error.empty());
+        for (int k = 0; k < 3; ++k)
+            for (const auto& e : d[k].errors) fprintf(stderr, "  run %d: %s\n", k, e.c_str());
+        CHECK(db2.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%' "
+                    "AND e.version <> '" + CorpusAssetExtractorVersion(3) + "'") == 0);
+        CHECK(db2.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name = 'bsa-list' "
+                    "AND e.version <> '" + CorpusAssetExtractorVersion(3) + "'") == 0);
+        const std::string after3 = Counts(db2);
+        for (const char* t : {"file_content", "bsa", "bsa_file", "asset_dds", "asset_nif", "asset_nif_texture", "asset_hkx", "asset_hkx_name",
+                              "asset_audio", "asset_lip", "asset_tri", "asset_tri_morph", "asset_tga", "asset_pex"})
+            CHECK(part(after3, t) == part(before3, t));
     }
+
+    // 9. Back to version 1 after 2 (A, B, A): the BSAs are listed again, not trusted from A's old rows.
+    {
+        Out o;
+        const CorpusAddFilesResult r = AddFiles(db, root, input, &o);
+        CHECK(r.exitCode == 0 && r.bsasListed == 2);
+        CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.version <> '" +
+                   CorpusAssetExtractorVersion() + "'") == 0);
+    }
+
+    // 10. Only the Data path rules give another path (here: the arch_out row moved under an option folder): the row is
+    // updated, the file is not read.
+    {
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE arch_out SET rel_path = 'Opt/Data/textures' WHERE id = 12", nullptr, &err));
+        Out o;
+        const CorpusAddFilesResult r = AddFiles(db, root, input, &o);
+        CHECK(r.exitCode == 0 && r.relinked == 1 && r.bytesRead == 0 && r.alreadyThere == processed - 1);
+        CHECK(pathOf(12) == "textures\\t.tga / Opt");
+    }
+
+    // 12. A row the database refuses (here a CHECK made for the test; on the NAS an unforeseen value): its batch is
+    // written file by file, the refused file is an error line, the others are stored.
+    {
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "ALTER TABLE skyrim.asset_dds ADD CONSTRAINT test_no_width_12 CHECK (width <> 12);"
+                            "INSERT INTO archives (id, fk_path, name, type, file_name, mtime, size, fk_out_path) VALUES (4, 1, 'ModD', '7z', "
+                            "'ModD.7z', now(), 1, 1)",
+                            nullptr, &err));
+        const std::string w12 = Dds(12, 4), w16 = Dds(16, 16);
+        std::vector<std::string> list;
+        int64_t id = 300;
+        for (const std::string* b : {&w12, &w16}) {
+            const std::string name = id == 300 ? "w12.dds" : "w16.dds";
+            PutBytes(share / "mods" / "ModD" / "textures" / name, *b);
+            const uint32_t crc = CorpusCrc32(0, reinterpret_cast<const uint8_t*>(b->data()), b->size());
+            CHECK(CorpusPgQuery(db.conninfo,
+                                "INSERT INTO arch_out (id, fk_arch, rel_path, filename, mtime, size, crc) VALUES (" + std::to_string(id) +
+                                    ", 4, 'textures', '" + name + "', '2025-01-02 03:04:05+00', " + std::to_string(b->size()) + ", " +
+                                    std::to_string(static_cast<int32_t>(crc)) + ")",
+                                nullptr, &err));
+            list.push_back(std::to_string(id) + "\tmods/ModD/textures/" + name);
+            ++id;
+        }
+        Out o;
+        const CorpusAddFilesResult r = AddFiles(db, root, list, &o);
+        CHECK(r.exitCode == 1 && r.error.empty() && o.errors.size() == 1 && o.errors[0].rfind("300\tnot stored", 0) == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.file_content WHERE arch_out_id = 300") == 0 &&
+              db.N("SELECT count(*) FROM skyrim.file_content f JOIN skyrim.asset_dds d USING (content_id) WHERE f.arch_out_id = 301") == 1);
+        CHECK(CorpusPgQuery(db.conninfo, "ALTER TABLE skyrim.asset_dds DROP CONSTRAINT test_no_width_12", nullptr, &err));
+        Out o2;
+        CHECK(AddFiles(db, root, list, &o2).exitCode == 0 && db.N("SELECT count(*) FROM skyrim.file_content WHERE arch_out_id = 300") == 1);
+    }
+
+#ifndef _WIN32
+    // 11. A BSA whose file shrinks while it is mapped (a page that cannot be read: SIGBUS on Linux): an error line, no
+    // listing stored, the run goes on; the rerun lists it.
+    {
+        Bytes bigFile;
+        for (int i = 0; i < 64 * 1024; ++i) bigFile.u8(static_cast<uint8_t>(i * 7));
+        const std::string busBsa = Bsa("meshes\\bus", {{"big.bin", Str(bigFile)}, {"small.txt", "x"}});
+        const fs::path busPath = share / "mods" / "ModC" / "Data" / "Bus.bsa";
+        PutBytes(busPath, busBsa);
+        const uint32_t crc = CorpusCrc32(0, reinterpret_cast<const uint8_t*>(busBsa.data()), busBsa.size());
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "INSERT INTO archives (id, fk_path, name, type, file_name, mtime, size, fk_out_path) VALUES (3, 1, 'ModC', '7z', "
+                            "'ModC.7z', now(), 1, 1); INSERT INTO arch_out (id, fk_arch, rel_path, filename, mtime, size, crc) VALUES (200, 3, "
+                            "'Data', 'Bus.bsa', '2025-01-02 03:04:05+00', " + std::to_string(busBsa.size()) + ", " +
+                                std::to_string(static_cast<int32_t>(crc)) + ")",
+                            nullptr, &err));
+        const std::vector<std::string> busList = {"200\tmods/ModC/Data/Bus.bsa", input[0]};
+        CorpusAddFilesOptions o;
+        o.conninfo = db.conninfo;
+        o.shareRoot = root;
+        o.threads = 2;
+        size_t at = 0;
+        o.nextLine = [&](std::string* line) {
+            if (at >= busList.size()) return false;
+            *line = busList[at++];
+            return true;
+        };
+        std::vector<std::string> errs;
+        std::mutex m;
+        o.err = [&](const std::string& e) {
+            std::lock_guard<std::mutex> lk(m);
+            errs.push_back(e);
+        };
+        o.afterBsaOpenForTest = [](const std::string& path) { std::filesystem::resize_file(fs::path(path), 4096); };
+        const CorpusAddFilesResult r = CorpusAddFiles(o);
+        CHECK(r.exitCode == 1 && r.error.empty() && errs.size() == 1 && errs[0].rfind("200\t", 0) == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.bsa b JOIN skyrim.file_content f ON f.content_id = b.content_id WHERE f.arch_out_id = 200") == 0);
+        PutBytes(busPath, busBsa);
+        Out o2;
+        const CorpusAddFilesResult r2 = AddFiles(db, root, busList, &o2);
+        CHECK(r2.exitCode == 0 && r2.bsasListed == 1 && r2.bsaFiles == 2);
+    }
+#endif
 
     tfs::remove_all(dir, ec);
     std::string ignored;
