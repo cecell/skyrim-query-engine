@@ -358,24 +358,47 @@ if(SKQE_EDIT)
 
     # The NIF library (nif-ffi, a Rust static library with a C ABI): facts from
     # meshes (bounds, textures, strings, ...) and byte-exact string replacement.
-    # Built from a source checkout pinned by one commit (SKQE_NIF_FFI_COMMIT).
+    # Built from a checkout of the public repository SKQE_NIF_FFI_REPO (crates/nif-ffi), pinned by one commit
+    # (SKQE_NIF_FFI_COMMIT; the workflows read the pin from this file, so it lives in one place).
     #   SKQE_NIF=AUTO  (default) build it when the checkout, cargo and the toolchain work; otherwise warn and
     #                  build without it (the NIF calls then report "NIF support not built")
     #   SKQE_NIF=ON    it must work: any problem stops the configure
     #   SKQE_NIF=OFF   skip it (an empty SKQE_NIF_FFI_DIR does too)
     # Checked at configure time: the checkout is at the pinned commit and has no changed tracked file, and a probe
-    # build of the crate succeeds (cargo --locked --offline). The checkout is only built in, never changed.
-    #   git -C <repo> worktree add --detach <SKQE_NIF_FFI_DIR> <commit>
-    # The library is built for the static CRT (like this project, /MT): the exe imports no CRT DLL
-    # (a test checks).
-    set(SKQE_NIF_FFI_COMMIT 56f2c5e4de189d8a8deb565252fd83373eb14188)  # nif-ffi 1.5.0: the one place the pin lives
+    # build of the crate succeeds (cargo --locked --offline, after one `cargo fetch --locked` that gets the crates
+    # the Cargo.lock names unless they are already in cargo's cache). The checkout is only built in, never changed;
+    # its rust-toolchain.toml picks the Rust version (1.92.0), which rustup installs when it is missing.
+    #   git clone <SKQE_NIF_FFI_REPO> <SKQE_NIF_FFI_DIR> && git -C <SKQE_NIF_FFI_DIR> checkout <commit>
+    # Default checkout: Windows C:/projects/nif-rs-<short>; elsewhere $HOME/build/nif-rs-<short>.
+    # Windows: target x86_64-pc-windows-msvc built for the static CRT (like this project, /MT): the exe imports no
+    # CRT DLL (a test checks). Linux: target x86_64-unknown-linux-gnu without crt-static (glibc stays dynamic).
+    set(SKQE_NIF_FFI_REPO "https://github.com/cecell/nif-rs" CACHE STRING "Repository holding the nif-ffi crate")
+    set(SKQE_NIF_FFI_COMMIT 3581248c7fb994d00cfff0f1453f3a6db9336c4d)  # nif-rs v1.5.0 (nif-ffi 1.5.0): the one place the pin lives
     string(SUBSTRING ${SKQE_NIF_FFI_COMMIT} 0 7 SKQE_NIF_FFI_SHORT)
     set(SKQE_NIF "AUTO" CACHE STRING "NIF library: AUTO, ON or OFF")
     set_property(CACHE SKQE_NIF PROPERTY STRINGS AUTO ON OFF)
-    set(SKQE_NIF_FFI_DIR "C:/projects/nif-ffi-${SKQE_NIF_FFI_SHORT}" CACHE PATH
-        "Checkout of the nif-ffi source at SKQE_NIF_FFI_COMMIT; empty turns NIF off")
-    set(SKQE_NIF_FFI_CRATE "${SKQE_NIF_FFI_DIR}/skyrim-db-builder/crates/nif-ffi")
-    set(SKQE_NIF_TARGET x86_64-pc-windows-msvc)
+    if(WIN32)
+        set(SKQE_NIF_FFI_DIR_DEFAULT "C:/projects/nif-rs-${SKQE_NIF_FFI_SHORT}")
+        set(SKQE_NIF_TARGET x86_64-pc-windows-msvc)
+        set(SKQE_NIF_LIBNAME nif_ffi.lib)
+        set(SKQE_NIF_RUSTFLAGS "-C target-feature=+crt-static")
+        # What `cargo rustc ... -- --print native-static-libs` prints for this crate (Rust 1.92.0): system libraries
+        # only (kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib, and /defaultlib:libcmt, which the exe's
+        # own static CRT already is).
+        set(SKQE_NIF_NATIVE_LIBS kernel32 ntdll userenv ws2_32 dbghelp)
+    else()
+        set(SKQE_NIF_FFI_DIR_DEFAULT "$ENV{HOME}/build/nif-rs-${SKQE_NIF_FFI_SHORT}")
+        set(SKQE_NIF_TARGET x86_64-unknown-linux-gnu)
+        set(SKQE_NIF_LIBNAME libnif_ffi.a)
+        set(SKQE_NIF_RUSTFLAGS "")
+        # The same print on Linux: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc. They are listed here, not detected:
+        # the set only changes with the Rust version or the crate's dependencies, and the pin fixes both (a change
+        # that needs another library shows as an undefined symbol at link time). -lc is the compiler's own.
+        set(SKQE_NIF_NATIVE_LIBS gcc_s util rt pthread m dl)
+    endif()
+    set(SKQE_NIF_FFI_DIR "${SKQE_NIF_FFI_DIR_DEFAULT}" CACHE PATH
+        "Checkout of the nif-rs repository at SKQE_NIF_FFI_COMMIT; empty turns NIF off")
+    set(SKQE_NIF_FFI_CRATE "${SKQE_NIF_FFI_DIR}/crates/nif-ffi")
     set(SKQE_NIF_ON OFF)
     set(SKQE_NIF_WHY "")
     if(SKQE_NIF STREQUAL "OFF" OR NOT SKQE_NIF_FFI_DIR)
@@ -383,10 +406,10 @@ if(SKQE_EDIT)
     elseif(SKQE_FUZZ)
         set(SKQE_NIF_WHY "turned off in a fuzz build")
     else()
-        find_program(SKQE_CARGO cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
+        find_program(SKQE_CARGO cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{HOME}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
         find_program(SKQE_GIT git)
         if(NOT EXISTS "${SKQE_NIF_FFI_CRATE}/include/nif_api.h")
-            set(SKQE_NIF_WHY "no nif-ffi checkout at ${SKQE_NIF_FFI_DIR}")
+            set(SKQE_NIF_WHY "no nif-rs checkout at ${SKQE_NIF_FFI_DIR} (git clone ${SKQE_NIF_FFI_REPO} there and check out ${SKQE_NIF_FFI_COMMIT})")
         elseif(NOT SKQE_CARGO)
             set(SKQE_NIF_WHY "cargo not found")
         elseif(NOT SKQE_GIT)
@@ -406,19 +429,29 @@ if(SKQE_EDIT)
                 set(SKQE_NIF_WHY "the checkout has changed files")
             endif()
         endif()
-        set(SKQE_NIF_LIB ${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target/${SKQE_NIF_TARGET}/release/nif_ffi.lib)
-        set(SKQE_NIF_CARGO_CMD ${CMAKE_COMMAND} -E env
-            CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target
-            CARGO_PROFILE_RELEASE_DEBUG=0
-            "RUSTFLAGS=-C target-feature=+crt-static"
+        set(SKQE_NIF_LIB ${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target/${SKQE_NIF_TARGET}/release/${SKQE_NIF_LIBNAME})
+        set(SKQE_NIF_ENV CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target CARGO_PROFILE_RELEASE_DEBUG=0)
+        if(SKQE_NIF_RUSTFLAGS)
+            list(APPEND SKQE_NIF_ENV "RUSTFLAGS=${SKQE_NIF_RUSTFLAGS}")
+        endif()
+        set(SKQE_NIF_CARGO_CMD ${CMAKE_COMMAND} -E env ${SKQE_NIF_ENV}
             ${SKQE_CARGO} build --release --locked --offline -p nif-ffi --target ${SKQE_NIF_TARGET})
         if(NOT SKQE_NIF_WHY)
+            # Get the crates the Cargo.lock names (a no-op when they are in cargo's cache), so the builds below can
+            # run --offline. This is the only step that may use the network.
+            execute_process(COMMAND ${SKQE_CARGO} fetch --locked --target ${SKQE_NIF_TARGET}
+                WORKING_DIRECTORY ${SKQE_NIF_FFI_DIR}
+                RESULT_VARIABLE rc OUTPUT_VARIABLE fetch_out ERROR_VARIABLE fetch_out)
+            if(NOT rc EQUAL 0)
+                string(SUBSTRING "${fetch_out}" 0 1500 fetch_head)
+                set(SKQE_NIF_WHY "cargo fetch --locked failed (exit ${rc}): ${fetch_head}")
+            endif()
+        endif()
+        if(NOT SKQE_NIF_WHY)
             # The probe is the build itself (cargo has nothing to do on the next run).
-            execute_process(COMMAND ${SKQE_NIF_CARGO_CMD} WORKING_DIRECTORY ${SKQE_NIF_FFI_DIR}/skyrim-db-builder
+            execute_process(COMMAND ${SKQE_NIF_CARGO_CMD} WORKING_DIRECTORY ${SKQE_NIF_FFI_DIR}
                 RESULT_VARIABLE rc OUTPUT_VARIABLE probe_out ERROR_VARIABLE probe_out)
             if(NOT rc EQUAL 0 OR NOT EXISTS "${SKQE_NIF_LIB}")
-                string(REGEX REPLACE "\n.*" "" probe_first "${probe_out}")
-                string(LENGTH "${probe_out}" probe_len)
                 string(SUBSTRING "${probe_out}" 0 1500 probe_head)
                 set(SKQE_NIF_WHY "the probe build of nif-ffi failed (cargo exit ${rc}): ${probe_head}")
             endif()
@@ -429,7 +462,7 @@ if(SKQE_EDIT)
         # cargo decides what is out of date (a no-op run is a fraction of a second), so the target runs every build.
         add_custom_target(nif_ffi_build
             COMMAND ${SKQE_NIF_CARGO_CMD}
-            WORKING_DIRECTORY ${SKQE_NIF_FFI_DIR}/skyrim-db-builder
+            WORKING_DIRECTORY ${SKQE_NIF_FFI_DIR}
             BYPRODUCTS ${SKQE_NIF_LIB}
             COMMENT "Building nif-ffi (Rust)" VERBATIM)
         add_library(nif_ffi STATIC IMPORTED)
@@ -484,10 +517,10 @@ if(SKQE_EDIT)
         target_compile_options(skqe_edit PRIVATE /bigobj)
     endif()  # ops.cpp is one translation unit with every op
     if(SKQE_NIF_ON)
-        # nif_ffi.lib and the system libraries a Rust static library needs.
+        # nif_ffi and the system libraries a Rust static library needs (SKQE_NIF_NATIVE_LIBS).
         target_include_directories(skqe_edit PRIVATE ${SKQE_NIF_FFI_CRATE}/include)
         target_compile_definitions(skqe_edit PRIVATE SKQE_NIF_FFI SKQE_NIF_FFI_COMMIT="${SKQE_NIF_FFI_COMMIT}")
-        target_link_libraries(skqe_edit PUBLIC nif_ffi kernel32 ntdll userenv ws2_32 dbghelp)
+        target_link_libraries(skqe_edit PUBLIC nif_ffi ${SKQE_NIF_NATIVE_LIBS})
     endif()
 
     add_executable(skqe-w tools/skqeedit.cpp tools/edit_menu.cpp)
