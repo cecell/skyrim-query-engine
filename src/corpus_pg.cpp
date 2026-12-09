@@ -920,7 +920,8 @@ CorpusAddResult CorpusAdd(const CorpusAddOptions& opt) {
         problems.push_back({k.first, k.second + ": " + std::to_string(v.first) + (v.first == 1 ? " occurrence" : " occurrences"), v.second});
     if (plugin && plugin->trailingOffset() < plugin->size())
         problems.push_back({"trailing_bytes", std::to_string(plugin->size() - plugin->trailingOffset()) + " bytes after the last record", -1});
-    // A finding is damage unless it only says the catalog lacks a pattern or the tables are missing.
+    // A finding is damage unless it only says the catalog lacks a pattern or string tables are missing (missing
+    // string IDs, strings_unresolved, are found below and are not damage either).
     bool damaged = false;
     for (const auto& p : problems)
         if (p.code != "field_unknown" && p.code != "strings_missing" && p.code != "unreadable") damaged = true;
