@@ -328,6 +328,9 @@ skqe corpus pg-schema [--db <conninfo>]
   690) or adds what a newer catalog has (component rec), and fills the data
   dictionary (st_tables, st_columns). Needs pg_trgm (created in public when
   the role may). Never changes a newer schema, never rewrites a table.
+  Safe to stop and run again. The 5 -> 6 upgrade holds locks on
+  skyrim.plugin and skyrim.content while it reads text_use once (corpus add
+  waits): stop the workers and the watcher first.
 
 skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]
   Stores one plugin: its content (SHA-256) in skyrim.content, its
@@ -345,6 +348,8 @@ skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [-
   content_id, plugin_id, arch_out_id (null when no row was found: the
   content and plugin are still stored), decoded (false = already there),
   decode_status, counts per table, ms, peak_mb.
+  A large plugin's per-type rows spill to temporary files (up to a few GB for
+  the largest): in $SKQE_TMP, else $TMPDIR, else /tmp.
   --db: a libpq connection string or URI; else $SKQE_PG; else libpq's
   defaults (PGHOST, PGDATABASE, ...). Passwords only in the pgpass file:
   a connection string holding one is refused.

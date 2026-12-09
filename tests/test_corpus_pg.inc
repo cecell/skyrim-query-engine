@@ -100,7 +100,7 @@ inline void Run(const std::wstring& patterns) {
         CHECK(b.exitCode == 0 && b.message.find("up to date") != std::string::npos);
         int version = 0;
         const std::string text = CorpusPgSchemaText(&version);
-        CHECK(version == 6 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "6");
+        CHECK(version == 7 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "7");
         // The per-type tables come from the catalog (component rec), registered in the data dictionary.
         CHECK(a.message.find("per-type tables: ") != std::string::npos && b.message.find("per-type tables up to date") != std::string::npos);
         CHECK(db.One("SELECT note FROM skyrim.schema_version WHERE component = 'rec'").rfind("layout 1; catalog ", 0) == 0);
@@ -125,14 +125,39 @@ inline void Run(const std::wstring& patterns) {
                                          "WHERE component = 'core'",
                             nullptr, &err));
         const CorpusPgSchemaResult up = CorpusPgSchema(db.conninfo, patterns);
-        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 6") == 0);
-        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "6");
+        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 7") == 0);
+        CHECK(up.message.find("stop the workers") != std::string::npos || up.message.find("Stop the workers") != std::string::npos);
+        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "7");
         CHECK(db.One(shape) == fresh);  // the upgrade steps end where schema.sql does
         CHECK(db.One("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'skyrim' AND table_name = 'file_content' "
                      "AND column_name = 'crc'") == "1");
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 7 WHERE component = 'core'", nullptr, &err));
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 8 WHERE component = 'core'", nullptr, &err));
         CHECK(CorpusPgSchema(db.conninfo, patterns).exitCode != 0);
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 6 WHERE component = 'core'", nullptr, &err));
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 7 WHERE component = 'core'", nullptr, &err));
+        // Stopped half way (REVIEW-3): a partitioned table left with 1 of its 16 partitions is completed by the next run,
+        // whether the per-type tables are recorded as up to date or not.
+        const auto parts = [&](const char* t) {
+            return db.N(std::string("SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhparent JOIN pg_namespace n ON "
+                                    "n.oid = c.relnamespace AND n.nspname = 'skyrim' WHERE c.relname = '") + t + "'");
+        };
+        std::string drop;
+        for (int i = 1; i < 16; ++i) {
+            char part[64];
+            snprintf(part, sizeof(part), "DROP TABLE skyrim.t_refr_p%02d; DROP TABLE skyrim.t_achr_p%02d; ", i, i);
+            drop += part;
+        }
+        CHECK(CorpusPgQuery(db.conninfo, drop, nullptr, &err) && parts("t_refr") == 1 && parts("t_achr") == 1);
+        const CorpusPgSchemaResult fix1 = CorpusPgSchema(db.conninfo, patterns);
+        CHECK(fix1.exitCode == 0 && fix1.message.find("2 partitioned tables completed") != std::string::npos);
+        CHECK(parts("t_refr") == 16 && parts("t_achr") == 16);
+        CHECK(CorpusPgQuery(db.conninfo, std::string("DROP TABLE skyrim.t_navm_p03; DROP TABLE skyrim.t_navm_p09; ") +
+                                             "UPDATE skyrim.schema_version SET note = 'layout 1; catalog older' WHERE component = 'rec'",
+                            nullptr, &err));
+        const CorpusPgSchemaResult fix2 = CorpusPgSchema(db.conninfo, patterns);
+        CHECK(fix2.exitCode == 0 && fix2.message.find("1 partitioned tables completed") != std::string::npos && parts("t_navm") == 16);
+        CHECK(db.N("SELECT count(*) FROM (SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND "
+                   "n.nspname = 'skyrim' LEFT JOIN pg_inherits i ON i.inhparent = c.oid WHERE c.relkind = 'p' GROUP BY 1 "
+                   "HAVING count(i.inhrelid) <> 16) x") == 0);
         const fs::path docs = "C:/projects/shared-skyrim-assets/docs/corpus-pg/schema.sql";
         std::error_code ec;
         if (tfs::exists(docs, ec)) {
@@ -209,6 +234,13 @@ inline void Run(const std::wstring& patterns) {
             o.archOutId = archOut;
         }
         return CorpusAdd(o);
+    };
+    // Per-type rows whose plugin is gone, over every t_ table.
+    auto orphans = [&]() -> int64_t {
+        const std::string sql = db.One("SELECT string_agg(format('SELECT count(*) AS n FROM skyrim.%I t WHERE NOT EXISTS (SELECT 1 FROM "
+                                       "skyrim.plugin p WHERE p.plugin_id = t.plugin_id)', table_name), ' UNION ALL ') FROM "
+                                       "skyrim.st_tables WHERE table_name LIKE 't\\_%'");
+        return db.N("SELECT coalesce(sum(n), 0) FROM (" + sql + ") x");
     };
     auto json = [](const CorpusAddResult& r) {
         Value v;
@@ -488,10 +520,19 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 C
         const std::string after = Snapshot(db);
         CHECK(!addV(f, kCorpusDecoderVersion + 1).decoded && Snapshot(db) == after);
         // A, B, A: back to the first version decodes again (the rows are B's), once.
+        // REVIEW-3: the old plugin's per-type rows went with it, from the tables it recorded.
+        CHECK(db.N("SELECT count(*) FROM skyrim.t_weap WHERE plugin_id = " + std::to_string(s1.pluginId)) == 0);
+        CHECK(db.One("SELECT rec_tables @> '{t_kywd,t_tes4,t_tes4_mast,t_weap,t_weap_kwda}' FROM skyrim.plugin WHERE plugin_id = " +
+                     std::to_string(bumped.pluginId)) == "t");
+        CHECK(orphans() == 0);
+        // A plugin written by a build that did not record its tables (rec_tables NULL, decoder past 1): every t_ table.
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.plugin SET rec_tables = NULL WHERE plugin_id = " + std::to_string(bumped.pluginId),
+                            nullptr, &err));
         const CorpusAddResult back = addV(f, 0);
         CHECK(back.exitCode == 0 && back.decoded);
         CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + std::to_string(back.pluginId)) == v1);
         CHECK(!addV(f, 0).decoded && !addV(loose / "other" / "Renamed.esp", 0).decoded);
+        CHECK(orphans() == 0 && db.N("SELECT count(*) FROM skyrim.t_weap WHERE plugin_id = " + std::to_string(bumped.pluginId)) == 0);
     }
 
     // 6d. Plugins that once could never be added: 33,000 records of one FormID (copy_no past smallint), a 6,000-byte
@@ -576,7 +617,8 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 C
         const CorpusAddResult ok = addHook([&] {
             skqe::platform::SleepMs(300);  // idle in the transaction far longer than the role's timeout
             skqe::platform::SetEnv("PGOPTIONS", std::wstring());
-            locks = db.One("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 1936421221 AND objsubid = 2");
+            locks = db.One("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 1936421221 AND objsubid = 2 "
+                           "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())");
             skqe::platform::SetEnv("PGOPTIONS", L"-c statement_timeout=20 -c idle_in_transaction_session_timeout=20");
         });
         skqe::platform::SetEnv("PGOPTIONS", std::wstring());
@@ -607,6 +649,34 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 C
         CHECK(r.exitCode == 0 && r.decoded);
         CHECK(seq("ref_field", "field_id") == f0 && seq("path", "path_id") == p0 && seq("text", "text_id") == t0 &&
               seq("plugin_name", "name_id") == n0 + 1);
+    }
+
+    // 6h. Spill files (REVIEW-3): every table spills (threshold 1 byte). SKQE_TMP naming a folder that does not exist
+    // fails the add, nothing stored; a real folder gives the rows of an add without spilling.
+    {
+        Bytes sp = Header({}).add(Group("WEAP", 0, Weapon(0x800, "SpillA", 1).add(Weapon(0x801, "SpillB", 2))));
+        Put(loose / "spill" / "Spill.esp", sp.b);
+        CorpusAddOptions o;
+        o.plugin = (loose / "spill" / "Spill.esp").wstring();
+        o.conninfo = db.conninfo;
+        o.patterns = patterns;
+        o.skqeBuild = "test";
+        o.spillBytesForTest = 1;
+        const std::string before = Snapshot(db);
+        skqe::platform::SetEnv("SKQE_TMP", (dir / "no-such-folder").wstring());
+        const CorpusAddResult bad = CorpusAdd(o);
+        CHECK(bad.exitCode != 0 && bad.error.find("spill file") != std::string::npos);
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin p JOIN skyrim.plugin_name n USING (name_id) WHERE n.name = 'Spill.esp'") == 0);
+        tfs::create_directories(dir / "spill-tmp");
+        skqe::platform::SetEnv("SKQE_TMP", (dir / "spill-tmp").wstring());
+        const CorpusAddResult good = CorpusAdd(o);
+        skqe::platform::SetEnv("SKQE_TMP", std::wstring());
+        CHECK(good.exitCode == 0 && good.decoded);
+        CHECK(db.One("SELECT string_agg(edid || ':' || data_damage, ',' ORDER BY edid) FROM skyrim.t_weap WHERE plugin_id = " +
+                     std::to_string(good.pluginId)) == "SpillA:1,SpillB:2");
+        std::error_code ec2;
+        CHECK(std::filesystem::is_empty(dir / "spill-tmp", ec2));  // the spill files are gone
+        (void)before;
     }
 
     // 6g. String files shared between languages (REVIEW-2 follow-ups 1-3): an untranslated DLSTRINGS shipped as both

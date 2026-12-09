@@ -149,6 +149,48 @@ const char* const kCoreDictionary[][3] = {
     {"text_use", "text", "Where a text appears: a record's field (inline or from a string file)."},
 };
 
+// Units of DDL in transactions: a unit is never split, a transaction takes units up to about 60 statements.
+bool RunUnits(Pg& db, const std::vector<std::vector<std::string>>& units, std::string* error) {
+    for (size_t at = 0; at < units.size();) {
+        std::string sql = "BEGIN;\n";
+        size_t n = 0;
+        for (; at < units.size() && (n == 0 || n + units[at].size() <= 60); ++at) {
+            for (const auto& s : units[at]) sql += s + ";\n";
+            n += units[at].size();
+        }
+        sql += "COMMIT;";
+        if (!db.Exec(sql, error)) {
+            std::string ignored;
+            db.Exec("ROLLBACK", &ignored);
+            return false;
+        }
+    }
+    return true;
+}
+
+// A unit of the missing partitions for each partitioned per-type table that has fewer than 16.
+bool RepairPartitions(Pg& db, std::vector<std::vector<std::string>>* units, int* repaired, std::string* error) {
+    PgResult r;
+    if (!db.Query("SELECT c.relname, count(i.inhrelid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND "
+                  "n.nspname = 'skyrim' LEFT JOIN pg_inherits i ON i.inhparent = c.oid WHERE c.relkind = 'p' GROUP BY 1",
+                  {}, &r, error))
+        return false;
+    for (int i = 0; i < r.Rows(); ++i) {
+        const std::string name = r.Text(i, 0);
+        if (!kRecPartitioned.count(name) || r.Int(i, 1) >= 16) continue;
+        std::vector<std::string> unit;
+        for (int k = 0; k < 16; ++k) {
+            char part[8];
+            snprintf(part, sizeof(part), "_p%02d", k);
+            unit.push_back("CREATE TABLE IF NOT EXISTS skyrim." + RecQ(name + part) + " PARTITION OF skyrim." + RecQ(name) +
+                           " FOR VALUES WITH (MODULUS 16, REMAINDER " + std::to_string(k) + ")");
+        }
+        units->push_back(std::move(unit));
+        ++*repaired;
+    }
+    return true;
+}
+
 // Creates the per-type tables the catalog has and the database lacks, adds missing columns, rewrites the data
 // dictionary and records the component. `note`: "layout N; catalog <hex>". *message says what it did.
 bool EnsureRec(Pg& db, const PatternCatalog& catalog, const std::string& note, std::string* message, std::string* error) {
@@ -156,7 +198,11 @@ bool EnsureRec(Pg& db, const PatternCatalog& catalog, const std::string& note, s
     if (!db.Query("SELECT version, note FROM skyrim.schema_version WHERE component = 'rec'", {}, &r, error)) return false;
     const int have = r.Rows() ? static_cast<int>(r.Int(0, 0)) : 0;
     if (r.Rows() && !r.Null(0, 1) && r.Text(0, 1) == note) {
-        *message = "per-type tables up to date (rec version " + std::to_string(have) + ", " + note + ")";
+        std::vector<std::vector<std::string>> units;
+        int repaired = 0;
+        if (!RepairPartitions(db, &units, &repaired, error) || !RunUnits(db, units, error)) return false;
+        *message = "per-type tables up to date (rec version " + std::to_string(have) + ", " + note + ")" +
+                   (repaired ? "; " + std::to_string(repaired) + " partitioned tables completed" : std::string());
         return true;
     }
     const int version = have + 1;
@@ -172,7 +218,9 @@ bool EnsureRec(Pg& db, const PatternCatalog& catalog, const std::string& note, s
     for (int i = 0; i < r.Rows(); ++i) existing[r.Text(i, 0)][r.Text(i, 1)] = r.Text(i, 2);
     // What to do, in batches of statements (each batch one transaction: few locks at a time, and a stop half way
     // leaves only whole tables, which the next run completes).
-    std::vector<std::string> statements;
+    // Units: the statements of one table (a partitioned table with its 16 partitions), never split between
+    // transactions; several units per transaction.
+    std::vector<std::vector<std::string>> units;
     int created = 0, added = 0;
     std::vector<std::string> differing;
     for (const TableDef& t : schema.tables()) {
@@ -180,7 +228,7 @@ bool EnsureRec(Pg& db, const PatternCatalog& catalog, const std::string& note, s
         if (have == existing.end()) {
             std::vector<std::string> ddl = RecCreate(t, error);
             if (ddl.empty()) return false;
-            statements.insert(statements.end(), ddl.begin(), ddl.end());
+            units.push_back(std::move(ddl));
             ++created;
             continue;
         }
@@ -188,24 +236,18 @@ bool EnsureRec(Pg& db, const PatternCatalog& catalog, const std::string& note, s
             const RecKind k = RecKindOf(c.kind);
             auto col = have->second.find(c.name);
             if (col == have->second.end()) {
-                statements.push_back("ALTER TABLE skyrim." + RecQ(t.PhysicalName()) + " ADD COLUMN IF NOT EXISTS " + RecQ(c.name) +
-                                     " " + RecPgDdlType(k));
+                units.push_back({"ALTER TABLE skyrim." + RecQ(t.PhysicalName()) + " ADD COLUMN IF NOT EXISTS " + RecQ(c.name) +
+                                 " " + RecPgDdlType(k)});
                 ++added;
             } else if (col->second != RecPgType(k)) {
                 differing.push_back(t.PhysicalName() + "." + c.name + " is " + col->second + ", the catalog says " + RecPgType(k));
             }
         }
     }
-    for (size_t at = 0; at < statements.size(); at += 60) {
-        std::string sql = "BEGIN;\n";
-        for (size_t i = at; i < std::min(statements.size(), at + 60); ++i) sql += statements[i] + ";\n";
-        sql += "COMMIT;";
-        if (!db.Exec(sql, error)) {
-            std::string ignored;
-            db.Exec("ROLLBACK", &ignored);
-            return false;
-        }
-    }
+    // A partitioned table missing partitions (a run stopped half way by an older skqe, or by hand): they are added.
+    int repaired = 0;
+    if (!RepairPartitions(db, &units, &repaired, error)) return false;
+    if (!RunUnits(db, units, error)) return false;
     // The data dictionary, rewritten whole (added_in kept).
     std::map<std::string, int64_t> addedIn;
     if (!db.Query("SELECT table_name, added_in FROM skyrim.st_tables", {}, &r, error)) return false;
@@ -271,7 +313,8 @@ bool EnsureRec(Pg& db, const PatternCatalog& catalog, const std::string& note, s
                   {Param::Int(version), note}, nullptr, error) ||
         !db.Exec("COMMIT", error))
         return false;
-    *message = "per-type tables: " + std::to_string(created) + " created, " + std::to_string(added) + " columns added (rec version " +
+    *message = "per-type tables: " + std::to_string(created) + " created, " + std::to_string(added) + " columns added" +
+               (repaired ? ", " + std::to_string(repaired) + " partitioned tables completed" : std::string()) + " (rec version " +
                std::to_string(version) + ", " + note + ")";
     for (const auto& d : differing) *message += "\n  warning: " + d + " (left as it is)";
     return true;
@@ -422,10 +465,27 @@ class RecWriter {
 public:
     explicit RecWriter(const Schema& schema) : layouts_(RecLayouts(schema)), bufs_(layouts_.size() + 2) {}
     ~RecWriter() {
-        for (auto& b : bufs_)
+        for (auto& b : bufs_) {
             if (b.spill) fclose(b.spill);
+            if (!b.path.empty()) std::remove(b.path.c_str());  // (Windows; elsewhere it was unlinked when opened)
+        }
     }
+    RecWriter(const RecWriter&) = delete;
+    RecWriter& operator=(const RecWriter&) = delete;
     int64_t pluginId = 0;
+    size_t spillBytes = size_t{32} << 20;  // a table's COPY text past this goes to its spill file
+    // A spill file could not be written: the add must fail (nothing of it is stored).
+    bool ok() const { return error_.empty(); }
+    const std::string& error() const { return error_; }
+    // The tables that have rows, as a PostgreSQL text[] literal (plugin.rec_tables).
+    std::string WrittenArray() const {
+        std::string a = "{";
+        for (size_t i = 0; i < bufs_.size(); ++i) {
+            if (bufs_[i].rows.rows() == 0) continue;
+            a += (a.size() > 1 ? "," : "") + Name(i);
+        }
+        return a + "}";
+    }
     std::map<std::string, int64_t> mismatches;  // "t_x.col" -> n
 
     // A type / child / header row (table >= 0), an overflow row (-1: key, plugin_no, type, sig, json) or a raw row
@@ -458,6 +518,10 @@ public:
 
     // Sends every table that has rows; counts: rows and tables written.
     bool Send(Pg& db, int64_t* rows, int64_t* tables, std::string* error) {
+        if (!error_.empty()) {
+            *error = error_;
+            return false;
+        }
         for (size_t i = 0; i < bufs_.size(); ++i) {
             Buf& b = bufs_[i];
             if (b.rows.rows() == 0) continue;
@@ -466,14 +530,25 @@ public:
                                   ? "COPY skyrim.t_subrecord_overflow (plugin_id, form_key, type, sig, value) FROM STDIN"
                                   : "COPY skyrim.t_subrecord_raw (plugin_id, form_key, type, sig, idx, bytes, reason) FROM STDIN";
             std::vector<char> chunk(size_t{1} << 20);
-            bool fileDone = b.spill == nullptr, memDone = false;
-            if (b.spill) rewind(b.spill);
+            bool fileDone = b.spill == nullptr, memDone = false, aborted = false;
+            int64_t readBack = 0;
+            if (b.spill) {
+                if (fflush(b.spill) != 0 || ferror(b.spill) || fseek(b.spill, 0, SEEK_SET) != 0) {
+                    *error = "cannot read back the spill file " + b.path + ": " + strerror(errno);
+                    return false;
+                }
+            }
             if (!db.CopyFeed(sql,
                              [&]() -> std::string_view {
                                  if (!fileDone) {
                                      const size_t n = fread(chunk.data(), 1, chunk.size(), b.spill);
+                                     readBack += static_cast<int64_t>(n);
                                      if (n > 0) return std::string_view(chunk.data(), n);
                                      fileDone = true;
+                                     if (ferror(b.spill) || readBack != b.spilled) {  // an error, or the file is short
+                                         aborted = true;
+                                         return std::string_view();
+                                     }
                                  }
                                  if (!memDone) {
                                      memDone = true;
@@ -481,8 +556,12 @@ public:
                                  }
                                  return std::string_view();
                              },
-                             error))
+                             error, &aborted)) {
+                if (aborted)
+                    *error = "the spill file " + b.path + " did not read back whole (" + std::to_string(readBack) + " of " +
+                             std::to_string(b.spilled) + " bytes): " + *error;
                 return false;
+            }
             *rows += b.rows.rows();
             ++*tables;
         }
@@ -493,15 +572,49 @@ private:
     struct Buf {
         CopyRows rows;
         FILE* spill = nullptr;
+        std::string path;     // the spill file (removed when the writer goes; on POSIX already unlinked)
+        int64_t spilled = 0;  // bytes written to it
     };
+    std::string Name(size_t i) const {
+        return i < layouts_.size() ? layouts_[i].table : i == layouts_.size() ? "t_subrecord_overflow" : "t_subrecord_raw";
+    }
+    // Where spill files go: $SKQE_TMP, else $TMPDIR, else /tmp (Windows: %TEMP%, else the current folder).
+    static std::string SpillDir() {
+        for (const char* v : {"SKQE_TMP", "TMPDIR", "TEMP", "TMP"}) {
+            std::string d;
+            if (platform::GetEnvUtf8(v, &d) && !d.empty()) return d;
+        }
+#ifdef _WIN32
+        return ".";
+#else
+        return "/tmp";
+#endif
+    }
     void End(Buf& b) {
         b.rows.End();
-        if (b.rows.data().size() < (size_t{32} << 20)) return;
-        if (!b.spill) b.spill = std::tmpfile();
-        if (!b.spill) return;  // no temporary file: keep it in memory
-        fwrite(b.rows.data().data(), 1, b.rows.data().size(), b.spill);
+        if (!error_.empty() || b.rows.data().size() < spillBytes) return;
+        if (!b.spill) {
+            static std::atomic<unsigned> counter{0};
+            b.path = SpillDir() + "/skqe_spill_" + std::to_string(platform::ProcessId()) + "_" + std::to_string(++counter) + "_" +
+                     Name(static_cast<size_t>(&b - bufs_.data())) + ".tmp";
+            b.spill = fopen(b.path.c_str(), "w+b");
+            if (!b.spill) {
+                error_ = "cannot create the spill file " + b.path + ": " + strerror(errno) + " (SKQE_TMP names the folder)";
+                return;
+            }
+#ifndef _WIN32
+            std::remove(b.path.c_str());  // gone when closed, whatever happens to this process
+#endif
+        }
+        const size_t n = b.rows.data().size();
+        if (fwrite(b.rows.data().data(), 1, n, b.spill) != n || fflush(b.spill) != 0) {
+            error_ = "cannot write the spill file " + b.path + ": " + strerror(errno) + " (full? SKQE_TMP names the folder)";
+            return;
+        }
+        b.spilled += static_cast<int64_t>(n);
         b.rows.ClearText();
     }
+    std::string error_;
     std::vector<RecLayout> layouts_;
     std::vector<Buf> bufs_;
 };
