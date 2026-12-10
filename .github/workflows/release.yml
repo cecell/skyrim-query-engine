@@ -41,6 +41,31 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The nif-rs checkout NIF is built from: the repository and commit are read from CMakeLists.txt (the one place the pin lives).
+      - name: Read the NIF pin
+        id: nifpin
+        shell: bash
+        run: |
+          commit=$(sed -n 's/^ *set(SKQE_NIF_FFI_COMMIT \([0-9a-f]\{40\}\)).*/\1/p' CMakeLists.txt)
+          repo=$(sed -n 's|^ *set(SKQE_NIF_FFI_REPO "https://github.com/\([^"]*\)".*|\1|p' CMakeLists.txt)
+          if [ "${#commit}" -ne 40 ] || [ -z "$repo" ]; then echo "no NIF pin in CMakeLists.txt" && exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "nif-rs $repo at $commit" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ steps.nifpin.outputs.repo }}
+          ref: ${{ steps.nifpin.outputs.commit }}
+          path: nif-rs
+
+      - name: Rust 1.92.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup default 1.92.0
+          cargo --version
+
       - name: Check the version and the release notes
         id: version
         shell: pwsh
@@ -61,9 +86,9 @@ jobs:
           call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=%MSVC_TOOLSET% || exit /b 1
           cl 2>&1 | findstr /C:"Version"
           rem The data files are built into the release exe, so it works on its own.
-          rem NIF is off on purpose: nif-ffi is built from a checkout of a private repository (see CMakeLists.txt) that this runner cannot clone.
-          rem The release notes say so; the package step checks that skqe-w --version says the same.
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_NIF=OFF -DSKQE_PG=OFF || exit /b 1
+          rem NIF is built from cecell/nif-rs at the commit pinned in CMakeLists.txt (checked out above); SKQE_NIF=ON makes any NIF problem fail the build and the NIF tests fail instead of skipping.
+          rem The package step checks that skqe-w --version names that library.
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_NIF=ON -DSKQE_PG=OFF "-DSKQE_NIF_FFI_DIR=%GITHUB_WORKSPACE:\=/%/nif-rs" || exit /b 1
           cmake --build build || exit /b 1
           ctest --test-dir build --output-on-failure || exit /b 1
           build\skqe.exe --version || exit /b 1
@@ -82,6 +107,7 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
         run: |
           $stage = New-Item -ItemType Directory -Force "stage/skqe-$env:VERSION"
           Copy-Item build\skqe.exe, build\skqe-w.exe, README.md, SKQE_W_REFERENCE.md, LICENSE, THIRD_PARTY_NOTICES.md $stage
@@ -93,8 +119,8 @@ jobs:
           $ver = .\skqe-w.exe --version | Out-String
           if ($LASTEXITCODE -ne 0) { throw 'skqe-w --version failed' }
           $ver
-          # The release notes say the released skqe-w has no NIF support: the build and the note must agree.
-          if ($ver -notmatch 'NIF support not built') { throw 'skqe-w --version does not say NIF support is not built: update release_notes (NIF) and this check' }
+          # The released skqe-w is built with NIF (cecell/nif-rs at the pinned commit): --version must name that library and commit.
+          if ($ver -notmatch ('nif-ffi [0-9.]+ \(' + $env:NIF_COMMIT.Substring(0, 12) + '\)')) { throw 'skqe-w --version does not name nif-ffi at the pinned commit: the package has no NIF support' }
           .\skqe-w.exe describe --type WEAP --field EDID | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'the packaged skqe-w does not run (describe)' }
           .\skqe-w.exe rules | Out-Null
@@ -196,6 +222,31 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The nif-rs checkout NIF is built from: the repository and commit are read from CMakeLists.txt (the one place the pin lives).
+      - name: Read the NIF pin
+        id: nifpin
+        shell: bash
+        run: |
+          commit=$(sed -n 's/^ *set(SKQE_NIF_FFI_COMMIT \([0-9a-f]\{40\}\)).*/\1/p' CMakeLists.txt)
+          repo=$(sed -n 's|^ *set(SKQE_NIF_FFI_REPO "https://github.com/\([^"]*\)".*|\1|p' CMakeLists.txt)
+          if [ "${#commit}" -ne 40 ] || [ -z "$repo" ]; then echo "no NIF pin in CMakeLists.txt" && exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "nif-rs $repo at $commit" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ steps.nifpin.outputs.repo }}
+          ref: ${{ steps.nifpin.outputs.commit }}
+          path: nif-rs
+
+      - name: Rust 1.92.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup default 1.92.0
+          cargo --version
+
       - name: Tools
         run: |
           sudo apt-get update -q
@@ -203,22 +254,24 @@ jobs:
           gcc --version | head -1
 
       - name: Build and test
+        env:
+          NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=OFF -DSKQE_PG=OFF -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=ON -DSKQE_PG=OFF -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
-          # Every skipped test is counted and printed; more than the 40 this runner has (no NIF, no pex, no game data) means a test stopped running.
+          # Every skipped test is counted and printed; more than the 28 this runner has (no pex, no game data, no Windows-only cases) means a test stopped running.
           set -o pipefail
           build/skqeedit_tests build | tee skqeedit_tests.log
           skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
           echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -z "$skipped" ] || [ "$skipped" -gt 40 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
+          if [ -z "$skipped" ] || [ "$skipped" -gt 28 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
           # The exe alone in a folder must find every data file built in.
           mkdir alone && cp build/skqe alone/
           alone/skqe --version | tee alone/version.txt
           if grep -q "NOT FOUND" alone/version.txt; then exit 1; fi
           build/skqe-w --version
-          build/skqe-w --version | grep -q 'NIF support not built'
+          build/skqe-w --version | grep -Eq "nif-ffi [0-9.]+ \(${NIF_COMMIT:0:12}\)"
           # What the binary needs from the system: glibc only, and no newer than the 2.38 the release notes promise.
           for exe in skqe skqe-w; do
             need=$(objdump -T build/$exe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)

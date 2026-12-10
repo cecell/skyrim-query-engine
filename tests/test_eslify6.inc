@@ -201,13 +201,14 @@ void TestRunOutsideFails() {
     const auto before = TreeWithoutProjects(o);
     int rc = 0;
     const std::wstring base = L"eslify run --data " + Q(temp / L"Data") + L" --plugin Test.esp --load-order " + Q(temp / L"lo.txt") + L" --out " + Q(o) + L" --pex C:\\no\\such\\pex.exe";
+    const std::string pexNotFound = "pex" + skqe::platform::ToUtf8(skqe::platform::kExeSuffix) + " not found";
     std::string text = E4RunBoth(base, &rc);
-    CHECK(rc == 2 && text.find("pex.exe not found") != std::string::npos && text.find("FAILED: nothing was written") != std::string::npos);
+    CHECK(rc == 2 && text.find(pexNotFound) != std::string::npos && text.find("FAILED: nothing was written") != std::string::npos);
     CHECK(TreeWithoutProjects(o) == before);
     {
         const auto proj = E4Project(o, false);
         CHECK(!proj.empty() && std::filesystem::exists(proj / L"run.txt") && !std::filesystem::exists(proj / L"out_manifest.json") && !std::filesystem::exists(proj / L"staging"));
-        CHECK(TextOf(proj / L"run.txt").find("pex.exe not found") != std::string::npos);
+        CHECK(TextOf(proj / L"run.txt").find(pexNotFound) != std::string::npos);
     }
     // a dry run says the same and exits 2
     text = E4RunBoth(base + L" --dry-run", &rc);

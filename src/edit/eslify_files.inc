@@ -139,12 +139,11 @@ void ListDisk(const std::wstring& root, const std::string& prefix, bool recursiv
               DataSource::Kind kind) {
     if (root.empty()) return;
     std::error_code ec;
-    fs::path dir = LongPath(JoinRel(fs::path(root), prefix));
-    if (!fs::is_directory(LongPath(dir), ec)) return;
-    const std::wstring base = dir.wstring();
     // The query prefix is lower case; the folders spell themselves as they are on disk (a file written under this name keeps the
-    // case of the folder it came from, which matters where the file system tells "Sound" from "sound").
+    // case of the folder it came from, which matters where the file system tells "Sound" from "sound"). The folder to list is the
+    // one reached through those spellings, so a mixed-case folder is found where names are case-sensitive too.
     std::string spelled;
+    fs::path walkDir(root);
     {
         fs::path walk(root);
         size_t a = 0;
@@ -158,7 +157,11 @@ void ListDisk(const std::wstring& root, const std::string& prefix, bool recursiv
             spelled += NarrowOf(real) + "\\";
             a = b + 1;
         }
+        walkDir = walk;
     }
+    fs::path dir = LongPath(walkDir);
+    if (!fs::is_directory(dir, ec)) return;
+    const std::wstring base = dir.wstring();
     auto add = [&](const fs::path& p) {
         std::wstring w = p.wstring();
         if (w.size() <= base.size()) return;

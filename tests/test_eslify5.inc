@@ -5,6 +5,13 @@ namespace eslify5 {
 
 // ---- fixtures -------------------------------------------------------------------------------------------------------
 
+// A Skyrim-relative path (backslashes) as a path under a folder: on Linux a backslash is a file name character, so the parts are split.
+std::filesystem::path SysRel(std::string rel) {
+    for (char& c : rel)
+        if (c == '\\') c = static_cast<char>(skqe::platform::kSep);
+    return std::filesystem::path(skqe::platform::FromUtf8(rel));
+}
+
 // The map every test here uses: Target.esp's records. Unchanged rows are in it too.
 MapDocument Map() {
     MapDocument m;
@@ -606,8 +613,8 @@ void TestFaceGenAndVoicePass() {
     std::filesystem::remove_all(temp, ec);
     auto data = temp / L"Data", out = temp / L"out", stage = temp / L"stage";
     const std::string geomDir = "meshes\\actors\\character\\facegendata\\facegeom\\", tintDir = "textures\\actors\\character\\facegendata\\facetint\\";
-    auto geom = [&](const std::filesystem::path& root, const char* plugin, const char* name) { return root / (geomDir + plugin + "\\" + name); };
-    auto tint = [&](const std::filesystem::path& root, const char* plugin, const char* name) { return root / (tintDir + plugin + "\\" + name); };
+    auto geom = [&](const std::filesystem::path& root, const char* plugin, const char* name) { return root / SysRel(geomDir + plugin + "\\" + name); };
+    auto tint = [&](const std::filesystem::path& root, const char* plugin, const char* name) { return root / SysRel(tintDir + plugin + "\\" + name); };
     const bool haveNif = nif::Built();
     Bytes mesh1 = haveNif ? FaceMesh("textures\\actors\\character\\FaceGenData\\FaceTint\\Target.esp\\00001801.dds") : Bytes();
     Bytes mesh2 = haveNif ? FaceMesh("actors\\character\\facegendata\\facetint\\target.esp\\00001802.dds") : Bytes();
@@ -658,8 +665,8 @@ void TestFaceGenAndVoicePass() {
     CHECK(r.Count(OutsideKind::Voice) == 4);
     CHECK(by.size() == 8);
     // bytes: tints and voice unchanged, the mesh renamed and its tint path rewritten
-    CHECK(ReadBytes(stage / (tintDir + "Target.esp\\00000804.dds")) == dds1);
-    CHECK(ReadBytes(stage / (tintDir + "Target.esp\\00000805.dds")) == dds2);
+    CHECK(ReadBytes(stage / SysRel(tintDir + "Target.esp\\00000804.dds")) == dds1);
+    CHECK(ReadBytes(stage / SysRel(tintDir + "Target.esp\\00000805.dds")) == dds2);
     CHECK(TextOf(stage / L"sound" / L"voice" / L"Target.esp" / L"femalenord" / L"Target_Topic_00000807_1.fuz") == "fuz 2001");
     CHECK(TextOf(stage / L"sound" / L"voice" / L"Target.esp" / L"maleeven" / L"x_00000808_2.lip") == "lip 20ab");
     CHECK(TextOf(stage / L"sound" / L"voice" / L"target.esp" / L"femalenord" / L"y_00000807_1.xwm") == "xwm 2001 archive");
@@ -669,14 +676,14 @@ void TestFaceGenAndVoicePass() {
         auto s = LowerStrings(m);
         CHECK(Has(s, "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00000804.dds") &&
               !Has(s, "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00001801.dds"));
-        Bytes m5 = ReadBytes(stage / (geomDir + "target.esp\\00000805.nif"));
+        Bytes m5 = ReadBytes(stage / SysRel(geomDir + "target.esp\\00000805.nif"));
         auto s5 = LowerStrings(m5);
         CHECK(Has(s5, "actors\\character\\facegendata\\facetint\\target.esp\\00000805.dds") &&
               !Has(s5, "actors\\character\\facegendata\\facetint\\target.esp\\00001802.dds"));
         CHECK(by[g + "target.esp\\00000804.nif"]->size == m.size() && by[g + "target.esp\\00000804.nif"]->sha256.size() == 64);
     }
     // the old names are not staged and Data is as it was
-    CHECK(!std::filesystem::exists(stage / (tintDir + "Target.esp\\00001801.dds")));
+    CHECK(!std::filesystem::exists(stage / SysRel(tintDir + "Target.esp\\00001801.dds")));
     CHECK(std::filesystem::exists(tint(data, "Target.esp", "00001801.dds")));
     // a dry run lists the same names and writes nothing
     std::filesystem::remove_all(stage, ec);

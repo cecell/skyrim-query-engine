@@ -1177,6 +1177,13 @@ bool WriteTestBsa(const std::filesystem::path& file, const std::string& folder, 
 }
 
 bool Contains(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+bool Contains(const std::string& s, const std::string& what) { return s.find(what) != std::string::npos; }
+// A path as this system writes it (the messages show file paths with the system's separator; archive-inner paths keep backslashes).
+std::string Sep(std::string s) {
+    for (char& c : s)
+        if (c == '\\') c = static_cast<char>(skqe::platform::kSep);
+    return s;
+}
 
 // Changes the current folder for its lifetime.
 struct CwdGuard {
@@ -1262,61 +1269,88 @@ void TestNifCli() {
     out = RunSkqeeditRc(L"nif", &rc, &err);
     CHECK(rc == 2);
 
+    // A loose file whose path is over 260 characters opens, by drive path and (Windows) by \\server\share path.
+    {
+        fs::path deep = dir / L"long";
+        for (int i = 0; i < 6; ++i) deep /= std::wstring(50, L'a' + i);
+        std::error_code lec;
+        fs::create_directories(skqe::platform::LongFsPath(deep), lec);
+        const fs::path longNif = deep / L"cube.nif";
+        CHECK(longNif.wstring().size() > 300);
+        {
+            std::ofstream f(skqe::platform::LongFsPath(longNif), std::ios::binary);
+            f.write(reinterpret_cast<const char*>(cubeBytes.data()), static_cast<std::streamsize>(cubeBytes.size()));
+        }
+        out = RunSkqeeditRc(L"nif inspect " + Q(longNif) + L" --what header", &rc, &err);
+        CHECK(rc == 0 && Contains(out, "\"header\""));
+        const std::wstring w = longNif.wstring();
+        if (w.size() > 2 && w[1] == L':') {
+            const fs::path unc(L"\\localhost\\" + std::wstring(1, w[0]) + L"$" + w.substr(2));
+            if (fs::is_regular_file(skqe::platform::LongFsPath(unc), lec)) {
+                out = RunSkqeeditRc(L"nif inspect " + Q(unc) + L" --what header", &rc, &err);
+                CHECK(rc == 0 && Contains(out, "\"header\""));
+            } else {
+                SKIP_TEST("the long UNC path test needs the administrative share of the temp drive");
+            }
+        }
+        fs::remove_all(skqe::platform::LongFsPath(dir / L"long"), lec);
+    }
+
     // Which file: a relative name under the Data folder, and the same name under the current folder, is refused.
     put(dir / L"data" / L"meshes" / L"z" / L"cube.nif", cubeBytes);
-    out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --data " + Q(dir / L"data"), &rc, &err);
-    CHECK(rc == 0 && Contains(err, "data\\meshes\\z\\cube.nif"));  // only under Data: that one, and it says so
+    out = RunSkqeeditRc(L"nif inspect " + Q(std::filesystem::path(L"meshes") / L"z" / L"cube.nif") + L" --what header --data " + Q(dir / L"data"), &rc, &err);
+    CHECK(rc == 0 && Contains(err, Sep("data\\meshes\\z\\cube.nif")));  // only under Data: that one, and it says so
     put(dir / L"cwd" / L"meshes" / L"z" / L"cube.nif", cubeBytes);
     {
         CwdGuard here(dir / L"cwd");  // the current folder is put back when the block ends, whatever happens in it
-        out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --data " + Q(dir / L"data"), &rc, &err);
-        CHECK(rc == 1 && out.empty() && Contains(err, "current folder") && Contains(err, "cwd\\meshes") && Contains(err, "data\\meshes"));
+        out = RunSkqeeditRc(L"nif inspect " + Q(std::filesystem::path(L"meshes") / L"z" / L"cube.nif") + L" --what header --data " + Q(dir / L"data"), &rc, &err);
+        CHECK(rc == 1 && out.empty() && Contains(err, "current folder") && Contains(err, Sep("cwd\\meshes")) && Contains(err, Sep("data\\meshes")));
     }
     out = RunSkqeeditRc(L"nif inspect " + Q(dir / L"data" / L"meshes" / L"z" / L"cube.nif") + L" --what header --data " + Q(dir / L"data"), &rc, &err);
-    CHECK(rc == 0 && Contains(err, "source: ") && Contains(err, "data\\meshes\\z\\cube.nif"));
+    CHECK(rc == 0 && Contains(err, "source: ") && Contains(err, Sep("data\\meshes\\z\\cube.nif")));
 
     // Archives: one holder is used and named; several are refused unless the user names one or asks for the game's winner.
     fs::path data2 = dir / L"data2";
     fs::create_directories(data2, ec);
     CHECK(WriteTestBsa(data2 / L"a.bsa", "meshes\\z", "cube.nif", cubeBytes));
-    out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --data " + Q(data2), &rc, &err);
+    out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --data " + Q(data2), &rc, &err);
     CHECK(rc == 0 && Contains(err, "a.bsa:meshes\\z\\cube.nif"));
     out = RunSkqeeditRc(L"nif inspect Meshes/Z/Cube.nif --what header --data " + Q(data2), &rc, &err);  // spelling does not matter
     CHECK(rc == 0 && Contains(err, "a.bsa:meshes\\z\\cube.nif"));
-    out = RunSkqeeditRc(L"nif inspect .\\data\\meshes\\z\\cube.nif --what header --data " + Q(data2), &rc, &err);  // nor a leading data\ or .\ (the prefix is not part of the name)
+    out = RunSkqeeditRc(L"nif inspect ./data/meshes/z/cube.nif --what header --data " + Q(data2), &rc, &err);  // nor a leading data\ or .\ (the prefix is not part of the name)
     CHECK(rc == 0);
     CHECK(WriteTestBsa(data2 / L"b.bsa", "meshes\\z", "cube.nif", cubeBytes));
-    out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --data " + Q(data2), &rc, &err);
+    out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --data " + Q(data2), &rc, &err);
     CHECK(rc == 1 && out.empty() && Contains(err, "2 archives") && Contains(err, "a.bsa:") && Contains(err, "b.bsa:"));
-    out = RunSkqeeditRc(L"nif inspect b.bsa:meshes\\z\\cube.nif --what header --data " + Q(data2), &rc, &err);  // named: fine
+    out = RunSkqeeditRc(L"nif inspect b.bsa:meshes/z/cube.nif --what header --data " + Q(data2), &rc, &err);  // named: fine
     CHECK(rc == 0 && Contains(err, "b.bsa:meshes\\z\\cube.nif"));
     // An archive named with a relative name that exists under the current folder and under Data is ambiguous too.
     {
         put(dir / L"cwd" / L"a.bsa", std::vector<uint8_t>{'x'});
         CwdGuard here(dir / L"cwd");
-        out = RunSkqeeditRc(L"nif inspect a.bsa:meshes\\z\\cube.nif --what header --data " + Q(data2), &rc, &err);
-        CHECK(rc == 1 && out.empty() && Contains(err, "current folder") && Contains(err, "cwd\\a.bsa") && Contains(err, "data2\\a.bsa"));
+        out = RunSkqeeditRc(L"nif inspect a.bsa:meshes/z/cube.nif --what header --data " + Q(data2), &rc, &err);
+        CHECK(rc == 1 && out.empty() && Contains(err, "current folder") && Contains(err, Sep("cwd\\a.bsa")) && Contains(err, Sep("data2\\a.bsa")));
     }
     // --game-winner needs the load order: without it nothing is loaded by name, and the message says so.
-    out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --game-winner --data " + Q(data2), &rc, &err);
+    out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --game-winner --data " + Q(data2), &rc, &err);
     CHECK(rc == 1 && out.empty() && Contains(err, "without --load-order") && Contains(err, "2 archives"));
     {
         std::ofstream lo(dir / L"plugins_none.txt");
         lo << "*c.esp\r\n";  // a plugin that loads neither
     }
-    out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --game-winner --load-order " + Q(dir / L"plugins_none.txt") + L" --data " + Q(data2), &rc, &err);
+    out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --game-winner --load-order " + Q(dir / L"plugins_none.txt") + L" --data " + Q(data2), &rc, &err);
     CHECK(rc == 1 && out.empty() && Contains(err, "no plugin of the load order"));
     {
         std::ofstream lo(dir / L"plugins.txt");
         lo << "*a.esp\r\n*b.esp\r\n";
     }
-    out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --game-winner --load-order " + Q(dir / L"plugins.txt") + L" --data " + Q(data2), &rc, &err);
+    out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --game-winner --load-order " + Q(dir / L"plugins.txt") + L" --data " + Q(data2), &rc, &err);
     CHECK(rc == 0 && Contains(err, "b.bsa:"));
     {
         std::ofstream lo(dir / L"plugins2.txt");
         lo << "*b.esp\r\n*a.esp\r\n";
     }
-    out = RunSkqeeditRc(L"nif inspect meshes\\z\\cube.nif --what header --game-winner --load-order " + Q(dir / L"plugins2.txt") + L" --data " + Q(data2), &rc, &err);
+    out = RunSkqeeditRc(L"nif inspect meshes/z/cube.nif --what header --game-winner --load-order " + Q(dir / L"plugins2.txt") + L" --data " + Q(data2), &rc, &err);
     CHECK(rc == 0 && Contains(err, "a.bsa:"));
     // The order function itself: ini archives first, then plugin archives in load order, the rest last.
     {
@@ -1349,7 +1383,7 @@ void TestNifCli() {
         }
         raw.resize(raw.size() - 100);  // the data runs past the end of the file
         put(data3 / L"c.bsa", raw);
-        out = RunSkqeeditRc(L"nif inspect c.bsa:meshes\\z\\cube.nif --data " + Q(data3), &rc, &err);
+        out = RunSkqeeditRc(L"nif inspect c.bsa:meshes/z/cube.nif --data " + Q(data3), &rc, &err);
         CHECK(rc == 1 && out.empty() && !Contains(err, "is not in"));
     }
     // A loose file over the cap is refused before it is read.
