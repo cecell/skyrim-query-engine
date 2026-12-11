@@ -3,6 +3,8 @@
 // column whose description says it holds a file is neither read nor on the list of fields left out on purpose. Regression rows
 // for DEBR and LENS, which the first version missed. The version checks: a schema 19 plugin database and a schema 6 assets
 // database are refused with "rebuild". Included from tests/test_skqe.cpp after Sub / Rec / Group / Header.
+#include <papyrus/pex.hpp>
+
 namespace assetrefs {
 
 struct ExpectedField {
@@ -533,6 +535,111 @@ inline void RunHkx() {
         sqlite3_close(h);
     }
     if (!getenv("SKQE_TEST_KEEP")) tfs::remove_all(dir, ec);
+}
+
+// ---- build-assets schema 7: the forms a script fetches ----
+
+// A compiled script written with skqe-papyrus-tools' writer: OnInit makes the calls the tables are about.
+inline std::string FetchingScript(const char* name, const char* parent) {
+    namespace pex = papyrus::pex;
+    pex::Script sc;
+    auto str = [&](const char* t) {
+        pex::StrIdx i = 0;
+        sc.intern(t, i);
+        return i;
+    };
+    const pex::StrIdx empty = str("");
+    sc.header.sourceName = std::string(name) + ".psc";
+    sc.header.userName = "user";
+    sc.header.computerName = "machine";
+    pex::Object o;
+    o.name = str(name);
+    o.parent = parent ? str(parent) : empty;
+    o.docString = empty;
+    o.autoState = empty;
+    pex::State st;
+    st.name = empty;
+    pex::NamedFunction nf;
+    nf.name = str("OnInit");
+    nf.body.returnType = str("None");
+    nf.body.docString = empty;
+    auto call = [&](const char* cls, const char* fn, std::vector<pex::Value> args) {
+        pex::Instruction ins;
+        ins.op = pex::Opcode::CallStatic;
+        ins.args = {pex::Value::identifier(str(cls)), pex::Value::identifier(str(fn)), pex::Value::identifier(str("::temp0"))};
+        for (const auto& a : args) ins.args.push_back(a);
+        nf.body.code.push_back(ins);
+    };
+    auto id = [&](const char* v) { return pex::Value::identifier(str(v)); };
+    auto text = [&](const char* v) { return pex::Value::string(str(v)); };
+    call("Game", "GetFormFromFile", {pex::Value::integer(0x800), text("Fix.ESP")});             // literal, literal plugin
+    call("Game", "GetForm", {pex::Value::integer(0x00012345)});                                 // load-order id, no plugin
+    call("JMap", "getForm", {id("obj"), id("key")});                                            // JContainers: not a plugin form
+    call("Game", "GetFormFromFile", {id("::temp1"), id("pluginVar")});                          // computed id and plugin
+    call("Quest", "GetQuest", {text("MyQuest")});                                               // by EditorID
+    call("Keyword", "GetKeyword", {id("::temp2")});                                             // by a computed EditorID
+    call("Game", "GetModByName", {text("Dep.esp")});                                            // by plugin name
+    call("MyWrapper", "Fetch", {pex::Value::integer(0x1234), text("Other.esm")});               // int, then a plugin: a wrapper
+    st.functions.push_back(nf);
+    o.states.push_back(st);
+    sc.objects.push_back(o);
+    std::vector<uint8_t> bytes;
+    std::string err;
+    CHECK(pex::write(sc, bytes, &err) == pex::Status::Ok);
+    return std::string(bytes.begin(), bytes.end());
+}
+
+inline void RunPex() {
+    auto dir = tfs::temp_directory_path() / ("skqe_tests_pexrefs_" + std::to_string(skqe::platform::ProcessId()));
+    std::error_code ec;
+    tfs::remove_all(dir, ec);
+    tfs::create_directories(dir / "Data");
+    const std::wstring root = dir.wstring() + L"\\";
+    const std::wstring data = root + L"Data\\";
+    WriteFile(data + L"scripts\\fixscript.pex", FetchingScript("FixScript", "Quest"));
+    WriteFile(data + L"scripts\\plain.pex", FetchingScript("Plain", nullptr));
+    AssetOptions a;
+    a.out = root + L"a.db";
+    a.data = data;
+    a.quiet = true;
+    std::string err;
+    CHECK(BuildAssets(a, &err) == 0);
+    sqlite3* h = nullptr;
+    CHECK(skqe::SqliteOpen16(a.out, &h) == SQLITE_OK);
+    if (!h) return;
+    const std::string fileOf = "(SELECT f.file_id FROM files f JOIN paths p ON p.path_id = f.path_id WHERE p.path = 'scripts\\fixscript.pex')";
+    // pex.parent_path is the file of the parent script, searchable as it is.
+    CHECK(Q(h, "SELECT script_name, parent_script, parent_path FROM pex WHERE script_name = 'FixScript'")[0] ==
+          (std::vector<std::string>{"FixScript", "Quest", "scripts\\quest.pex"}));
+    CHECK(Q(h, "SELECT parent_path FROM pex WHERE script_name = 'Plain'")[0][0] == "NULL");
+    CHECK(Q(h, "SELECT count(*) FROM pex WHERE parent_path = 'scripts\\quest.pex'")[0][0] == "1");
+    // The fetches by number: JContainers' getForm is left out; the computed ones are rows with NULLs.
+    auto r = Q(h, "SELECT idx, function, callee, kind, raw_id, form_id, plugin, plugin_kind, plugin_variable FROM pex_form_refs WHERE file_id = " + fileOf + " ORDER BY idx");
+    CHECK(r.size() == 4);
+    if (r.size() == 4) {
+        CHECK(r[0] == (std::vector<std::string>{"0", "OnInit", "Game.GetFormFromFile", "literal", "2048", "2048", "fix.esp", "literal", "NULL"}));
+        CHECK(r[1] == (std::vector<std::string>{"1", "OnInit", "Game.GetForm", "literal", "74565", "74565", "NULL", "none", "NULL"}));
+        CHECK(r[2] == (std::vector<std::string>{"2", "OnInit", "Game.GetFormFromFile", "dynamic", "NULL", "NULL", "NULL", "variable", "pluginVar"}));
+        CHECK(r[3][2] == "MyWrapper.Fetch" && r[3][3] == "literal" && r[3][5] == "4660" && r[3][6] == "other.esm");
+    }
+    // The lookups by EditorID and by mod name, with the literal (NULL when computed), compared without case.
+    r = Q(h, "SELECT idx, callee, kind, arg FROM pex_lookups WHERE file_id = " + fileOf + " ORDER BY idx");
+    CHECK(r.size() == 3);
+    if (r.size() == 3) {
+        CHECK(r[0] == (std::vector<std::string>{"0", "Quest.GetQuest", "editor_id", "MyQuest"}));
+        CHECK(r[1] == (std::vector<std::string>{"1", "Keyword.GetKeyword", "editor_id", "NULL"}));
+        CHECK(r[2] == (std::vector<std::string>{"2", "Game.GetModByName", "mod_name", "Dep.esp"}));
+    }
+    CHECK(Q(h, "SELECT count(*) FROM pex_lookups WHERE arg = 'myquest'")[0][0] == "2");  // both scripts
+    CHECK(Q(h, "SELECT count(*) FROM pex_form_refs WHERE plugin = 'fix.esp' AND form_id = 2048")[0][0] == "2");
+    {
+        std::string plan;
+        for (const auto& row : Q(h, "EXPLAIN QUERY PLAN SELECT * FROM pex_form_refs WHERE plugin = 'fix.esp' AND form_id = 2048")) plan += row.back();
+        CHECK(plan.find("pex_form_refs_form") != std::string::npos);
+    }
+    CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'pex_form_refs' AND description IS NOT NULL")[0][0] == "14");
+    sqlite3_close(h);
+    tfs::remove_all(dir, ec);
 }
 
 }  // namespace assetrefs

@@ -1386,6 +1386,19 @@ WHAT IS IN IT (schema version 7)
              in shapes or skin partitions: SE cannot use them), both
              (NiTriShape without strips, or no geometry), unknown; Cathedral
              Assets Optimizer's rule, never the BS version.
+  pex        script_name, parent_script, parent_path (scripts\<parent>.pex).
+  pex_form_refs  where a compiled script fetches a form by number and plugin
+             name: Game.GetFormFromFile, GetForm, GetFormEx and wrappers that
+             pass an integer, then a plugin name (not JContainers' getForm).
+             One row per call: callee, kind (literal | propagated |
+             property_default | dynamic), raw_id, form_id (low 24 bits), plugin
+             (lower case, NULL when computed), plugin_kind, object, state,
+             function, ip. idx: plugin, form_id. A form fetched this way is
+             used whatever any plugin says.
+  pex_lookups    the same for a form fetched by EditorID (Quest.GetQuest,
+             Keyword.GetKeyword, GetFormFromEditorID: kind editor_id) or a
+             plugin by name (Game.GetModByName: mod_name); arg is the literal
+             (NULL when computed), compared without case.
   hkx_refs   the names that link Havok files, one row per name: a project's
              characters, a character's behaviour graph, skeleton, ragdoll and
              animations, a graph's clips, the graphs it calls and the .kf

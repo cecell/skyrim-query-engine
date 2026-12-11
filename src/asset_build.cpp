@@ -20,6 +20,7 @@
 
 #include <asset/metadata.hpp>
 #include <bsa/reader.hpp>
+#include <papyrus/analysis.hpp>
 
 #include "asset_facts.h"
 #include "asset_readers.h"
@@ -290,13 +291,13 @@ void WalkRoots(std::vector<Root>* roots, int threads, std::vector<std::vector<Lo
 
 // ---- Rows flowing from the read workers to the writer ----
 
-enum Table { kArchives, kDds, kTga, kNif, kNifTextures, kAudio, kPex, kHkx, kTri, kTriMorphs, kLip, kHkxNames, kNifRefs, kHkxRefs, kTableCount };
+enum Table { kArchives, kDds, kTga, kNif, kNifTextures, kAudio, kPex, kHkx, kTri, kTriMorphs, kLip, kHkxNames, kNifRefs, kHkxRefs, kPexFormRefs, kPexLookups, kTableCount };
 const char* kTableNames[kTableCount] = {"archives", "dds", "tga", "nif", "nif_textures", "audio", "pex", "hkx", "tri",
-                                        "tri_morphs", "lip", "hkx_names", "nif_refs", "hkx_refs"};
-const int kTableColumns[kTableCount] = {9, 11, 7, 11, 8, 10, 3, 15, 7, 4, 3, 7, 9, 8};
+                                        "tri_morphs", "lip", "hkx_names", "nif_refs", "hkx_refs", "pex_form_refs", "pex_lookups"};
+const int kTableColumns[kTableCount] = {9, 11, 7, 11, 8, 10, 4, 15, 7, 4, 3, 7, 9, 8, 14, 9};
 // The columns of the tables that existed before schema 7 when other writers (skqe corpus add-files) take the rows: they read
 // these many cells (src/asset_facts.h); the rows of any table not listed here are not theirs.
-const int kLegacyColumns[kTableCount] = {9, 11, 7, 11, 6, 10, 3, 15, 7, 4, 3, 7, 0, 0};
+const int kLegacyColumns[kTableCount] = {9, 11, 7, 11, 6, 10, 3, 15, 7, 4, 3, 7, 0, 0, 0, 0};
 
 struct FileRow {
     int64_t id = 0;
@@ -414,6 +415,63 @@ void NifNameRows(int64_t id, const asset::NifBody& body, std::vector<TableRow>* 
     }
 }
 
+// pex_form_refs and pex_lookups rows of one compiled script: where it fetches a form by a number and a plugin name, and by an
+// EditorID or a mod name. The reading is skqe-papyrus-tools' (papyrus::pex).
+//   pex_form_refs: Game.GetFormFromFile, Game.GetForm, Game.GetFormEx and any call that passes an integer and then a plugin
+//     name (wrappers in mods); not the getForm of JContainers' JMap / JArray / JFormDB, which read stored values.
+//   pex_lookups: Quest.GetQuest, Keyword.GetKeyword, any GetFormFromEditorID (editor_id), Game.GetModByName and
+//     GetLightModByName (mod_name), with the literal text when the call has one.
+void PexCallRows(int64_t id, const uint8_t* d, size_t n, std::vector<TableRow>* rows) {
+    papyrus::pex::Script script;
+    if (papyrus::pex::read(d, n, script) != papyrus::pex::Status::Ok) return;
+    int64_t idx = 0;
+    for (const auto& r : papyrus::pex::find_form_refs(script)) {
+        const size_t dot = r.callee.rfind('.');
+        const std::string fn = Lower(dot == std::string::npos ? r.callee : r.callee.substr(dot + 1));
+        const std::string cls = dot == std::string::npos ? "" : Lower(r.callee.substr(0, dot));
+        if ((fn == "getform" || fn == "getformex") && cls != "game") continue;
+        std::string kind = papyrus::pex::to_string(r.kind);
+        for (char& c : kind) c = c == '-' ? '_' : c;
+        const bool known = r.kind != papyrus::pex::RefKind::Dynamic;
+        const uint32_t raw = static_cast<uint32_t>(r.formId);
+        const bool hasPlugin = !r.plugin.empty();
+        rows->push_back({kPexFormRefs,
+                         {Cell::Int(id), Cell::Int(idx++), Cell::Text(NameText(r.object)), Cell::Text(NameText(r.state)),
+                          Cell::Text(NameText(r.function)), Cell::Int(r.ip), Cell::Text(NameText(r.callee)), Cell::Text(kind),
+                          known ? Cell::Int(raw) : Cell(), known ? Cell::Int(raw & 0xFFFFFFu) : Cell(),
+                          r.pluginLiteral ? Cell::Text(Lower(NameText(r.plugin))) : Cell(),
+                          Cell::Text(r.pluginLiteral ? "literal" : hasPlugin ? "variable" : "none"),
+                          OptText(NameText(r.variable)), hasPlugin && !r.pluginLiteral ? Cell::Text(NameText(r.plugin)) : Cell()}});
+    }
+    idx = 0;
+    auto scan = [&](const papyrus::pex::Function& f, const std::string& object, const std::string& state, const std::string& function) {
+        for (size_t ip = 0; ip < f.code.size(); ++ip) {
+            const auto& ins = f.code[ip];
+            if (ins.op != papyrus::pex::Opcode::CallStatic || ins.args.size() < 3) continue;
+            const std::string cname(script.str(ins.args[0].str())), fname(script.str(ins.args[1].str()));
+            const std::string cls = Lower(cname), fn = Lower(fname);
+            const char* kind = (cls == "quest" && fn == "getquest") || (cls == "keyword" && fn == "getkeyword") || fn == "getformfromeditorid" ? "editor_id"
+                               : cls == "game" && (fn == "getmodbyname" || fn == "getlightmodbyname")                                              ? "mod_name"
+                                                                                                                                                : nullptr;
+            if (!kind) continue;
+            const bool literal = ins.args.size() > 3 && ins.args[3].type == papyrus::pex::ValueType::String;
+            rows->push_back({kPexLookups,
+                             {Cell::Int(id), Cell::Int(idx++), Cell::Text(NameText(object)), Cell::Text(NameText(state)),
+                              Cell::Text(NameText(function)), Cell::Int(static_cast<int64_t>(ip)), Cell::Text(NameText(cname + "." + fname)),
+                              Cell::Text(kind), literal ? Cell::Text(NameText(std::string(script.str(ins.args[3].str())))) : Cell()}});
+        }
+    };
+    for (const auto& o : script.objects) {
+        const std::string object(script.str(o.name));
+        for (const auto& st : o.states)
+            for (const auto& nf : st.functions) scan(nf.body, object, std::string(script.str(st.name)), std::string(script.str(nf.name)));
+        for (const auto& pr : o.properties) {
+            if (pr.getter) scan(*pr.getter, object, "", std::string(script.str(pr.name)) + ".get");
+            if (pr.setter) scan(*pr.setter, object, "", std::string(script.str(pr.name)) + ".set");
+        }
+    }
+}
+
 // `full`: every table of build-assets (nif_refs, and the textures of the sky shaders, NiSourceTexture and the .btr / .bto LOD
 // meshes). False for the writers of other databases that read the same facts (src/asset_facts.h), which keep the rows of
 // schema 6.
@@ -520,7 +578,9 @@ std::string ReadFacts(int64_t id, const std::string& ext, const uint8_t* d, size
         assets::PexInfo i;
         std::string err;
         if (!assets::ReadPex(d, n, &i, &err)) return err;
-        rows->push_back({kPex, {Cell::Int(id), Cell::Text(i.scriptName), OptText(i.parentScript)}});
+        rows->push_back({kPex, {Cell::Int(id), Cell::Text(i.scriptName), OptText(i.parentScript),
+                                i.parentScript.empty() ? Cell() : Cell::Text("scripts\\" + Lower(NameText(i.parentScript)) + ".pex")}});
+        if (full) PexCallRows(id, d, n, rows);
         return err;
     } else if (ext == "hkx") {
         asset::HkxInfo i;
@@ -904,7 +964,12 @@ CREATE TABLE voice(
 CREATE TABLE facegen(
   file_id INTEGER PRIMARY KEY, kind TEXT NOT NULL,
   plugin TEXT NOT NULL, object_id INTEGER NOT NULL);
-CREATE TABLE pex(file_id INTEGER PRIMARY KEY, script_name TEXT, parent_script TEXT);
+CREATE TABLE pex(file_id INTEGER PRIMARY KEY, script_name TEXT, parent_script TEXT, parent_path TEXT);
+CREATE TABLE pex_form_refs(file_id INTEGER NOT NULL, idx INTEGER NOT NULL, object TEXT, state TEXT, function TEXT, ip INTEGER,
+  callee TEXT NOT NULL, kind TEXT NOT NULL, raw_id INTEGER, form_id INTEGER, plugin TEXT, plugin_kind TEXT NOT NULL,
+  variable TEXT, plugin_variable TEXT, PRIMARY KEY(file_id, idx)) WITHOUT ROWID;
+CREATE TABLE pex_lookups(file_id INTEGER NOT NULL, idx INTEGER NOT NULL, object TEXT, state TEXT, function TEXT, ip INTEGER,
+  callee TEXT NOT NULL, kind TEXT NOT NULL, arg TEXT COLLATE NOCASE, PRIMARY KEY(file_id, idx)) WITHOUT ROWID;
 CREATE TABLE hkx(file_id INTEGER PRIMARY KEY, havok_version TEXT, pointer_size INTEGER,
   game TEXT, is_valid INTEGER, content TEXT, duration REAL, frame_count INTEGER,
   annotation_count INTEGER, variable_count INTEGER, transform_tracks INTEGER, float_tracks INTEGER,
@@ -1000,6 +1065,11 @@ const AssetExtra kAssetExtras[] = {
      "CREATE INDEX nif_textures_name ON nif_textures(name);"},
     {"nif_refs_path", "index nif_refs(path_id): which meshes name a file", "CREATE INDEX nif_refs_path ON nif_refs(path_id);"},
     {"nif_refs_name", "index nif_refs(name): which meshes name a file, by its file name", "CREATE INDEX nif_refs_name ON nif_refs(name);"},
+    {"pex_parent_path", "index pex(parent_path): the scripts that extend a script", "CREATE INDEX pex_parent_path ON pex(parent_path);"},
+    {"pex_form_refs_form", "index pex_form_refs(plugin, form_id): the scripts that fetch a form",
+     "CREATE INDEX pex_form_refs_form ON pex_form_refs(plugin, form_id);"},
+    {"pex_lookups_arg", "index pex_lookups(arg): the scripts that fetch a form by EditorID or mod name",
+     "CREATE INDEX pex_lookups_arg ON pex_lookups(arg);"},
     {"hkx_refs_file", "index hkx_refs(file_id): the names a Havok file holds", "CREATE INDEX hkx_refs_file ON hkx_refs(file_id);"},
     {"hkx_refs_path", "index hkx_refs(path_id): which Havok files name a file", "CREATE INDEX hkx_refs_path ON hkx_refs(path_id);"},
     {"hkx_refs_name", "index hkx_refs(name): which Havok files name a file, by its file name", "CREATE INDEX hkx_refs_name ON hkx_refs(name);"},
@@ -1020,7 +1090,9 @@ const char* kTableDocs[][3] = {
     {"audio", "detail", "WAV / XWM / FUZ headers."},
     {"voice", "detail", "Voice files, from the path: Sound\\Voice\\<plugin>\\<voicetype>\\<x>_<formid>_<n>.<ext>."},
     {"facegen", "detail", "FaceGen files, from the path: FaceGenData\\FaceGeom|FaceTint\\<plugin>\\<formid>.nif|.dds."},
-    {"pex", "detail", "Compiled Papyrus scripts: the script and the script it extends."},
+    {"pex", "detail", "Compiled Papyrus scripts: the script and the script it extends (parent_path: its file)."},
+    {"pex_form_refs", "detail", "Where a script fetches a form by a number and a plugin name (Game.GetFormFromFile, GetForm, GetFormEx and wrappers that pass an integer, then a plugin name): one row per call, the literals as the script holds them. A form fetched this way is used whatever any plugin says."},
+    {"pex_lookups", "detail", "Where a script fetches a form by an EditorID (Quest.GetQuest, Keyword.GetKeyword, GetFormFromEditorID) or a plugin by name (Game.GetModByName, GetLightModByName): one row per call, arg the literal text (NULL when computed)."},
     {"hkx", "detail", "Havok packfiles: header, content kind, animation duration / frames / tracks, and how many annotations, behaviour events and variables, clip animations and character animations it holds."},
     {"hkx_refs", "detail", "The names that link Havok files: a project's characters, a character's behaviour graph, skeleton, ragdoll and animations, a behaviour graph's clips, called behaviour graphs and .kf sequences. One row per name as the file stores it (project_file_id NULL), and one row per project that reaches the file with the name resolved to a plain normalized path (relative to that project's folder, ..\\ resolved)."},
     {"hkx_names", "detail", "Every name a Havok packfile carries: its object classes, animation annotations (with their times), behaviour events and variables (with their types), character properties, clip generators' animations and a character's animation list."},
@@ -1117,6 +1189,28 @@ const char* kColumnDocs[][5] = {
     {"facegen", "object_id", "the NPC's object id (low 24 bits of the file name)", nullptr, nullptr},
     {"pex", "script_name", "the script (object) name", nullptr, nullptr},
     {"pex", "parent_script", "the script it extends; NULL when none", nullptr, nullptr},
+    {"pex", "parent_path", "the file of that script: scripts\\<lower case name>.pex; NULL when none", nullptr, "joins paths.path"},
+    {"pex_form_refs", "idx", "order within the script", nullptr, nullptr},
+    {"pex_form_refs", "object", "the script (object) name", nullptr, nullptr},
+    {"pex_form_refs", "state", "the state of the function ('' = the default state)", nullptr, nullptr},
+    {"pex_form_refs", "function", "the function; Prop.get / Prop.set for a property accessor", nullptr, nullptr},
+    {"pex_form_refs", "ip", "instruction number of the call", nullptr, nullptr},
+    {"pex_form_refs", "callee", "Game.GetFormFromFile, Game.GetForm, Game.GetFormEx, or the wrapper called", nullptr, nullptr},
+    {"pex_form_refs", "kind", "how the number is known: literal (an operand of the call) | propagated (a variable assigned a literal) | property_default (an auto property or script variable never assigned) | dynamic (computed or passed in)", nullptr, nullptr},
+    {"pex_form_refs", "raw_id", "the integer as the script holds it (32 bits, the load order byte included); NULL when dynamic", nullptr, nullptr},
+    {"pex_form_refs", "form_id", "raw_id & 0xFFFFFF, the id inside the plugin (a light plugin's: the low 12 bits); NULL when dynamic", nullptr, nullptr},
+    {"pex_form_refs", "plugin", "the plugin file name, lower case, when the script passes a literal; NULL otherwise (GetForm and GetFormEx name none)", nullptr, nullptr},
+    {"pex_form_refs", "plugin_kind", "literal | variable (computed or passed in: plugin_variable names it) | none", nullptr, nullptr},
+    {"pex_form_refs", "variable", "the variable that holds the number (propagated, property_default)", nullptr, nullptr},
+    {"pex_form_refs", "plugin_variable", "the variable that holds the plugin name when plugin_kind is variable", nullptr, nullptr},
+    {"pex_lookups", "idx", "order within the script", nullptr, nullptr},
+    {"pex_lookups", "object", "the script (object) name", nullptr, nullptr},
+    {"pex_lookups", "state", "the state of the function ('' = the default state)", nullptr, nullptr},
+    {"pex_lookups", "function", "the function; Prop.get / Prop.set for a property accessor", nullptr, nullptr},
+    {"pex_lookups", "ip", "instruction number of the call", nullptr, nullptr},
+    {"pex_lookups", "callee", "Quest.GetQuest, Keyword.GetKeyword, ...GetFormFromEditorID, Game.GetModByName, Game.GetLightModByName", nullptr, nullptr},
+    {"pex_lookups", "kind", "editor_id | mod_name", nullptr, nullptr},
+    {"pex_lookups", "arg", "the literal the script passes (compared without case); NULL when computed", nullptr, "forms.edid = arg for an editor_id"},
     {"hkx", "havok_version", "\"hk_2010.2.0-r1\"", nullptr, nullptr},
     {"hkx", "pointer_size", "4 or 8", nullptr, nullptr},
     {"hkx", "game", "le (4-byte pointers) | se (8)", nullptr, nullptr},
@@ -1610,7 +1704,7 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
 }
 
 const char* const kDetailTables[] = {"archives", "dds", "tga", "nif", "nif_textures", "nif_refs", "audio", "lip", "voice",
-                                     "facegen", "pex", "hkx", "hkx_names", "hkx_refs", "tri", "tri_morphs"};
+                                     "facegen", "pex", "pex_form_refs", "pex_lookups", "hkx", "hkx_names", "hkx_refs", "tri", "tri_morphs"};
 
 // Writes file rows (interning their paths) and detail rows, on one thread.
 // A build starts with no paths; a sync looks existing ones up and numbers

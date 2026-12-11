@@ -117,10 +117,11 @@ SOFTWARE.
 
 ## Companion libraries
 
-Both are by the author of `skqe`, under GPL-3.0, and are compiled into `skqe.exe`:
+All three are by the author of `skqe`, under GPL-3.0 (the last: GPL-3.0-only), and are compiled into `skqe.exe`:
 
 - [bsa-reader](https://github.com/cecell/bsa-reader): reads BSA archives.
 - [beth-asset-metadata](https://github.com/cecell/beth-asset-metadata): reads asset file headers.
+- [skqe-papyrus-tools](https://github.com/cecell/skqe-papyrus-tools): reads compiled Papyrus scripts (only its library; `build-assets` takes the form lookups from them).
 
 ## Trademarks
 

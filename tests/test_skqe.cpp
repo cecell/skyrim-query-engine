@@ -2251,6 +2251,7 @@ int TestsMain(int argc, wchar_t** argv) {
         assetrefs::Run();
     assetrefs::RunAssets();
     assetrefs::RunHkx();
+    assetrefs::RunPex();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
@@ -2326,6 +2327,7 @@ int TestsMain(int argc, wchar_t** argv) {
     assetrefs::Run();
     assetrefs::RunAssets();
     assetrefs::RunHkx();
+    assetrefs::RunPex();
     if (trace) fprintf(stderr, "test: %s\n", "vortexskip::Run");
     vortexskip::Run();
     if (trace) fprintf(stderr, "test: %s\n", "invalidrefs::Run");

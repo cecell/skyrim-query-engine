@@ -39,6 +39,19 @@ FetchContent_Declare(asset_metadata
     GIT_REPOSITORY ${SKQE_ASSET_METADATA_REPO}
     GIT_TAG ${SKQE_ASSET_METADATA_TAG})
 FetchContent_MakeAvailable(asset_metadata)
+# skqe-papyrus-tools (GPL-3.0-only, github.com/cecell/skqe-papyrus-tools): the compiled-script reader (papyrus::pex::read) and
+# find_form_refs, which build-assets uses for pex_form_refs and pex_lookups. Only its library is built (its pex command line tool
+# needs skqe itself, which this project is). Pinned to a commit of its main (v0.97, release workflow tweaks); changes go to that
+# repo, then bump this pin. A local checkout can be tried without editing this file:
+# -DSKQE_PAPYRUS_REPO=C:/projects/skqe-papyrus-decompiler -DSKQE_PAPYRUS_TAG=<commit>
+set(SKQE_PAPYRUS_REPO "https://github.com/cecell/skqe-papyrus-tools.git" CACHE STRING "skqe-papyrus-tools: the git repository to fetch")
+set(SKQE_PAPYRUS_TAG 4a0aa2016516e39a6f87ad47475cef0d98785c09 CACHE STRING "skqe-papyrus-tools: the commit")
+set(SKQE_PAPYRUS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(SKQE_PAPYRUS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(skqe_papyrus
+    GIT_REPOSITORY ${SKQE_PAPYRUS_REPO}
+    GIT_TAG ${SKQE_PAPYRUS_TAG})
+FetchContent_MakeAvailable(skqe_papyrus)
 
 # mimalloc (MIT, github.com/microsoft/mimalloc): the executables' operator new / delete, so the worker threads of a scan (skqe-w profile,
 # skqe bash-tags) do not queue on the process heap's lock. Pinned to the commit of tag v2.2.4; built static, for the static CRT (/MT), with
@@ -234,7 +247,7 @@ if(SKQE_EMBED_DATA)
 else()
     target_sources(skqe PRIVATE src/embedded_data_stub.cpp)
 endif()
-target_link_libraries(skqe PUBLIC sqlite3 PRIVATE bsa::reader asset::metadata)
+target_link_libraries(skqe PUBLIC sqlite3 PRIVATE bsa::reader asset::metadata skqe::papyrus)
 
 # PostgreSQL (libpq) for skqe corpus add / pg-schema (src/corpus_pg.h):
 #   SKQE_PG=AUTO (default) built when find_package(PostgreSQL) finds libpq; otherwise skqe builds and works as before
@@ -363,7 +376,7 @@ add_custom_target(skqe_ut_reference ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/ut_r
 # Unit tests: hand-built valid and damaged plugins / strings files.
 enable_testing()
 add_executable(skqe_tests tests/test_skqe.cpp)
-target_link_libraries(skqe_tests PRIVATE skqe)
+target_link_libraries(skqe_tests PRIVATE skqe skqe::papyrus)  # (the pex fixtures are written with its writer)
 skqe_use_allocator(skqe_tests)
 add_dependencies(skqe_tests skqe_cli)  # the snapshot tests run skqe.exe
 add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json)
