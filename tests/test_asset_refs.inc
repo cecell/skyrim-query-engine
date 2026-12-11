@@ -93,6 +93,7 @@ inline void Run() {
         for (const auto& r : Q(h, "SELECT name FROM pragma_table_info('asset_refs') ORDER BY cid")) cols += r[0] + ",";
         CHECK(cols == "form_key,plugin_no,path,path_id,form_id,idx,kind,raw,name,alt,");
         CHECK(Q(h, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('asset_refs_path', 'asset_refs_name', 'asset_refs_form')")[0][0] == "3");
+        CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'asset_refs' AND description IS NULL")[0][0] == "0");  // the dictionary says what each is
     }
     // STAT: the model normalized, raw as stored; MNAM one row per level with its position (the empty level has none).
     {

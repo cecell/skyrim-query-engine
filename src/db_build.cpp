@@ -2951,7 +2951,21 @@ static bool WriteViewsAndDictionary(Db& db, const Schema& schema, const PatternC
                  "NULL, NULL, NULL "
                  "FROM st_tables m, pragma_table_info(m.table_name) p;"
                  "UPDATE st_columns SET notes = '" + std::string(kBlobNote) + "' "
-                 "WHERE table_name = 'subrecord_raw' AND column_name = 'bytes'",
+                 "WHERE table_name = 'subrecord_raw' AND column_name = 'bytes';"
+                 "UPDATE st_columns SET description = CASE column_name "
+                 "WHEN 'form_key' THEN 'the form (owner plugin_no * 16777216 + object ID)' "
+                 "WHEN 'plugin_no' THEN 'the plugin this occurrence is recorded in' "
+                 "WHEN 'path' THEN 'the plain normalized path: lower case, backslashes, from Data (meshes\\..., textures\\..., sound\\..., scripts\\<name>.pex); joins assets paths.path' "
+                 "WHEN 'path_id' THEN 'the field this name comes from (ref_paths: record type and subrecord)' "
+                 "WHEN 'form_id' THEN 'forms.id of the occurrence; NULL for the plugin header' "
+                 "WHEN 'idx' THEN 'position inside the field: the list row, the VMAD script, the LOD level of STAT.MNAM; 0 for a single value' "
+                 "WHEN 'kind' THEN 'nif | texture | animation | sound | script | other (by the extension)' "
+                 "WHEN 'raw' THEN 'the name as the plugin stores it' "
+                 "WHEN 'name' THEN 'the file name alone, lower case: WHERE name = ''sword.nif'' (indexed, no LIKE)' "
+                 "WHEN 'alt' THEN '0 = the name the plugin gives; 1 = the .xwm the game plays when a sound field names a .wav that is not there' END, "
+                 "refers_to = CASE column_name WHEN 'form_id' THEN 'forms.id' WHEN 'path_id' THEN 'ref_paths.path_id' "
+                 "WHEN 'plugin_no' THEN 'plugins.plugin_no' END "
+                 "WHERE table_name = 'asset_refs'",
                  error))
         return false;
     for (const auto& t : schema.tables()) {
