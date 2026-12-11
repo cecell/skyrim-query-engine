@@ -22,7 +22,7 @@ bool ParseTierFilter(const std::string& text, TierSet* out, std::string* error);
 
 // "benign", "warning", "serious", "critical"; "?" for another number.
 const char* TierName(int tier);
-// The set the way --tier takes it: "2-4", "1,3,4" -> "1,3,4".
+// The set written the way --tier takes it: "3", "2,3", "2-4", "1,3,4".
 std::string TierSetText(TierSet set);
 
 }  // namespace checks
