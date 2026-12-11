@@ -1618,6 +1618,7 @@ Creation Club ones: 25433 meshes, 7705 Havok files, 35665 textures) the check fi
 | AS-NIF-001 | 4 | Skyrim LE geometry: a NiTriStrips shape, or strips in a skin partition | 0 |
 | AS-NIF-002 | 3 | a mesh that cannot be read (damaged, or not a NIF) | 0 |
 | AS-NIF-003 | 2 | a NIF of another version (not Skyrim's) | 0 |
+| AS-NIF-004 | 3 | a skinned mesh still in the LE layout (NiTriShape with a skin, no strips): not converted for SE | 0 |
 | AS-HKX-001 | 4 | a 32-bit (Skyrim LE) Havok file | 0 |
 | AS-HKX-002 | 3 | a Havok file that is XML or damaged | 0 |
 | AS-HKX-003 | 1 | a Havok tagfile instead of a packfile | 6 |
