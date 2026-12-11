@@ -132,8 +132,9 @@ void TestRuleTable() {
         CHECK(r.tier >= 1 && r.tier <= 4);
         CHECK(skqe::assets::IsCheckedAsset(r.type));
         CHECK(std::string(r.what).size() > 3 && std::string(r.why).size() > 3 && std::string(r.why).find('\n') == std::string::npos);
-        // Only the two Skyrim LE checks have the evidence of a crash.
-        CHECK((r.tier == 4) == (std::string(r.id) == "AS-NIF-001" || std::string(r.id) == "AS-HKX-001"));
+        // Tier 4: the two Skyrim LE checks, and a mesh or Havok file the game cannot load at all.
+        const std::string id = r.id;
+        CHECK((r.tier == 4) == (id == "AS-NIF-001" || id == "AS-NIF-002" || id == "AS-NIF-003" || id == "AS-HKX-001" || id == "AS-HKX-002"));
     }
     CHECK(ids.size() == 16);
 }
@@ -314,6 +315,19 @@ void TestCommand() {
     CHECK(rc == 0 && Findings(v) == (std::set<std::string>{"AS-DDS-008 wide.dds", "AS-DDS-005 packed.bsa:textures\\t\\cut.dds"}));
     v = Json(Q(mod) + L" --tier 1,4", &rc);
     CHECK(rc == 1 && Findings(v).size() == 3);
+    // A mesh or Havok file the game cannot load is tier 4: exit 1 without --strict.
+    {
+        const fs::path unl = dir / L"unloadable";
+        Put(unl / L"junk.nif", Chars("not a mesh at all, just text that goes on for a while\n"));
+        Put(unl / L"fo3.nif", Nif("NiTriShape", 11, 34));
+        Put(unl / L"xml.hkx", Chars(std::string(200, 'x')));
+        v = Json(Q(unl), &rc);
+        CHECK(rc == 1 && Findings(v) == (std::set<std::string>{"AS-NIF-002 junk.nif", "AS-NIF-003 fo3.nif", "AS-HKX-002 xml.hkx"}));
+        if (const Value* list = v.Find("findings"))
+            for (const Value& f : list->Items()) CHECK(f.Find("tier")->AsInt() == 4);
+        v = Json(Q(unl / L"junk.nif"), &rc);
+        CHECK(rc == 1);
+    }
     // --summary: no list.
     v = Json(Q(mod) + L" --summary", &rc);
     CHECK(rc == 1 && !v.Find("findings") && v.Find("counts"));
