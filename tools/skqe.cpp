@@ -1366,7 +1366,7 @@ WINNERS
   <Plugin>.bsa and <Plugin> - Textures.bsa of active plugins, in load
   order. Paths the game does not see have no winner.
 
-WHAT IS IN IT (schema version 6)
+WHAT IS IN IT (schema version 7)
   roots      where files come from: data | staging | overwrite; manager,
              enabled, priority; file_count / total_size / max_mtime.
   paths      every normalized relative path once (lower case, backslashes,
@@ -1380,6 +1380,7 @@ WHAT IS IN IT (schema version 6)
   archives   per .bsa: version, flags, file_flags, file_count, compressed,
              loaded_by (ini | plugin | NULL), plugin, load_rank.
   dds tga nif audio pex hkx tri tri_morphs
+             (.btr / .bto LOD meshes: only their texture names)
              header facts by type, keyed by files.file_id, for loose and
              packed files alike. nif.game: se (BSTriShape family), le (strips,
              in shapes or skin partitions: SE cannot use them), both
@@ -1395,11 +1396,21 @@ WHAT IS IN IT (schema version 6)
 
 EXTRAS (on by default; --skip to leave out)
   nif_textures     every texture path a mesh expects (BSShaderTextureSet,
-                   BSEffectShaderProperty), normalized; path_id NULL when no
-                   such file exists anywhere.
-  files_path files_root files_archive paths_kind
+                   BSEffectShaderProperty, BSSkyShaderProperty, every
+                   NiSourceTexture that reads a file; in .nif and in the
+                   .btr / .bto LOD meshes): nif_textures, one row per name.
+                   texture is the plain normalized path (joins paths.path),
+                   name its file name alone (lower case, indexed), raw the
+                   text as the mesh stores it; path_id NULL when no such file
+                   exists anywhere. Also nif_refs: the other files a mesh
+                   names (its behaviour graph, a string extra data that holds
+                   a file name such as BODYTRI's .tri), same columns: path,
+                   name, raw, kind, block, field, path_id.
+  files_path files_root files_archive paths_kind nif_textures_path
+  nif_textures_name nif_refs_path nif_refs_name
                    the indexes on files(path_id), files(root_id),
-                   files(archive_id) and paths(kind).
+                   files(archive_id), paths(kind) and the file name / path_id
+                   of nif_textures and nif_refs.
 
 Files are only read: Data and staging folders are never written.
 
@@ -1412,6 +1423,7 @@ EXAMPLES
   SELECT path, root, archive FROM winning_files WHERE path LIKE 'meshes\armor\iron\%';
   SELECT * FROM conflicts WHERE kind = 'texture' LIMIT 20;
   SELECT texture FROM nif_textures WHERE path_id IS NULL;
+  SELECT DISTINCT f.path FROM nif_textures t JOIN winning_files f ON f.file_id = t.file_id WHERE t.name = 'cuirass_n.dds';
   SELECT r.name, count(*) FROM files f JOIN roots r USING (root_id)
     WHERE f.in_data = 0 AND f.archive_id IS NULL GROUP BY 1 ORDER BY 2 DESC;
   ATTACH 'skyrim.db' AS lo;  -- the plugin DB

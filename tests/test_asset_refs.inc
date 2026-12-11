@@ -215,4 +215,131 @@ inline void Run() {
     tfs::remove_all(dir, ec);
 }
 
+// ---- build-assets schema 7: the names a mesh holds ----
+
+inline void Sz(Bytes& b, const char* s) { b.u32(static_cast<uint32_t>(strlen(s))).raw(s, strlen(s)); }
+inline void Sh(Bytes& b, const char* s) { b.u8(static_cast<uint8_t>(strlen(s))).raw(s, strlen(s)); }
+
+// A Skyrim NIF with a header string table and: a texture set, a sky shader, two NiSourceTextures (one reads a file), a behaviour
+// graph extra data and two string extra data (BODYTRI's .tri and a node name).
+inline std::string NamedFilesNif() {
+    const char* strings[] = {"Behaviors\\Door.hkx", "BODYTRI", "actors\\ref\\body.tri", "Prn", "WeaponSword", "Textures/Sky/Clouds.DDS", "BehaviorData"};
+    Bytes set;
+    set.u32(1);
+    Sz(set, "Ref\\Armor_D.DDS");
+    Bytes sky;
+    for (uint32_t v : {0u, 0u, 0xFFFFFFFFu, 0u, 0u}) sky.u32(v);
+    for (int i = 0; i < 4; ++i) sky.u32(0);
+    Sz(sky, "textures\\sky\\stars.dds");
+    sky.u32(0);
+    auto source = [](uint8_t external, uint32_t file) {
+        Bytes t;
+        t.u32(0xFFFFFFFFu).u32(0).u32(0xFFFFFFFFu).u8(external).u32(file);
+        return t;
+    };
+    auto extra = [](uint32_t name, uint32_t value) { return Bytes().u32(name).u32(value); };
+    const std::vector<Bytes> bodies = {Bytes().u32(0), set, sky, source(1, 5), source(0, 0xFFFFFFFFu), extra(6, 0), extra(1, 2), extra(3, 4)};
+    Bytes b;
+    const char* line = "Gamebryo File Format, Version 20.2.0.7\n";
+    b.raw(line, strlen(line));
+    b.u32(0x14020007).u8(1).u32(12).u32(static_cast<uint32_t>(bodies.size())).u32(100);
+    Sh(b, "a");
+    Sh(b, "p");
+    Sh(b, "e");
+    b.u16(6);
+    for (const char* t : {"NiNode", "BSShaderTextureSet", "BSSkyShaderProperty", "NiSourceTexture", "BSBehaviorGraphExtraData", "NiStringExtraData"}) Sz(b, t);
+    for (uint16_t t : {0, 1, 2, 3, 3, 4, 5, 5}) b.u16(t);
+    for (const auto& body : bodies) b.u32(static_cast<uint32_t>(body.b.size()));
+    b.u32(7).u32(40);
+    for (const char* t : strings) Sz(b, t);
+    b.u32(0);
+    for (const auto& body : bodies) b.add(body);
+    return corpusassetstest::Str(b);
+}
+
+inline void RunAssets() {
+    auto dir = tfs::temp_directory_path() / ("skqe_tests_assetnames_" + std::to_string(skqe::platform::ProcessId()));
+    std::error_code ec;
+    tfs::remove_all(dir, ec);
+    tfs::create_directories(dir / "Data");
+    tfs::create_directories(dir / "state");
+    const std::wstring root = dir.wstring() + L"\\";
+    const std::wstring data = root + L"Data\\";
+    WriteFile(data + L"meshes\\ref\\names.nif", NamedFilesNif());
+    WriteFile(data + L"meshes\\ref\\lod.btr", corpusassetstest::TexturedNif());
+    WriteFile(data + L"textures\\sky\\stars.dds", Dds(4, 4));
+    WriteFile(data + L"meshes\\behaviors\\door.hkx", "not a packfile");
+    AssetOptions a;
+    a.out = root + L"a.db";
+    a.data = data;
+    a.quiet = true;
+    std::string err;
+    CHECK(BuildAssets(a, &err) == 0);
+    sqlite3* h = nullptr;
+    CHECK(skqe::SqliteOpen16(a.out, &h) == SQLITE_OK);
+    if (!h) return;
+    CHECK(Q(h, "SELECT value FROM skqe_meta WHERE key = 'schema_version'")[0][0] == "7");
+    // nif_textures: one row per name, the plain path in `texture`, the file name alone in `name`, the text as stored in `raw`.
+    {
+        auto r = Q(h, "SELECT t.idx, t.block, t.slot, t.texture, t.raw, t.name, t.path_id IS NOT NULL FROM nif_textures t "
+                 "WHERE t.file_id = (SELECT f.file_id FROM files f JOIN paths p ON p.path_id = f.path_id WHERE p.path = 'meshes\\ref\\names.nif') ORDER BY t.idx");
+        CHECK(r.size() == 3);
+        if (r.size() == 3) {
+            CHECK(r[0] == (std::vector<std::string>{"0", "BSShaderTextureSet", "0", "textures\\ref\\armor_d.dds", "Ref\\Armor_D.DDS", "armor_d.dds", "0"}));
+            CHECK(r[1] == (std::vector<std::string>{"1", "BSSkyShaderProperty", "0", "textures\\sky\\stars.dds", "textures\\sky\\stars.dds", "stars.dds", "1"}));
+            CHECK(r[2] == (std::vector<std::string>{"2", "NiSourceTexture", "0", "textures\\sky\\clouds.dds", "Textures/Sky/Clouds.DDS", "clouds.dds", "0"}));
+        }
+    }
+    // nif_refs: the behaviour graph and BODYTRI's .tri; the node name (Prn) names no file.
+    {
+        auto r = Q(h, "SELECT idx, block, field, kind, raw, path, name, path_id IS NOT NULL FROM nif_refs ORDER BY idx");
+        CHECK(r.size() == 2);
+        if (r.size() == 2) {
+            CHECK(r[0] == (std::vector<std::string>{"0", "BSBehaviorGraphExtraData", "BehaviorData", "animation", "Behaviors\\Door.hkx", "meshes\\behaviors\\door.hkx", "door.hkx", "1"}));
+            CHECK(r[1] == (std::vector<std::string>{"1", "NiStringExtraData", "BODYTRI", "other", "actors\\ref\\body.tri", "meshes\\actors\\ref\\body.tri", "body.tri", "0"}));
+        }
+    }
+    // A .btr LOD mesh: its textures, and no nif row.
+    {
+        auto r = Q(h, "SELECT t.name FROM nif_textures t WHERE t.file_id = (SELECT f.file_id FROM files f JOIN paths p ON p.path_id = f.path_id "
+                      "WHERE p.path = 'meshes\\ref\\lod.btr') ORDER BY t.idx");
+        CHECK(r.size() == 4 && r[0][0] == "a.dds" && r[1][0] == "a_n.dds" && r[2][0] == "glow.dds" && r[3][0] == "gradient.dds");
+        CHECK(Q(h, "SELECT count(*) FROM nif WHERE file_id = (SELECT f.file_id FROM files f JOIN paths p ON p.path_id = f.path_id WHERE p.path = 'meshes\\ref\\lod.btr')")[0][0] == "0");
+    }
+    // The searches are on plain columns with indexes (no LIKE, no JSON).
+    for (const char* sql : {"SELECT * FROM nif_textures WHERE name = 'stars.dds'", "SELECT * FROM nif_refs WHERE name = 'door.hkx'",
+                            "SELECT * FROM nif_refs WHERE path_id = 1"}) {
+        std::string plan;
+        for (const auto& r : Q(h, std::string("EXPLAIN QUERY PLAN ") + sql)) plan += r.back() + ";";
+        CHECK(plan.find("USING INDEX") != std::string::npos || plan.find("USING COVERING INDEX") != std::string::npos);
+    }
+    // The dictionary lists the new table and columns.
+    CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'nif_refs'")[0][0] == "9");
+    CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'nif_textures' AND column_name IN ('raw', 'name') AND description IS NOT NULL")[0][0] == "2");
+    sqlite3_close(h);
+
+    // A schema 6 assets database: dbq refuses it with the way out, a sync would rebuild (and --no-rebuild refuses).
+    {
+        const std::wstring old = root + L"old6.db";
+        tfs::copy_file(a.out, old);
+        CHECK(skqe::SqliteOpen16(old, &h) == SQLITE_OK);
+        CHECK(sqlite3_exec(h, "UPDATE skqe_meta SET value = '6' WHERE key = 'schema_version'", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(h);
+        skqe::platform::SetEnv("SKQE_DBQ_STATE", (dir / "state").wstring());
+        skqe::platform::SetEnv("LOCALAPPDATA", (dir / "state").wstring());
+        skqe::dbq::Engine e;
+        CHECK(e.LoadFamilies(&err));
+        std::string why;
+        CHECK(!e.Open({old}, &why));
+        CHECK(why.find("older skqe") != std::string::npos && why.find("rebuild it with skqe build-assets") != std::string::npos);
+        AssetSyncOptions so;
+        so.db = old;
+        so.quiet = true;
+        so.noRebuild = true;
+        std::string serr;
+        CHECK(SyncAssets(so, &serr) != 0 && serr.find("schema version 6") != std::string::npos);
+    }
+    tfs::remove_all(dir, ec);
+}
+
 }  // namespace assetrefs

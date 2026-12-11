@@ -2249,6 +2249,7 @@ int TestsMain(int argc, wchar_t** argv) {
     }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "assetrefs") {  // the asset_refs / assets database tests
         assetrefs::Run();
+    assetrefs::RunAssets();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
@@ -2322,6 +2323,7 @@ int TestsMain(int argc, wchar_t** argv) {
     dbqtex::Run();
     if (trace) fprintf(stderr, "test: %s\n", "assetrefs::Run");
     assetrefs::Run();
+    assetrefs::RunAssets();
     if (trace) fprintf(stderr, "test: %s\n", "vortexskip::Run");
     vortexskip::Run();
     if (trace) fprintf(stderr, "test: %s\n", "invalidrefs::Run");

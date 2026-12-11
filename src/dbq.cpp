@@ -210,7 +210,7 @@ struct Resolved {
     Noun noun;                                          // type slots: the parsed noun phrase
 };
 constexpr int kPluginSchema = 20;  // the plugin database layout dbq reads (forms.id, t_<name> physical tables; schema 20: asset_refs.name)
-constexpr int kAssetSchema = 6;    // the assets database layout dbq reads
+constexpr int kAssetSchema = 7;    // the assets database layout dbq reads (schema 7: nif_textures.name)
 constexpr int64_t kNullId = INT64_MIN;
 
 struct Candidate {
@@ -2182,7 +2182,7 @@ struct Engine::Impl {
         if (kind == "texture") {
             std::string full = t.find('\\') != std::string::npos ? (StartsWith(t, "textures\\") ? t : "textures\\" + t) : "";
             auto rows = full.empty()
-                            ? Rows("SELECT DISTINCT texture FROM nif_textures WHERE path_id IS NULL AND texture LIKE '%\\' || ?1 LIMIT 51", {name})
+                            ? Rows("SELECT DISTINCT texture FROM nif_textures WHERE path_id IS NULL AND name = lower(?1) LIMIT 51", {name})
                             : Rows("SELECT DISTINCT texture FROM nif_textures WHERE path_id IS NULL AND texture = ?1 LIMIT 51", {full});
             if (!rows.empty()) {
                 r.rows.clear();

@@ -57,8 +57,9 @@ bool IsVortexBookkeeping(const std::wstring& name) {
 
 namespace {
 
-constexpr int kAssetSchemaVersion = 6;  // 5: skqe_version; 6: files.file_ref, write_time, meta load_order_option
-constexpr int kAssetDmlVersion = 1;
+constexpr int kAssetSchemaVersion = 7;  // 5: skqe_version; 6: files.file_ref, write_time, meta load_order_option;
+                                        // 7: nif_textures.raw / name and more sources (sky shader, NiSourceTexture, .btr / .bto), nif_refs
+constexpr int kAssetDmlVersion = 2;     // 2: the rows of schema 7
 #ifndef SKQE_VERSION
 #define SKQE_VERSION "dev"
 #endif
@@ -288,10 +289,13 @@ void WalkRoots(std::vector<Root>* roots, int threads, std::vector<std::vector<Lo
 
 // ---- Rows flowing from the read workers to the writer ----
 
-enum Table { kArchives, kDds, kTga, kNif, kNifTextures, kAudio, kPex, kHkx, kTri, kTriMorphs, kLip, kHkxNames, kTableCount };
+enum Table { kArchives, kDds, kTga, kNif, kNifTextures, kAudio, kPex, kHkx, kTri, kTriMorphs, kLip, kHkxNames, kNifRefs, kTableCount };
 const char* kTableNames[kTableCount] = {"archives", "dds", "tga", "nif", "nif_textures", "audio", "pex", "hkx", "tri",
-                                        "tri_morphs", "lip", "hkx_names"};
-const int kTableColumns[kTableCount] = {9, 11, 7, 11, 6, 10, 3, 15, 7, 4, 3, 7};
+                                        "tri_morphs", "lip", "hkx_names", "nif_refs"};
+const int kTableColumns[kTableCount] = {9, 11, 7, 11, 8, 10, 3, 15, 7, 4, 3, 7, 9};
+// The columns of the tables that existed before schema 7 when other writers (skqe corpus add-files) take the rows: they read
+// these many cells (src/asset_facts.h); the rows of any table not listed here are not theirs.
+const int kLegacyColumns[kTableCount] = {9, 11, 7, 11, 6, 10, 3, 15, 7, 4, 3, 7, 0};
 
 struct FileRow {
     int64_t id = 0;
@@ -345,7 +349,7 @@ size_t BytesNeeded(const std::string& ext) {
     if (ext == "hkx") return kHkxMax;  // animations / behaviours: the whole packfile
     if (ext == "lip") return 64;
     if (ext == "wav" || ext == "xwm" || ext == "fuz") return kAudioProbe;
-    if (ext == "nif") return asset::kNifMaxBytes;  // the game label needs the skin partitions too
+    if (ext == "nif" || ext == "btr" || ext == "bto") return asset::kNifMaxBytes;  // the game label needs the skin partitions too
     if (ext == "pex") return assets::kPexMaxBytes;
     if (ext == "tri") return assets::kTriMaxBytes;
     return 0;
@@ -354,8 +358,66 @@ size_t BytesNeeded(const std::string& ext) {
 // Header facts of one file into detail rows. `whole`: d holds the whole file.
 // Returns the error text for files.error ('' when fine). `more` is set when
 // the reader needs more bytes than d holds (audio, NIF headers).
+// Utf8 text of a name stored as Windows-1252 or UTF-8.
+std::string NameText(const std::string& s) { return TextToUtf8(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
+
+// The file name alone of a normalized path.
+std::string BaseOf(const std::string& path) {
+    const size_t slash = path.rfind('\\');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// A name the way paths.path writes it when the folder is not known: lower case, backslashes, blanks and slashes trimmed. Empty
+// when the name is blank.
+std::string LooseName(const std::string& raw) {
+    std::string s = assets::NormalizePath(raw);
+    while (!s.empty() && (static_cast<unsigned char>(s.back()) <= ' ' || s.back() == '\\')) s.pop_back();
+    size_t lead = 0;
+    while (lead < s.size() && (static_cast<unsigned char>(s[lead]) <= ' ' || s[lead] == '\\')) ++lead;
+    return s.substr(lead);
+}
+
+// nif_textures rows (the shader textures first, then sky and NiSourceTexture ones) and nif_refs rows of a mesh body. A name that
+// does not normalize keeps a row with what the file says, lower case.
+void NifNameRows(int64_t id, const asset::NifBody& body, std::vector<TableRow>* rows, bool full) {
+    int64_t idx = 0;
+    auto texture = [&](const asset::NifTexture& t) {
+        const std::string raw = NameText(t.path);
+        std::string norm = assets::NormalizeTexturePath(raw);
+        if (norm.empty() || norm == "textures\\") norm = LooseName(raw);
+        if (norm.empty()) return;
+        rows->push_back({kNifTextures, {Cell::Int(id), Cell::Int(idx++), Cell::Text(t.block), Cell::Int(t.slot), Cell::Text(norm),
+                                        Cell(), Cell::Text(raw), Cell::Text(BaseOf(norm))}});
+    };
+    for (const auto& t : body.textures) texture(t);
+    if (!full) return;  // schema 6's rows: the shader textures only
+    for (const auto& t : body.moreTextures) texture(t);
+    // Other files a mesh names: a behaviour graph, and the string extra data that hold a file name (BODYTRI's .tri, the
+    // physics engines' .xml, ...); the others (node names, JSON) name no file.
+    static const std::set<std::string> kFileExts = {"hkx", "kf", "nif", "tri", "egm", "egt", "xml", "json", "ini", "dds", "tga"};
+    idx = 0;
+    for (const auto& r : body.refs) {
+        std::string raw = NameText(r.path);
+        while (!raw.empty() && static_cast<unsigned char>(raw.back()) <= ' ') raw.pop_back();
+        const std::string ext = assets::SplitPath(Lower(raw)).ext;
+        if (r.block != "BSBehaviorGraphExtraData" && !kFileExts.count(ext)) continue;
+        const char* root = ext == "dds" || ext == "tga" ? "textures\\" : ext == "xml" || ext == "json" || ext == "ini" ? "" : "meshes\\";
+        std::string path = assets::NormalizeAssetPath(raw, root);
+        if (path.empty() || path == root) continue;
+        const char* kind = ext == "hkx" || ext == "kf" || r.block == "BSBehaviorGraphExtraData" ? "animation"
+                           : ext == "nif"                                                          ? "nif"
+                           : ext == "dds" || ext == "tga"                                            ? "texture"
+                                                                                                    : "other";
+        rows->push_back({kNifRefs, {Cell::Int(id), Cell::Int(idx++), Cell::Text(r.block), Cell::Text(NameText(r.field)), Cell::Text(kind),
+                                    Cell::Text(raw), Cell::Text(path), Cell::Text(BaseOf(path)), Cell()}});
+    }
+}
+
+// `full`: every table of build-assets (nif_refs, and the textures of the sky shaders, NiSourceTexture and the .btr / .bto LOD
+// meshes). False for the writers of other databases that read the same facts (src/asset_facts.h), which keep the rows of
+// schema 6.
 std::string ReadFacts(int64_t id, const std::string& ext, const uint8_t* d, size_t n, bool whole, bool textures,
-                      std::vector<TableRow>* rows, bool* more) {
+                      std::vector<TableRow>* rows, bool* more, bool full = true) {
     *more = false;
     // The reader's status, and for a refused file what it holds instead
     // (a DDS named .tga, an MP3 named .wav).
@@ -422,18 +484,14 @@ std::string ReadFacts(int64_t id, const std::string& ext, const uint8_t* d, size
                           OptInt(ts == asset::Status::Ok, body.skinStrips ? 1 : 0),
                           OptInt(ts == asset::Status::Ok, body.shapesUnread)}});
         if (ts != asset::Status::Ok && i.engine != asset::NifEngine::Unknown) return st(ts, "nif body");
-        if (textures) {
-            int64_t idx = 0;
-            for (const auto& t : body.textures) {
-                // Stored as Windows-1252 or UTF-8.
-                std::string norm = assets::NormalizeTexturePath(
-                    TextToUtf8(reinterpret_cast<const uint8_t*>(t.path.data()), t.path.size()));
-                if (norm.empty()) continue;
-                rows->push_back({kNifTextures,
-                                 {Cell::Int(id), Cell::Int(idx++), Cell::Text(t.block), Cell::Int(t.slot),
-                                  Cell::Text(norm), Cell()}});
-            }
-        }
+        if (textures) NifNameRows(id, body, rows, full);
+    } else if ((ext == "btr" || ext == "bto") && full) {
+        // Terrain and object LOD meshes (NIF files): only the names they hold; no nif row (they are not meshes a record names).
+        if (!whole) return std::string(ext) + ": larger than the read cap";
+        asset::NifBody body;
+        const asset::Status ts = asset::read_nif_body(d, n, body);
+        if (ts != asset::Status::Ok) return st(ts, "lod mesh");
+        if (textures) NifNameRows(id, body, rows, full);
     } else if (ext == "wav" || ext == "xwm" || ext == "fuz") {
         asset::AudioInfo i;
         asset::Status s = asset::read_audio(d, n, i);
@@ -609,7 +667,7 @@ void ProcessLoose(const Shared& sh, size_t index, AssetBatch* batch) {
             bool whole = static_cast<int64_t>(bytes.size()) >= f.size;
             row.error = ReadFacts(f.dbId, ext, bytes.data(), bytes.size(), whole, sh.textures, &rows, &more);
             if (more) {  // audio / NIF header longer than the probe: read more
-                size_t cap = ext == "nif" ? asset::kNifMaxBytes : kAudioMax;
+                size_t cap = ext == "nif" || ext == "btr" || ext == "bto" ? asset::kNifMaxBytes : kAudioMax;
                 std::string err;
                 if (ReadLoose(full, cap, f.size, nullptr, &bytes, &err)) {
                     whole = static_cast<int64_t>(bytes.size()) >= f.size;
@@ -806,6 +864,14 @@ CREATE TABLE nif_textures(
   file_id INTEGER NOT NULL, idx INTEGER NOT NULL, block TEXT, slot INTEGER,
   texture TEXT NOT NULL,
   path_id INTEGER,
+  raw TEXT,
+  name TEXT,
+  PRIMARY KEY(file_id, idx)) WITHOUT ROWID;
+CREATE TABLE nif_refs(
+  file_id INTEGER NOT NULL, idx INTEGER NOT NULL, block TEXT, field TEXT, kind TEXT, raw TEXT,
+  path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  path_id INTEGER,
   PRIMARY KEY(file_id, idx)) WITHOUT ROWID;
 CREATE TABLE audio(file_id INTEGER PRIMARY KEY, container TEXT, codec TEXT,
   sample_rate INTEGER, channels INTEGER, bits_per_sample INTEGER, avg_bit_rate INTEGER,
@@ -899,7 +965,7 @@ struct AssetExtra {
     const char* sql;  // nullptr = filled while reading
 };
 const AssetExtra kAssetExtras[] = {
-    {"nif_textures", "every texture path a mesh expects (nif_textures rows)", nullptr},
+    {"nif_textures", "every texture path a mesh expects, and every other file it names (nif_textures and nif_refs rows)", nullptr},
     {"files_path", "index files(path_id): every copy of a path", "CREATE INDEX files_path ON files(path_id);"},
     {"files_root", "index files(root_id): every file of a root", "CREATE INDEX files_root ON files(root_id);"},
     {"files_archive", "index files(archive_id): every file packed in an archive",
@@ -908,6 +974,10 @@ const AssetExtra kAssetExtras[] = {
     {"paths_name", "index paths(name): find a file by its name alone", "CREATE INDEX paths_name ON paths(name);"},
     {"nif_textures_path", "index nif_textures(path_id): which meshes use a texture",
      "CREATE INDEX nif_textures_path ON nif_textures(path_id);"},
+    {"nif_textures_name", "index nif_textures(name): which meshes use a texture, by its file name",
+     "CREATE INDEX nif_textures_name ON nif_textures(name);"},
+    {"nif_refs_path", "index nif_refs(path_id): which meshes name a file", "CREATE INDEX nif_refs_path ON nif_refs(path_id);"},
+    {"nif_refs_name", "index nif_refs(name): which meshes name a file, by its file name", "CREATE INDEX nif_refs_name ON nif_refs(name);"},
 };
 
 // st_tables rows: name, kind, description.
@@ -920,7 +990,8 @@ const char* kTableDocs[][3] = {
     {"dds", "detail", "DDS texture headers."},
     {"tga", "detail", "TGA texture headers."},
     {"nif", "detail", "NIF mesh headers."},
-    {"nif_textures", "extra", "Every texture path a mesh expects, from its BSShaderTextureSet and BSEffectShaderProperty blocks."},
+    {"nif_textures", "extra", "Every texture path a mesh expects (.nif, and the .btr / .bto terrain and object LOD meshes): the BSShaderTextureSet, BSEffectShaderProperty and BSSkyShaderProperty blocks and every NiSourceTexture that reads a file. One row per name; texture is the plain normalized path, name its file name."},
+    {"nif_refs", "extra", "The other files a mesh names: its behaviour graph (BSBehaviorGraphExtraData) and the string extra data that hold a file name (BODYTRI's .tri, a physics engine's .xml, ...). One row per name; path is the plain normalized path, name its file name."},
     {"audio", "detail", "WAV / XWM / FUZ headers."},
     {"voice", "detail", "Voice files, from the path: Sound\\Voice\\<plugin>\\<voicetype>\\<x>_<formid>_<n>.<ext>."},
     {"facegen", "detail", "FaceGen files, from the path: FaceGenData\\FaceGeom|FaceTint\\<plugin>\\<formid>.nif|.dds."},
@@ -989,10 +1060,20 @@ const char* kColumnDocs[][5] = {
     {"nif", "game", "le | se | both | unknown, by Cathedral Assets Optimizer's rule: se = BSTriShape family; le = strips (NiTriStrips or skin-partition strips), which SE cannot use; both = NiTriShape without strips, or no geometry", nullptr, nullptr},
     {"nif_textures", "file_id", "the mesh", "files.file_id", nullptr},
     {"nif_textures", "idx", "position within the mesh", nullptr, nullptr},
-    {"nif_textures", "block", "BSShaderTextureSet | BSEffectShaderProperty", nullptr, nullptr},
-    {"nif_textures", "slot", "position in the texture set (0 diffuse, 1 normal, 2 glow, 3 height, 4 environment, 5 env mask, 6 multilayer, 7 specular / back light); effect shader: 0 source, 1 greyscale", nullptr, nullptr},
-    {"nif_textures", "texture", "normalized as in paths, under textures\\", nullptr, nullptr},
+    {"nif_textures", "block", "BSShaderTextureSet | BSEffectShaderProperty | BSSkyShaderProperty | NiSourceTexture", nullptr, nullptr},
+    {"nif_textures", "slot", "position in the texture set (0 diffuse, 1 normal, 2 glow, 3 height, 4 environment, 5 env mask, 6 multilayer, 7 specular / back light); effect shader: 0 source, 1 greyscale; sky shader and NiSourceTexture: 0", nullptr, nullptr},
+    {"nif_textures", "texture", "the plain normalized path, as in paths, under textures\\ (a name that does not normalize: what the file says, lower case)", nullptr, "joins paths.path; WHERE texture = 'textures\\x\\y.dds' or WHERE name = 'y.dds', no LIKE"},
     {"nif_textures", "path_id", "NULL when no such file exists anywhere", "paths.path_id", nullptr},
+    {"nif_textures", "raw", "the name as the mesh stores it", nullptr, nullptr},
+    {"nif_textures", "name", "the file name alone, lower case (indexed)", nullptr, nullptr},
+    {"nif_refs", "idx", "position within the mesh", nullptr, nullptr},
+    {"nif_refs", "block", "BSBehaviorGraphExtraData | NiStringExtraData", nullptr, nullptr},
+    {"nif_refs", "field", "the extra data's name (BODYTRI, HDT Skinned Mesh Physics Object, ...)", nullptr, nullptr},
+    {"nif_refs", "kind", "nif | texture | animation | other", nullptr, nullptr},
+    {"nif_refs", "raw", "the name as the mesh stores it", nullptr, nullptr},
+    {"nif_refs", "path", "the plain normalized path (meshes\\... for a behaviour graph, .tri, .nif; textures\\...; Data-relative for an .xml)", nullptr, "joins paths.path"},
+    {"nif_refs", "name", "the file name alone, lower case (indexed)", nullptr, nullptr},
+    {"nif_refs", "path_id", "NULL when no such file exists anywhere", "paths.path_id", nullptr},
     {"audio", "container", "wav | xwm | fuz", nullptr, nullptr},
     {"audio", "codec", "PCM, WMAv2, ...", nullptr, nullptr},
     {"audio", "avg_bit_rate", "bits per second", nullptr, nullptr},
@@ -1193,18 +1274,25 @@ std::vector<ArchiveLoad> PlanArchives(const std::vector<std::string>& archivesIn
 }
 
 // src/asset_facts.h: the reading above, for other writers of the same facts.
-bool HasFactReader(const std::string& ext) { return BytesNeeded(ext) > 0; }
-size_t FactProbeBytes(const std::string& ext) { return BytesNeeded(ext); }
+// (build-assets also reads .btr / .bto, which these never did: no reader for them here.)
+bool HasFactReader(const std::string& ext) { return ext != "btr" && ext != "bto" && BytesNeeded(ext) > 0; }
+size_t FactProbeBytes(const std::string& ext) { return HasFactReader(ext) ? BytesNeeded(ext) : 0; }
 size_t FactMaxBytes(const std::string& ext) {
     if (ext == "nif") return asset::kNifMaxBytes;
     if (ext == "wav" || ext == "xwm" || ext == "fuz") return kAudioMax;
-    return BytesNeeded(ext);
+    return FactProbeBytes(ext);
 }
+// The rows of schema 6 only, in schema 6's columns: the tables and columns later schemas of build-assets added are left out,
+// so a writer that copies these rows by position gets what it always got.
 std::string ReadFileFacts(const std::string& ext, const uint8_t* d, size_t n, bool whole, bool textures,
                           std::vector<FactRow>* rows, bool* more) {
     std::vector<TableRow> got;
-    std::string error = ReadFacts(0, ext, d, n, whole, textures, &got, more);
-    for (auto& t : got) rows->push_back({kTableNames[t.table], std::move(t.cells)});
+    std::string error = ReadFacts(0, ext, d, n, whole, textures, &got, more, false);
+    for (auto& t : got) {
+        if (kLegacyColumns[t.table] == 0) continue;
+        t.cells.resize(static_cast<size_t>(kLegacyColumns[t.table]));
+        rows->push_back({kTableNames[t.table], std::move(t.cells)});
+    }
     return error;
 }
 
@@ -1487,7 +1575,7 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
     return 0;
 }
 
-const char* const kDetailTables[] = {"archives", "dds", "tga", "nif", "nif_textures", "audio", "lip", "voice",
+const char* const kDetailTables[] = {"archives", "dds", "tga", "nif", "nif_textures", "nif_refs", "audio", "lip", "voice",
                                      "facegen", "pex", "hkx", "hkx_names", "tri", "tri_morphs"};
 
 // Writes file rows (interning their paths) and detail rows, on one thread.
@@ -1755,18 +1843,19 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
             static_cast<long long>(pathCount), static_cast<long long>(w.detailRows), static_cast<long long>(w.errors));
 
         std::string sql;
-        const std::string late = "nif_textures_path";  // after path_id is filled in
+        const std::set<std::string> late = {"nif_textures_path", "nif_refs_path"};  // after path_id is filled in
         for (const auto& e : kAssetExtras)
-            if (e.sql && s.extras.count(e.name) && e.name != late) sql += e.sql;
+            if (e.sql && s.extras.count(e.name) && !late.count(e.name)) sql += e.sql;
         if (!sql.empty() && !db.Exec(sql, error)) return 1;
         say("indexes");
         if (!db.Exec(kWinners, error)) return 1;
         if (s.extras.count("nif_textures") &&
-            !db.Exec("UPDATE nif_textures SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_textures.texture);",
+            !db.Exec("UPDATE nif_textures SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_textures.texture);"
+                     "UPDATE nif_refs SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_refs.path);",
                      error))
             return 1;
         for (const auto& e : kAssetExtras)
-            if (e.name == late && s.extras.count(e.name) && s.extras.count("nif_textures") && !db.Exec(e.sql, error))
+            if (late.count(e.name) && s.extras.count(e.name) && s.extras.count("nif_textures") && !db.Exec(e.sql, error))
                 return 1;
         if (!db.Exec(kViews, error)) return 1;
         say("winners");
@@ -2323,6 +2412,8 @@ int SyncAssets(const AssetSyncOptions& so, std::string* error) {
         if (textures) {
             sql += "UPDATE nif_textures SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_textures.texture) "
                    "WHERE file_id >= " + std::to_string(firstNew) + ";";
+            sql += "UPDATE nif_refs SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_refs.path) "
+                   "WHERE file_id >= " + std::to_string(firstNew) + ";";
         }
         if (!db->Exec(sql, &e)) return fail(e);
         if (!textures) {
@@ -2332,7 +2423,13 @@ int SyncAssets(const AssetSyncOptions& so, std::string* error) {
         if (textures) {
             Stmt n{db->Prepare("SELECT (SELECT count(*) FROM temp.sync_gone), (SELECT count(*) FROM temp.sync_newtex)", &e)};
             if (n.st && sqlite3_step(n.st) == SQLITE_ROW) gone = sqlite3_column_int64(n.st, 0), newtex = sqlite3_column_int64(n.st, 1);
-            if (gone && !db->Exec("UPDATE nif_textures SET path_id = NULL WHERE path_id IN (SELECT path_id FROM temp.sync_gone);", &e))
+            if (gone && !db->Exec("UPDATE nif_textures SET path_id = NULL WHERE path_id IN (SELECT path_id FROM temp.sync_gone);"
+                                  "UPDATE nif_refs SET path_id = NULL WHERE path_id IN (SELECT path_id FROM temp.sync_gone);",
+                                  &e))
+                return fail(e);
+            if (!db->Exec("UPDATE nif_refs SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_refs.path) "
+                                    "WHERE path_id IS NULL;",
+                                    &e))
                 return fail(e);
             if (newtex &&
                 !db->Exec("UPDATE nif_textures SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_textures.texture) "
