@@ -62,6 +62,7 @@
 #include "edit/vmad.h"
 #include "edit/rebuild.h"
 #include "asset_readers.h"
+#include "asset_check.h"
 #include "itm.h"
 #include "nif/nif_lib.h"
 #include "nif/nif_source.h"
@@ -7818,6 +7819,7 @@ void TestRegenerateLocations() {
 #include "test_journal2.inc"
 #include "test_rename.inc"
 #include "test_count_width.inc"
+#include "test_check_assets.inc"
 
 }  // namespace
 
@@ -7945,6 +7947,12 @@ int TestsMain(int argc, wchar_t** argv) {
     if (GetEnvW(L"SKQE_ONLY_DOORMARK")) {
         // Run just the door marker tests (a quick loop while working on them).
         navmark_tests::RunDoorMarkerTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
+    if (GetEnvW(L"SKQE_ONLY_CHECK_ASSETS")) {
+        RunCheckAssetsTests();
         RemoveTestTemp();
         printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
@@ -8216,6 +8224,7 @@ int TestsMain(int argc, wchar_t** argv) {
     RunJournalTests();
     RunRenameTests();
     RunCountWidthTests();
+    RunCheckAssetsTests();
     RemoveTestTemp();
     printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
     return g_failed ? 1 : 0;

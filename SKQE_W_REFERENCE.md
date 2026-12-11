@@ -1594,6 +1594,53 @@ JSON, a table that is not an object, an ID that is not a decimal number, ID 0, a
 text that is neither a string nor `{"hex":..}`, bad hex, text with a NUL, and any existing file unless `--overwrite`.
 Never into the game's folder or a game Data folder. Library: `src/edit/strings_json.h`.
 
+## Asset files: `check-assets`
+
+`skqe-w check-assets <folder | file.nif|.hkx|.dds | archive.bsa | plugin>... [--data <Data>] [--tier 2-4] [--strict] [--json] [--csv <file>] [--summary] [--threads N]`
+looks for asset files that Skyrim Special Edition cannot use, or may not. Read-only; only headers and block tables are
+read, nothing is decoded or converted. `skqe-w check-assets --list-checks [--json]` prints the table below.
+
+Inputs (several may be mixed; a file named twice is checked once):
+- a folder: every `.nif`, `.hkx` and `.dds` under it, and every `.bsa` under it (linked folders are not followed);
+- a `.nif`, `.hkx` or `.dds` file, or a `.bsa`;
+- a plugin: the archives the game loads because of its name (`<name>.bsa`, `<name> - Textures.bsa` beside it) and the
+  loose folders named after it, `meshes\actors\character\facegendata\facegeom\<plugin>\` and
+  `textures\actors\character\facegendata\facetint\<plugin>\`. Other loose files belong to no plugin by any rule:
+  give the mod's folder. A bare plugin name is looked for in `--data`.
+
+Tiers: 1 benign (worth knowing), 2 warning (wrong or odd, the game copes), 3 serious (not a proven crash, but not
+good), 4 critical (might crash, will crash, or corrupts). `--tier` takes one (`3`), a list (`1,2,4`), a range (`2-4`)
+or a mix (`1,3-4`); default `2-4`. The last column is the number of Bethesda files (the game's archives and the 74
+Creation Club ones: 25433 meshes, 7705 Havok files, 35665 textures) the check finds; none of theirs is tier 2 or higher.
+
+| ID | Tier | Finds | Bethesda files |
+|---|---|---|---|
+| AS-NIF-001 | 4 | Skyrim LE geometry: a NiTriStrips shape, or strips in a skin partition | 0 |
+| AS-NIF-002 | 3 | a mesh that cannot be read (damaged, or not a NIF) | 0 |
+| AS-NIF-003 | 2 | a NIF of another version (not Skyrim's) | 0 |
+| AS-HKX-001 | 4 | a 32-bit (Skyrim LE) Havok file | 0 |
+| AS-HKX-002 | 3 | a Havok file that is XML or damaged | 0 |
+| AS-HKX-003 | 1 | a Havok tagfile instead of a packfile | 6 |
+| AS-DDS-001 | 3 | a texture that cannot be read (damaged, or not a DDS) | 0 |
+| AS-DDS-002 | 3 | the file ends inside the largest mip | 0 |
+| AS-DDS-003 | 3 | a format Direct3D 11 does not have, or a side over 16384 | 0 |
+| AS-DDS-004 | 3 | a block-compressed (BC1-BC7) size that is not a multiple of 4 | 0 |
+| AS-DDS-005 | 2 | smaller mips missing from the end of the file | 0 |
+| AS-DDS-006 | 2 | more mips than the size allows | 0 |
+| AS-DDS-007 | 1 | width or height not a power of two | 2 |
+| AS-DDS-008 | 1 | not square (normal; there is no such requirement) | 1085 |
+| AS-DDS-009 | 2 | a 24-bit RGB texture outside a `tintmasks` folder (Bethesda's 188 face tint masks are 24-bit and not reported) | 0 |
+
+Output: a text report (the findings under their check, then the counts), `--summary` the counts only; `--json` an
+object with `tiers`, `checked`, `seconds`, `counts` (every check that found something, with `shown`), `findings`
+(`id`, `tier`, `tier_name`, `file`, `entry` for a file in an archive, `detail`), `errors` and `notes`; `--csv <file>`
+the shown findings (`tier,id,file,entry,detail,what`). The CSV is the only file written: never into the game's folder
+or `--data`, and never under a game file's name.
+
+Exit: 1 when a tier 4 finding is reported (with `--strict`, a tier 3 one too); a tier left out by `--tier` does not
+count. 2 for a usage error, an input that is not there, or something that could not be read (and nothing failed).
+Else 0. Uses up to 16 threads. Library: `src/asset_check.h`, the tier filter `src/check_tiers.h`.
+
 ## Meshes: `nif inspect`
 
 `skqe-w nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <Data>]`

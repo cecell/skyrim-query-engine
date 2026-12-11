@@ -37,6 +37,7 @@
 #include "patch_decisions.h"
 #include "bashed_patch.h"
 #include "bash_tags_run.h"
+#include "asset_check.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "edit/seq.h"
@@ -2666,6 +2667,16 @@ was not asked to change as it was.
   skqe-w navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]
       Tables for many plugins: navmesh connections across cells that do not touch, empty navmeshes, navmeshes in several
       pieces, navmeshes lying on one another, and the counts of every navmesh rule.
+  skqe-w check-assets <folder | file.nif|.hkx|.dds | archive.bsa | plugin>... [--data <Data folder>] [--tier 2-4]
+      [--strict] [--json] [--csv <file>] [--summary] [--threads N]
+)" R"(      Read-only. Asset files Skyrim SE cannot use, or may not: meshes with Skyrim LE geometry, 32-bit (LE) or
+      unreadable Havok files, damaged or odd textures. A folder is read with every .bsa in it; a plugin means
+      <name>.bsa and <name> - Textures.bsa beside it and its own FaceGen folders (--data: where a bare plugin name is
+      looked for). Four tiers: 1 benign, 2 warning, 3 serious, 4 critical (might crash, will crash, or corrupts).
+      --tier takes one (3), a list (1,2,4), a range (2-4) or a mix (1,3-4); default 2-4. Exit 1 when a tier 4 finding
+      is reported (--strict: tier 3 too), 2 for usage or something that could not be read, else 0. --csv is the only
+      file written, never into a game folder or --data. `skqe-w check-assets --list-checks` lists every check with
+      its ID, tier and reason.
   skqe-w check <plugin|folder>... [--data <masters folder>] [--json] [--csv out.csv] [--summary]
       Scan and advise: reads each plugin, changes nothing, and lists every
       finding with a code, a severity (error: the game or the Creation Kit
@@ -3061,6 +3072,7 @@ void FlushDeferredJournal(std::vector<skqe::edit::JournalGroup>* groups, const f
 #include "skqeedit_eslify_patch.inc"
 #include "skqeedit_nif.inc"
 #include "skqeedit_strings.inc"
+#include "skqeedit_checkassets.inc"
 
 }  // namespace
 
@@ -3136,6 +3148,7 @@ int SkqeWMain(int argc, wchar_t** argv) {
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"eslify") return CmdEslify(args);
     if (cmd == L"check") return CmdCheck(args);
+    if (cmd == L"check-assets") return CmdCheckAssets(args);
     if (cmd == L"navmesh-report") return CmdNavReport(args);
     if (cmd == L"navmesh-world") return CmdNavWorld(args);
     if (cmd == L"profile") return CmdProfile(args);

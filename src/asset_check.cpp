@@ -1,0 +1,530 @@
+#include "asset_check.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <cwctype>
+#include <filesystem>
+#include <iterator>
+#include <memory>
+#include <set>
+#include <string_view>
+#include <thread>
+
+#include <asset/metadata.hpp>
+#include <bsa/reader.hpp>
+
+#include "asset_build.h"
+#include "pattern_value.h"
+#include "platform/platform.h"
+
+namespace skqe {
+namespace assets {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// ---- The checks ----
+
+enum RuleIndex {
+    kNifLe,
+    kNifBad,
+    kNifOtherVersion,
+    kHkxLe,
+    kHkxBad,
+    kDdsBad,
+    kDdsTopCut,
+    kDdsFormat,
+    kDdsBlockSize,
+    kDdsTailCut,
+    kDdsTooManyMips,
+    kDdsNotPow2,
+    kDdsNotSquare,
+    kDds24Bit,
+    kHkxTagfile,
+    kNifLeSkinned,
+    kRuleCount
+};
+
+// Every check: ID, tier, type, what, why that tier. In the order of RuleIndex. IDs are stable: a new check gets a new
+// number, a number is never reused. Tiers are calibrated on Bethesda's own archives (the game's and the Creation
+// Club's): no file of theirs gets a tier 3 or 4 finding.
+const AssetRule kRules[] = {
+    {"AS-NIF-001", 4, "nif", "Skyrim LE geometry (triangle strips)",
+     "SE cannot use NiTriStrips shapes or strips in a skin partition; such a mesh is a known cause of crashes"},
+    {"AS-NIF-002", 3, "nif", "mesh cannot be read (damaged or not a NIF)",
+     "the file is not a whole NIF; what the game does with it is not proven"},
+    {"AS-NIF-003", 2, "nif", "not a Skyrim NIF version", "a mesh of another game or an older exporter; the game may still load it"},
+    {"AS-HKX-001", 4, "hkx", "32-bit (Skyrim LE) Havok file",
+     "SE loads only 64-bit packfiles; a 32-bit animation or behaviour gives a T-pose or a crash"},
+    {"AS-HKX-002", 3, "hkx", "not a binary Havok packfile (XML or damaged)",
+     "the game's own files are binary; this one may be ignored or fail to load"},
+    {"AS-DDS-001", 3, "dds", "texture cannot be read (damaged or not a DDS)", "the game cannot load it; the effect is not proven"},
+    {"AS-DDS-002", 3, "dds", "file ends inside the largest mip", "the texture's own image is cut off; a crash is not proven"},
+    {"AS-DDS-003", 3, "dds", "format or size the game cannot load (unknown format, over 16384)",
+     "Direct3D 11 has no such texture; the game shows it missing or wrong"},
+    {"AS-DDS-004", 3, "dds", "block-compressed size not a multiple of 4",
+     "Direct3D 11 requires it of BC1-BC7 textures; creating the texture can fail"},
+    {"AS-DDS-005", 2, "dds", "smaller mips are missing from the file", "the file is shorter than its mip count says; the largest image is whole"},
+    {"AS-DDS-006", 2, "dds", "more mips than the size allows", "the header's mip count is wrong; the extra levels do not exist"},
+    {"AS-DDS-007", 1, "dds", "width or height not a power of two", "the game loads it (Bethesda ships such textures)"},
+    {"AS-DDS-008", 1, "dds", "not square", "normal: many of Bethesda's own textures are not square"},
+    {"AS-DDS-009", 2, "dds", "24-bit RGB outside a tint mask folder",
+     "Direct3D 11 has no 24-bit format; Bethesda ships its face tint masks so (not reported there), elsewhere it is untested"},
+    {"AS-HKX-003", 1, "hkx", "Havok tagfile instead of a packfile", "rare, but Bethesda ships some (Creation Club fishing)"},
+    {"AS-NIF-004", 3, "nif", "skinned mesh still in the LE layout (NiTriShape with a skin, no strips)",
+     "reported to be invisible or to crash in SE until converted; not proven here"},
+};
+static_assert(sizeof(kRules) / sizeof(kRules[0]) == kRuleCount, "one row per RuleIndex");
+
+constexpr size_t kWholeCap = size_t{64} << 20;    // nif and hkx, as build-assets reads them
+constexpr size_t kPackedCap = size_t{512} << 20;  // a texture in an archive is unpacked whole
+
+std::string Lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+void Add(std::vector<AssetProblem>* out, RuleIndex r, std::string detail) { out->push_back({&AssetRules()[r], std::move(detail)}); }
+
+// ---- nif ----
+
+// Whether any block of the mesh has this type.
+bool HasBlock(const asset::NifInfo& head, const char* type) {
+    for (uint16_t t : head.blockTypeIndex)
+        if (t < head.blockTypes.size() && head.blockTypes[t] == type) return true;
+    return false;
+}
+
+void CheckNif(const uint8_t* d, size_t n, std::vector<AssetProblem>* out) {
+    if (n == 0) return Add(out, kNifBad, "empty file");
+    asset::NifInfo head;
+    const asset::Status s = asset::read_nif(d, n, head);
+    if (s != asset::Status::Ok) return Add(out, kNifBad, std::string("header: ") + asset::to_string(s));
+    asset::NifBody body;
+    const asset::Status bs = asset::read_nif_body(d, n, body);
+    // The rule build-assets labels a mesh "le" by.
+    const asset::NifEngine engine = asset::nif_engine(head, body);
+    if (engine == asset::NifEngine::SkyrimLe) {
+        std::string how = head.stripGeometry ? "NiTriStrips shape" : "";
+        if (body.skinStrips) how += std::string(how.empty() ? "" : ", ") + "strips in a skin partition";
+        Add(out, kNifLe, how.empty() ? "LE geometry" : how);
+    }
+    if (engine == asset::NifEngine::Unknown) {
+        std::string v = "NIF " + asset::nif_version_string(head.version) + ", user version " + std::to_string(head.userVersion);
+        if (head.hasBsHeader) v += ", BS version " + std::to_string(head.bsVersion);
+        return Add(out, kNifOtherVersion, v);
+    }
+    // Skinned and with no SE shape at all: its skinned geometry is LE's NiTriShape. (A mesh with strips is AS-NIF-001.)
+    if (engine == asset::NifEngine::SkyrimEither && HasBlock(head, "NiTriShape") &&
+        (HasBlock(head, "NiSkinInstance") || HasBlock(head, "BSDismemberSkinInstance")))
+        Add(out, kNifLeSkinned, "BS version " + std::to_string(head.bsVersion));
+    if (bs != asset::Status::Ok) Add(out, kNifBad, std::string("blocks: ") + asset::to_string(bs));
+}
+
+// ---- hkx ----
+
+uint32_t Rd32(const uint8_t* p) { return uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24); }
+
+void CheckHkx(const uint8_t* d, size_t n, std::vector<AssetProblem>* out) {
+    if (n == 0) return Add(out, kHkxBad, "empty file");
+    asset::HkxInfo i;
+    const asset::Status s = asset::read_hkx(d, n, i);
+    // A little-endian packfile with 4-byte pointers is LE's, whether or not the rest of it reads.
+    if (i.pointerSize == 4 && i.littleEndian) {
+        std::string detail = "pointer size 4";
+        if (!i.version.empty()) detail += ", " + i.version;
+        if (s != asset::Status::Ok) detail += std::string(" (and its body does not read: ") + asset::to_string(s) + ")";
+        return Add(out, kHkxLe, detail);
+    }
+    if (s == asset::Status::Ok) return;
+    if ((n >= 5 && (memcmp(d, "<?xml", 5) == 0 || memcmp(d, "<hkpa", 5) == 0)) || (n >= 5 && memcmp(d, "\xEF\xBB\xBF<?", 5) == 0))
+        return Add(out, kHkxBad, "XML");
+    if (i.pointerSize && !i.littleEndian) return Add(out, kHkxBad, "big-endian (console) packfile");
+    if (n >= 8 && (Rd32(d) == 0xCAB00D1E || Rd32(d + 4) == 0xD011FACE)) return Add(out, kHkxTagfile, "tagfile");
+    if (s == asset::Status::Unsupported) return Add(out, kHkxBad, "a packfile layout the game does not use (file version " + std::to_string(i.fileVersion) + ")");
+    Add(out, kHkxBad, asset::to_string(s));
+}
+
+// ---- dds ----
+
+// A FourCC Direct3D 11 has a format for (DirectXTex's legacy table): the BC names, the packed ones, and the numbered
+// D3DFMT values of the 16-bit and float formats.
+bool LoadableFourCc(const uint8_t* cc) {
+    static const char* const kNames[] = {"DXT1", "DXT2", "DXT3", "DXT4", "DXT5", "ATI1", "ATI2", "BC4U", "BC4S", "BC5U", "BC5S", "RGBG", "GRGB", "YUY2", "DX10"};
+    for (const char* name : kNames)
+        if (memcmp(cc, name, 4) == 0) return true;
+    const uint32_t v = Rd32(cc);
+    return v == 36 || (v >= 110 && v <= 116);
+}
+
+void CheckDds(const uint8_t* d, size_t n, uint64_t fileSize, bool tintMask, std::vector<AssetProblem>* out) {
+    if (fileSize == 0) return Add(out, kDdsBad, "empty file");
+    asset::DdsInfo i;
+    const asset::Status s = asset::read_dds(d, n, i);
+    if (s != asset::Status::Ok) {
+        std::string detail = asset::to_string(s);
+        if (n >= 4 && memcmp(d + 1, "PNG", 3) == 0) detail += " (it is a PNG)";
+        return Add(out, kDdsBad, detail);
+    }
+    const uint32_t w = i.width, h = i.height;
+    const std::string size = std::to_string(w) + "x" + std::to_string(h);
+    if (w == 0 || h == 0) return Add(out, kDdsBad, "size " + size);
+    std::string format = asset::to_string(i.format);
+    if (i.format == asset::DdsFormat::Other)
+        format = i.dx10 ? "DXGI " + std::to_string(i.dxgiFormat) : i.fourcc[0] ? std::string("FourCC ") + i.fourcc : std::to_string(i.bitsPerPixel) + "-bit";
+    bool loadable = true;
+    if (i.bitsPerPixel == 24) {
+        if (!tintMask) Add(out, kDds24Bit, size + " " + format);
+    } else if (i.dx10 && (i.dxgiFormat == 0 || i.dxgiFormat > 132)) loadable = false;
+    else if (!i.dx10 && (Rd32(d + 80) & 0x4) && !LoadableFourCc(d + 84)) loadable = false;
+    if (!loadable) Add(out, kDdsFormat, size + " " + format);
+    else if (w > 16384 || h > 16384) Add(out, kDdsFormat, size + " is over 16384");
+    if (i.blockBytes && (w % 4 || h % 4)) Add(out, kDdsBlockSize, size + " " + format);
+    if ((w & (w - 1)) || (h & (h - 1))) Add(out, kDdsNotPow2, size + " " + format);
+    if (w != h) Add(out, kDdsNotSquare, size);
+    const uint32_t depth = i.volume && i.depth ? i.depth : 1;
+    uint32_t most = 1;
+    for (uint32_t m = std::max(std::max(w, h), depth); m > 1; m >>= 1) ++most;
+    if (i.mipmaps > most) Add(out, kDdsTooManyMips, std::to_string(i.mipmaps) + " mips, " + size + " has at most " + std::to_string(most));
+    // Is the file as long as its levels need? Only where the size of a level is known.
+    if (w > 65536 || h > 65536 || depth > 65536 || (!i.blockBytes && !i.bitsPerPixel)) return;
+    uint64_t faces = 1;
+    if (i.cubemap) {
+        faces = 6;
+        if (!i.dx10) {  // a legacy cube map says which faces it has
+            uint64_t have = 0;
+            for (uint32_t bit = 0x400; bit <= 0x8000; bit <<= 1)
+                if (Rd32(d + 112) & bit) ++have;
+            if (have) faces = have;
+        }
+    }
+    const uint64_t slices = i.dx10 && i.arraySize > 1 ? std::min<uint64_t>(i.arraySize, 4096) : 1;
+    const uint32_t levels = std::min(i.mipmaps, most);
+    uint64_t top = 0, all = 0;
+    for (uint32_t m = 0; m < levels; ++m) {
+        const uint64_t mw = std::max<uint32_t>(1, w >> m), mh = std::max<uint32_t>(1, h >> m), md = std::max<uint32_t>(1, depth >> m);
+        const uint64_t bytes = (i.blockBytes ? ((mw + 3) / 4) * ((mh + 3) / 4) * i.blockBytes : ((mw * i.bitsPerPixel + 7) / 8) * mh) * md;
+        if (m == 0) top = bytes;
+        all += bytes;
+    }
+    all *= faces * slices;
+    const uint64_t header = i.dx10 ? 148 : 128;
+    const uint64_t have = fileSize > header ? fileSize - header : 0;
+    if (have < top) {
+        Add(out, kDdsTopCut, size + " " + format + ": " + std::to_string(have) + " of " + std::to_string(top) + " bytes of the largest mip");
+    } else if (have < all) {
+        Add(out, kDdsTailCut, size + " " + format + ", " + std::to_string(levels) + " mip(s)" + (faces * slices > 1 ? " x " + std::to_string(faces * slices) : "") +
+                                  ": " + std::to_string(have) + " of " + std::to_string(all) + " bytes");
+    }
+}
+
+// Under a folder called "tintmasks" (Bethesda's face tint masks are 24-bit).
+bool InTintMaskFolder(const std::string& path) {
+    std::string p = "\\" + Lower(path);
+    std::replace(p.begin(), p.end(), '/', '\\');
+    return p.find("\\tintmasks\\") != std::string::npos;
+}
+
+}  // namespace
+
+const std::vector<AssetRule>& AssetRules() {
+    static const std::vector<AssetRule> rules(std::begin(kRules), std::end(kRules));
+    return rules;
+}
+
+bool IsCheckedAsset(const std::string& ext) { return ext == "nif" || ext == "hkx" || ext == "dds"; }
+
+size_t AssetBytesNeeded(const std::string& ext) {
+    if (ext == "dds") return asset::kDdsProbeBytes;
+    if (ext == "nif" || ext == "hkx") return kWholeCap;
+    return 0;
+}
+
+std::vector<AssetProblem> CheckAsset(const std::string& ext, const uint8_t* d, size_t n, uint64_t fileSize, const std::string& path) {
+    std::vector<AssetProblem> out;
+    if (ext == "nif") CheckNif(d, n, &out);
+    else if (ext == "hkx") CheckHkx(d, n, &out);
+    else if (ext == "dds") CheckDds(d, n, fileSize, InTintMaskFolder(path), &out);
+    return out;
+}
+
+// ---- The inputs ----
+
+namespace {
+
+struct LooseFile {
+    std::wstring path;
+    std::string ext;
+};
+
+struct Archive {
+    std::wstring path;
+    bsa::Reader reader;
+};
+
+struct Plan {
+    std::vector<LooseFile> loose;
+    std::vector<std::wstring> archives;
+    std::vector<std::string> errors, notes;
+    std::set<std::wstring> seen;  // one file is checked once, however it was named
+
+    bool Once(const std::wstring& path) {
+        std::wstring key = platform::KernelPath(path);
+#ifdef _WIN32
+        for (auto& c : key) c = static_cast<wchar_t>(towlower(c));
+#endif
+        return seen.insert(key).second;
+    }
+    void Loose(const std::wstring& path, const std::string& ext) {
+        if (Once(path)) loose.push_back({path, ext});
+    }
+    void Bsa(const std::wstring& path) {
+        if (Once(path)) archives.push_back(path);
+    }
+};
+
+std::string ExtOf(const std::wstring& path) {
+    const std::wstring name = platform::FileNameOf(path);
+    const size_t dot = name.rfind(L'.');
+    return dot == std::wstring::npos ? std::string() : Lower(platform::ToUtf8(name.substr(dot + 1)));
+}
+
+// Every asset file (and, with archivesToo, every archive) under a folder. Linked folders are not walked into (as
+// build-assets does).
+void Walk(const fs::path& root, bool archivesToo, Plan* plan) {
+    std::vector<fs::path> todo = {root};
+    std::vector<platform::DirEntry> entries;
+    while (!todo.empty()) {
+        const fs::path dir = std::move(todo.back());
+        todo.pop_back();
+        if (!platform::ListDir(platform::LongFsPath(dir), &entries)) {
+            plan->errors.push_back(platform::ToUtf8(dir.wstring()) + ": the folder cannot be read");
+            continue;
+        }
+        std::sort(entries.begin(), entries.end(), [](const platform::DirEntry& a, const platform::DirEntry& b) { return a.name < b.name; });
+        for (const auto& e : entries) {
+            if (e.isDir) {
+                if (!e.isLink) todo.push_back(dir / e.name);
+                continue;
+            }
+            const std::string ext = ExtOf(e.name);
+            if (IsCheckedAsset(ext)) plan->Loose((dir / e.name).wstring(), ext);
+            else if (ext == "bsa" && archivesToo) plan->Bsa((dir / e.name).wstring());
+        }
+    }
+}
+
+// A plugin's own assets: the archives the game loads because of its name (as build-assets decides: <Plugin>.bsa and
+// <Plugin> - Textures.bsa beside it) and the loose folders named after it that hold checked types: its FaceGen meshes
+// and tints.
+void PluginAssets(const fs::path& plugin, Plan* plan) {
+    fs::path folder = plugin.parent_path();
+    if (folder.empty()) folder = L".";
+    const std::wstring name = plugin.filename().wstring();
+    const size_t before = plan->loose.size() + plan->archives.size();
+    std::vector<platform::DirEntry> entries;
+    std::vector<std::string> bsas;
+    if (platform::ListDir(platform::LongFsPath(folder), &entries))
+        for (const auto& e : entries)
+            if (!e.isDir && ExtOf(e.name) == "bsa") bsas.push_back(platform::ToUtf8(e.name));
+    std::sort(bsas.begin(), bsas.end());
+    for (const auto& a : PlanArchives(bsas, {}, {platform::ToUtf8(name)})) plan->Bsa((folder / platform::FromUtf8(a.name)).wstring());
+    for (const wchar_t* rel : {L"meshes\\actors\\character\\facegendata\\facegeom\\", L"textures\\actors\\character\\facegendata\\facetint\\"}) {
+        const fs::path dir = platform::JoinRel(folder, std::wstring(rel) + name);
+        std::error_code ec;
+        if (fs::is_directory(platform::LongFsPath(dir), ec)) Walk(dir, false, plan);
+    }
+    if (plan->loose.size() + plan->archives.size() == before)
+        plan->notes.push_back(platform::ToUtf8(name) + ": no archive of its name and no FaceGen folder of its name beside it");
+}
+
+bool PlanInputs(const AssetCheckOptions& opt, Plan* plan, std::string* error) {
+    struct Input {
+        fs::path path;
+        std::string ext;
+        bool folder;
+    };
+    std::vector<Input> inputs;
+    for (const auto& in : opt.inputs) {
+        fs::path p(in);
+        const std::string ext = ExtOf(in);
+        const bool plugin = ext == "esp" || ext == "esm" || ext == "esl";
+        std::error_code ec;
+        const bool dir = fs::is_directory(platform::LongFsPath(p), ec);
+        bool file = !dir && fs::is_regular_file(platform::LongFsPath(p), ec);
+        if (!dir && !file && plugin && p.is_relative() && !opt.data.empty()) {
+            p = fs::path(opt.data) / p;
+            file = fs::is_regular_file(platform::LongFsPath(p), ec);
+        }
+        if (!dir && !file) {
+            *error = platform::ToUtf8(in) + ": no such file or folder";
+            return false;
+        }
+        if (!dir && !plugin && ext != "bsa" && !IsCheckedAsset(ext)) {
+            *error = platform::ToUtf8(in) + ": not a folder, a .nif / .hkx / .dds, a .bsa or a plugin";
+            return false;
+        }
+        inputs.push_back({p, ext, dir});
+    }
+    for (const auto& in : inputs) {
+        if (in.folder) Walk(in.path, true, plan);
+        else if (in.ext == "bsa") plan->Bsa(in.path.wstring());
+        else if (IsCheckedAsset(in.ext)) plan->Loose(in.path.wstring(), in.ext);
+        else PluginAssets(in.path, plan);
+    }
+    return true;
+}
+
+// What one worker found.
+struct Found {
+    std::vector<AssetFinding> findings;
+    std::vector<uint64_t> counts = std::vector<uint64_t>(kRuleCount, 0);
+    uint64_t nif = 0, hkx = 0, dds = 0;
+    std::vector<std::string> errors;
+
+    void Take(const std::string& ext, std::vector<AssetProblem> problems, const std::string& file, const std::string& entry, checks::TierSet tiers) {
+        if (ext == "nif") ++nif;
+        else if (ext == "hkx") ++hkx;
+        else ++dds;
+        for (auto& p : problems) {
+            ++counts[static_cast<size_t>(p.rule - AssetRules().data())];
+            if (checks::HasTier(tiers, p.rule->tier)) findings.push_back({p.rule, file, entry, std::move(p.detail)});
+        }
+    }
+};
+
+std::string OverCap(uint64_t size, size_t cap) {
+    return "not checked: " + std::to_string(size) + " bytes, over the " + std::to_string(cap) + " that are read";
+}
+
+void CheckLoose(const LooseFile& f, checks::TierSet tiers, std::vector<uint8_t>* buf, Found* out) {
+    const std::string name = platform::ToUtf8(f.path);
+    const fs::path path = platform::LongFsPath(f.path);
+    const size_t want = AssetBytesNeeded(f.ext);
+    uint64_t size = 0;
+    // The size first: a mesh or Havok file over the cap is not read at all.
+    platform::FileInfo info;
+    if (f.ext != "dds" && platform::Stat(path, &info) && info.size > want) {
+        out->errors.push_back(name + ": " + OverCap(info.size, want));
+        return;
+    }
+    if (!platform::ReadPrefix(path, want, buf, &size)) {
+        out->errors.push_back(name + ": cannot be read");
+        return;
+    }
+    out->Take(f.ext, CheckAsset(f.ext, buf->data(), buf->size(), size, name), name, "", tiers);
+}
+
+void CheckEntry(const Archive& a, uint32_t index, checks::TierSet tiers, std::vector<uint8_t>* buf, Found* out) {
+    const std::string archive = platform::ToUtf8(a.path);
+    bsa::Entry e;
+    std::string_view folder, file;
+    if (a.reader.entry(index, e) != bsa::Status::Ok || a.reader.folder_name(e.folderIndex, folder) != bsa::Status::Ok ||
+        a.reader.file_name(e, file) != bsa::Status::Ok) {
+        out->errors.push_back(archive + ": entry " + std::to_string(index) + " cannot be read");
+        return;
+    }
+    std::string raw(folder);
+    if (!raw.empty()) raw += '\\';
+    raw.append(file);
+    const std::string entry = TextToUtf8(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+    const size_t dot = entry.rfind('.');
+    const std::string ext = dot == std::string::npos ? std::string() : Lower(entry.substr(dot + 1));
+    if (!IsCheckedAsset(ext)) return;
+    uint32_t size = 0;
+    bsa::Status s = a.reader.uncompressed_size(e, size);
+    if (s == bsa::Status::Ok) {
+        const size_t cap = ext == "dds" ? kPackedCap : AssetBytesNeeded(ext);
+        if (size > cap) {
+            out->errors.push_back(archive + ":" + entry + ": " + OverCap(size, cap));
+            return;
+        }
+        s = a.reader.read(e, *buf, cap);
+    }
+    if (s != bsa::Status::Ok) {
+        // The entry is there but does not unpack: the game cannot load it either.
+        const RuleIndex bad = ext == "nif" ? kNifBad : ext == "hkx" ? kHkxBad : kDdsBad;
+        out->Take(ext, {{&AssetRules()[bad], std::string("in the archive: ") + bsa::to_string(s)}}, archive, entry, tiers);
+        return;
+    }
+    out->Take(ext, CheckAsset(ext, buf->data(), buf->size(), buf->size(), entry), archive, entry, tiers);
+}
+
+}  // namespace
+
+bool CheckAssets(const AssetCheckOptions& opt, AssetCheckReport* out, std::string* error) {
+    Plan plan;
+    if (!PlanInputs(opt, &plan, error)) return false;
+    // The work: every loose file, then every entry of every archive.
+    std::vector<std::unique_ptr<Archive>> archives;
+    std::vector<size_t> firstOf;  // per archive, the number of its first entry in the work
+    size_t total = plan.loose.size();
+    for (const auto& path : plan.archives) {
+        auto a = std::make_unique<Archive>();
+        a->path = path;
+        const bsa::Status s = a->reader.open(platform::LongFsPath(path));
+        if (s != bsa::Status::Ok) {
+            plan.errors.push_back(platform::ToUtf8(path) + ": " + bsa::to_string(s));
+            continue;
+        }
+        firstOf.push_back(total);
+        total += a->reader.header().fileCount;
+        archives.push_back(std::move(a));
+    }
+    int threads = opt.threads > 0 ? opt.threads : static_cast<int>(std::thread::hardware_concurrency());
+    threads = std::max(1, std::min(threads, 16));
+    std::atomic<size_t> next{0};
+    std::vector<Found> found(static_cast<size_t>(threads));
+    auto work = [&](Found* mine) {
+        std::vector<uint8_t> buf;
+        for (;;) {
+            const size_t k = next++;
+            if (k >= total) return;
+            try {
+                if (k < plan.loose.size()) {
+                    CheckLoose(plan.loose[k], opt.tiers, &buf, mine);
+                } else {
+                    const size_t at = static_cast<size_t>(std::upper_bound(firstOf.begin(), firstOf.end(), k) - firstOf.begin()) - 1;
+                    CheckEntry(*archives[at], static_cast<uint32_t>(k - firstOf[at]), opt.tiers, &buf, mine);
+                }
+            } catch (const std::exception& ex) {
+                mine->errors.push_back(std::string("a file could not be checked: ") + ex.what());
+            }
+            if (buf.capacity() > (size_t{32} << 20)) std::vector<uint8_t>().swap(buf);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int t = 1; t < threads; ++t) pool.emplace_back(work, &found[static_cast<size_t>(t)]);
+    work(&found[0]);
+    for (auto& t : pool) t.join();
+
+    out->counts.assign(kRuleCount, 0);
+    out->looseFiles = plan.loose.size();
+    out->archives = archives.size();
+    out->errors = std::move(plan.errors);
+    out->notes = std::move(plan.notes);
+    std::vector<std::string> fileErrors;
+    for (auto& f : found) {
+        for (size_t r = 0; r < kRuleCount; ++r) out->counts[r] += f.counts[r];
+        out->nif += f.nif;
+        out->hkx += f.hkx;
+        out->dds += f.dds;
+        std::move(f.findings.begin(), f.findings.end(), std::back_inserter(out->findings));
+        std::move(f.errors.begin(), f.errors.end(), std::back_inserter(fileErrors));
+    }
+    std::sort(fileErrors.begin(), fileErrors.end());
+    std::move(fileErrors.begin(), fileErrors.end(), std::back_inserter(out->errors));
+    std::sort(out->findings.begin(), out->findings.end(), [](const AssetFinding& a, const AssetFinding& b) {
+        if (a.rule->tier != b.rule->tier) return a.rule->tier > b.rule->tier;
+        if (a.rule != b.rule) return a.rule < b.rule;
+        if (a.file != b.file) return a.file < b.file;
+        if (a.entry != b.entry) return a.entry < b.entry;
+        return a.detail < b.detail;
+    });
+    return true;
+}
+
+}  // namespace assets
+}  // namespace skqe

@@ -171,6 +171,8 @@ add_library(skqe STATIC
     src/asset_compare.cpp
     src/staging_find.cpp
     src/asset_search.cpp
+    src/check_tiers.cpp
+    src/asset_check.cpp
     src/data_files.cpp
     src/record_diff.cpp
     src/bash_tags.cpp
