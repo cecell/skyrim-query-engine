@@ -58,7 +58,8 @@ bool IsVortexBookkeeping(const std::wstring& name) {
 namespace {
 
 constexpr int kAssetSchemaVersion = 7;  // 5: skqe_version; 6: files.file_ref, write_time, meta load_order_option;
-                                        // 7: nif_textures.raw / name and more sources (sky shader, NiSourceTexture, .btr / .bto), nif_refs
+                                        // 7: nif_textures.raw / name and more sources (sky shader, NiSourceTexture, .btr / .bto), nif_refs,
+                                        // hkx_refs, pex.parent_path, pex_form_refs, pex_lookups
 constexpr int kAssetDmlVersion = 2;     // 2: the rows of schema 7
 #ifndef SKQE_VERSION
 #define SKQE_VERSION "dev"
@@ -289,13 +290,13 @@ void WalkRoots(std::vector<Root>* roots, int threads, std::vector<std::vector<Lo
 
 // ---- Rows flowing from the read workers to the writer ----
 
-enum Table { kArchives, kDds, kTga, kNif, kNifTextures, kAudio, kPex, kHkx, kTri, kTriMorphs, kLip, kHkxNames, kNifRefs, kTableCount };
+enum Table { kArchives, kDds, kTga, kNif, kNifTextures, kAudio, kPex, kHkx, kTri, kTriMorphs, kLip, kHkxNames, kNifRefs, kHkxRefs, kTableCount };
 const char* kTableNames[kTableCount] = {"archives", "dds", "tga", "nif", "nif_textures", "audio", "pex", "hkx", "tri",
-                                        "tri_morphs", "lip", "hkx_names", "nif_refs"};
-const int kTableColumns[kTableCount] = {9, 11, 7, 11, 8, 10, 3, 15, 7, 4, 3, 7, 9};
+                                        "tri_morphs", "lip", "hkx_names", "nif_refs", "hkx_refs"};
+const int kTableColumns[kTableCount] = {9, 11, 7, 11, 8, 10, 3, 15, 7, 4, 3, 7, 9, 8};
 // The columns of the tables that existed before schema 7 when other writers (skqe corpus add-files) take the rows: they read
 // these many cells (src/asset_facts.h); the rows of any table not listed here are not theirs.
-const int kLegacyColumns[kTableCount] = {9, 11, 7, 11, 6, 10, 3, 15, 7, 4, 3, 7, 0};
+const int kLegacyColumns[kTableCount] = {9, 11, 7, 11, 6, 10, 3, 15, 7, 4, 3, 7, 0, 0};
 
 struct FileRow {
     int64_t id = 0;
@@ -558,6 +559,25 @@ std::string ReadFacts(int64_t id, const std::string& ext, const uint8_t* d, size
             for (const auto& c : i.characterProperties) name("character_property", c, Cell(), Cell(), Cell());
             for (const auto& c : i.clipAnimations) name("clip_animation", c, Cell(), Cell(), Cell());
             for (const auto& c : i.animationNames) name("animation", c, Cell(), Cell(), Cell());
+            if (full) {
+                // The names that link Havok files, as stored (relative to the project's folder); BuildHkxRefs resolves them.
+                int64_t r = 0;
+                auto link = [&](const char* kind, const std::string& text) {
+                    const std::string raw = NameText(text);
+                    const std::string loose = LooseName(raw);
+                    if (loose.empty()) return;
+                    rows->push_back({kHkxRefs, {Cell::Int(id), Cell::Int(r++), Cell::Text(kind), Cell::Text(raw), Cell(),
+                                                Cell::Text(BaseOf(loose)), Cell(), Cell()}});
+                };
+                for (const auto& c : i.characterFilenames) link("character", c);
+                link("behavior", i.behaviorFilename);
+                link("rig", i.rigName);
+                link("ragdoll", i.ragdollName);
+                for (const auto& c : i.animationNames) link("animation", c);
+                for (const auto& c : i.clipAnimations) link("clip", c);
+                for (const auto& c : i.behaviorReferences) link("behavior_ref", c);
+                for (const auto& c : i.sequenceNames) link("sequence", c);
+            }
             return {};
         }
         const bool xml = (n >= 5 && memcmp(d, "<?xml", 5) == 0) || (n >= 6 && memcmp(d, "\xEF\xBB\xBF<?x", 6) == 0);
@@ -891,6 +911,8 @@ CREATE TABLE hkx(file_id INTEGER PRIMARY KEY, havok_version TEXT, pointer_size I
   event_count INTEGER, clip_count INTEGER, animation_count INTEGER);
 CREATE TABLE hkx_names(file_id INTEGER NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL,
   name TEXT NOT NULL, time REAL, type TEXT, track INTEGER, PRIMARY KEY(file_id, idx)) WITHOUT ROWID;
+CREATE TABLE hkx_refs(file_id INTEGER NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL, raw TEXT NOT NULL, path TEXT,
+  name TEXT NOT NULL, path_id INTEGER, project_file_id INTEGER);
 CREATE TABLE tri(file_id INTEGER PRIMARY KEY, version TEXT, vertex_count INTEGER,
   triangle_count INTEGER, uv_count INTEGER, morph_count INTEGER, modifier_count INTEGER);
 CREATE TABLE tri_morphs(file_id INTEGER NOT NULL, idx INTEGER NOT NULL,
@@ -978,6 +1000,9 @@ const AssetExtra kAssetExtras[] = {
      "CREATE INDEX nif_textures_name ON nif_textures(name);"},
     {"nif_refs_path", "index nif_refs(path_id): which meshes name a file", "CREATE INDEX nif_refs_path ON nif_refs(path_id);"},
     {"nif_refs_name", "index nif_refs(name): which meshes name a file, by its file name", "CREATE INDEX nif_refs_name ON nif_refs(name);"},
+    {"hkx_refs_file", "index hkx_refs(file_id): the names a Havok file holds", "CREATE INDEX hkx_refs_file ON hkx_refs(file_id);"},
+    {"hkx_refs_path", "index hkx_refs(path_id): which Havok files name a file", "CREATE INDEX hkx_refs_path ON hkx_refs(path_id);"},
+    {"hkx_refs_name", "index hkx_refs(name): which Havok files name a file, by its file name", "CREATE INDEX hkx_refs_name ON hkx_refs(name);"},
 };
 
 // st_tables rows: name, kind, description.
@@ -997,6 +1022,7 @@ const char* kTableDocs[][3] = {
     {"facegen", "detail", "FaceGen files, from the path: FaceGenData\\FaceGeom|FaceTint\\<plugin>\\<formid>.nif|.dds."},
     {"pex", "detail", "Compiled Papyrus scripts: the script and the script it extends."},
     {"hkx", "detail", "Havok packfiles: header, content kind, animation duration / frames / tracks, and how many annotations, behaviour events and variables, clip animations and character animations it holds."},
+    {"hkx_refs", "detail", "The names that link Havok files: a project's characters, a character's behaviour graph, skeleton, ragdoll and animations, a behaviour graph's clips, called behaviour graphs and .kf sequences. One row per name as the file stores it (project_file_id NULL), and one row per project that reaches the file with the name resolved to a plain normalized path (relative to that project's folder, ..\\ resolved)."},
     {"hkx_names", "detail", "Every name a Havok packfile carries: its object classes, animation annotations (with their times), behaviour events and variables (with their types), character properties, clip generators' animations and a character's animation list."},
     {"lip", "detail", "Lip-sync (.lip) headers; the keyframe stream is not decoded."},
     {"tri", "detail", "FaceGen TRI (morph) headers."},
@@ -1105,6 +1131,14 @@ const char* kColumnDocs[][5] = {
     {"hkx", "event_count", "behaviour graph: events", nullptr, nullptr},
     {"hkx", "clip_count", "behaviour graph: clip generators' animations", nullptr, nullptr},
     {"hkx", "animation_count", "character: the animations it lists", nullptr, nullptr},
+    {"hkx_refs", "file_id", "the Havok file that holds the name", "files.file_id", nullptr},
+    {"hkx_refs", "idx", "order within the file", nullptr, nullptr},
+    {"hkx_refs", "kind", "character (a project's) | behavior (a character's root graph) | rig | ragdoll | animation (a character's list) | clip (a graph's clip generator) | behavior_ref (a graph calls another) | sequence (a .kf)", nullptr, nullptr},
+    {"hkx_refs", "raw", "the name as the file stores it: relative to the project's folder, case and ..\\ as written", nullptr, nullptr},
+    {"hkx_refs", "path", "project_file_id set: the plain normalized path (lower case, from Data, ..\\ resolved); NULL for the row as stored (project_file_id NULL), or when the name leaves Data", nullptr, "joins paths.path; WHERE path = 'meshes\\actors\\x\\behaviors\\xbehavior.hkx'"},
+    {"hkx_refs", "name", "the file name alone, lower case (indexed)", nullptr, nullptr},
+    {"hkx_refs", "path_id", "NULL when no such file exists anywhere (or path is NULL)", "paths.path_id", nullptr},
+    {"hkx_refs", "project_file_id", "the project the name was resolved for: the winning .hkx project file that reaches file_id through project -> character -> behaviour; NULL = the row as stored", "files.file_id", "a behaviour graph two projects reach has a row per project (their folders differ)"},
     {"hkx_names", "idx", "order within the file", nullptr, nullptr},
     {"hkx_names", "kind", "class | annotation | event | variable | character_property | clip_animation | animation", nullptr, nullptr},
     {"hkx_names", "name", "the text (\"weaponSwing\", \"SoundPlay.FSTWalk\", \"Animations\\MT_Jump.hkx\", a class name...)", nullptr, nullptr},
@@ -1576,7 +1610,7 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
 }
 
 const char* const kDetailTables[] = {"archives", "dds", "tga", "nif", "nif_textures", "nif_refs", "audio", "lip", "voice",
-                                     "facegen", "pex", "hkx", "hkx_names", "tri", "tri_morphs"};
+                                     "facegen", "pex", "hkx", "hkx_names", "hkx_refs", "tri", "tri_morphs"};
 
 // Writes file rows (interning their paths) and detail rows, on one thread.
 // A build starts with no paths; a sync looks existing ones up and numbers
@@ -1666,6 +1700,100 @@ struct AssetWriter {
         ++detailRows;
     }
 };
+
+// The path a name resolves to for a project's folder: lower case, backslashes, "." and ".." applied, as paths.path writes it.
+// Empty when the name leaves the Data folder (more ".." than folders).
+std::string ResolveBeside(const std::string& dir, const std::string& raw) {
+    std::vector<std::string> parts;
+    auto walk = [&](const std::string& text, bool name) {
+        size_t a = 0;
+        while (a <= text.size()) {
+            size_t b = text.find('\\', a);
+            if (b == std::string::npos) b = text.size();
+            const std::string seg = text.substr(a, b - a);
+            a = b + 1;
+            if (seg.empty() || seg == ".") continue;
+            if (seg == "..") {
+                if (parts.empty()) return false;
+                parts.pop_back();
+            } else {
+                parts.push_back(seg);
+            }
+            (void)name;
+        }
+        return true;
+    };
+    if (!walk(dir, false) || !walk(LooseName(raw), true)) return {};
+    std::string out;
+    for (const auto& p : parts) out += (out.empty() ? "" : "\\") + p;
+    return out;
+}
+
+// hkx_refs rows with project_file_id set: for every winning project file, the files it reaches through project -> character ->
+// behaviour (-> the behaviours that call), each name of each of them resolved against the project's folder. A file two projects
+// reach gets a row per project. The rows as stored (project_file_id NULL) are left as they are. Run after the winners are known;
+// a sync runs it again over everything (it reads the database only, no file).
+bool BuildHkxRefs(Db& db, std::string* error) {
+    if (!db.Exec("DELETE FROM hkx_refs WHERE project_file_id IS NOT NULL;", error)) return false;
+    struct Link {
+        int64_t idx;
+        std::string kind, raw, name;
+    };
+    std::unordered_map<std::string, int64_t> byPath;  // winning hkx files: path -> file_id
+    std::unordered_map<int64_t, std::string> pathOf;
+    std::vector<int64_t> projects;
+    {
+        Stmt q{db.Prepare("SELECT f.file_id, p.path, h.content FROM files f JOIN paths p ON p.path_id = f.path_id "
+                          "JOIN hkx h ON h.file_id = f.file_id WHERE f.is_winner = 1 ORDER BY f.file_id", error)};
+        if (!q.st) return false;
+        while (sqlite3_step(q.st) == SQLITE_ROW) {
+            const int64_t id = sqlite3_column_int64(q.st, 0);
+            const std::string path = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1));
+            const char* content = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2));
+            byPath[path] = id;
+            pathOf[id] = path;
+            if (content && !strcmp(content, "project")) projects.push_back(id);
+        }
+    }
+    if (projects.empty()) return true;
+    std::unordered_map<int64_t, std::vector<Link>> links;
+    {
+        Stmt q{db.Prepare("SELECT file_id, idx, kind, raw, name FROM hkx_refs WHERE project_file_id IS NULL ORDER BY file_id, idx", error)};
+        if (!q.st) return false;
+        while (sqlite3_step(q.st) == SQLITE_ROW) {
+            const int64_t id = sqlite3_column_int64(q.st, 0);
+            if (!pathOf.count(id)) continue;  // a copy that loses
+            links[id].push_back({sqlite3_column_int64(q.st, 1), reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2)),
+                                 reinterpret_cast<const char*>(sqlite3_column_text(q.st, 3)),
+                                 reinterpret_cast<const char*>(sqlite3_column_text(q.st, 4))});
+        }
+    }
+    Stmt ins{db.Prepare("INSERT INTO hkx_refs(file_id, idx, kind, raw, path, name, path_id, project_file_id) VALUES(?,?,?,?,?,?,NULL,?)", error)};
+    if (!ins.st) return false;
+    for (const int64_t project : projects) {
+        const std::string& ppath = pathOf[project];
+        const size_t slash = ppath.rfind('\\');
+        const std::string dir = slash == std::string::npos ? "" : ppath.substr(0, slash);
+        std::vector<int64_t> queue{project};
+        std::set<int64_t> seen{project};
+        for (size_t q = 0; q < queue.size(); ++q) {
+            const int64_t file = queue[q];
+            auto it = links.find(file);
+            if (it == links.end()) continue;
+            for (const Link& l : it->second) {
+                const std::string path = ResolveBeside(dir, l.raw);
+                ins.Int(1, file).Int(2, l.idx).Text(3, l.kind).Text(4, l.raw);
+                if (path.empty()) ins.Null(5);
+                else ins.Text(5, path);
+                ins.Text(6, l.name).Int(7, project).Run();
+                if (path.empty() || (l.kind != "character" && l.kind != "behavior" && l.kind != "behavior_ref")) continue;
+                auto target = byPath.find(path);
+                if (target != byPath.end() && seen.insert(target->second).second) queue.push_back(target->second);
+            }
+        }
+    }
+    return db.Exec("UPDATE hkx_refs SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = hkx_refs.path) WHERE path IS NOT NULL;", error);
+}
 
 // Reads the loose files `which` (indexes into s.files, dbId set) and writes
 // their rows: files with no reader (and no hash wanted) directly, the rest
@@ -1843,7 +1971,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
             static_cast<long long>(pathCount), static_cast<long long>(w.detailRows), static_cast<long long>(w.errors));
 
         std::string sql;
-        const std::set<std::string> late = {"nif_textures_path", "nif_refs_path"};  // after path_id is filled in
+        const std::set<std::string> late = {"nif_textures_path", "nif_refs_path", "hkx_refs_path"};  // after path_id is filled in
         for (const auto& e : kAssetExtras)
             if (e.sql && s.extras.count(e.name) && !late.count(e.name)) sql += e.sql;
         if (!sql.empty() && !db.Exec(sql, error)) return 1;
@@ -1854,8 +1982,10 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
                      "UPDATE nif_refs SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_refs.path);",
                      error))
             return 1;
+        if (!BuildHkxRefs(db, error)) return 1;
         for (const auto& e : kAssetExtras)
-            if (late.count(e.name) && s.extras.count(e.name) && s.extras.count("nif_textures") && !db.Exec(e.sql, error))
+            if (late.count(e.name) && s.extras.count(e.name) && (e.name == std::string("hkx_refs_path") || s.extras.count("nif_textures")) &&
+                !db.Exec(e.sql, error))
                 return 1;
         if (!db.Exec(kViews, error)) return 1;
         say("winners");
@@ -2455,6 +2585,9 @@ int SyncAssets(const AssetSyncOptions& so, std::string* error) {
         }
         say("winners (%lld paths touched)", static_cast<long long>(touched));
     }
+
+    // hkx_refs with a project: from the winners now.
+    if (!BuildHkxRefs(*db, &e)) return fail(e);
 
     // skqe_meta: inputs and counts; skqe_version: who edited it last.
     {

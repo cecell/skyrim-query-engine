@@ -1386,6 +1386,15 @@ WHAT IS IN IT (schema version 7)
              in shapes or skin partitions: SE cannot use them), both
              (NiTriShape without strips, or no geometry), unknown; Cathedral
              Assets Optimizer's rule, never the BS version.
+  hkx_refs   the names that link Havok files, one row per name: a project's
+             characters, a character's behaviour graph, skeleton, ragdoll and
+             animations, a graph's clips, the graphs it calls and the .kf
+             sequences (kind, raw as stored, name = file name alone, indexed).
+             The row as stored has project_file_id NULL. For every winning
+             project that reaches the file (project -> character -> behaviour)
+             there is one more row with project_file_id = that project and
+             path = the name resolved against the project's folder (..\
+             applied, lower case, plain: joins paths.path; path_id too).
   voice      Sound\Voice\<plugin>\<voicetype>\<x>_<formid>_<n>.<ext>: plugin,
              voice_type, object_id (the INFO), response.
   facegen    FaceGenData\FaceGeom|FaceTint\<plugin>\<formid>: kind, plugin,

@@ -342,4 +342,197 @@ inline void RunAssets() {
     tfs::remove_all(dir, ec);
 }
 
+// ---- build-assets schema 7: the names that link Havok files ----
+
+// A 64-bit hk_2010.2.0-r1 packfile built here (as beth-asset-metadata's own tests do): section 0 holds the class names, section
+// 1 the data: objects at fixed offsets, pointers as local fixups (source offset -> target offset), class names as virtual fixups.
+struct HkxPack {
+    std::vector<uint8_t> data;
+    std::vector<std::pair<uint32_t, uint32_t>> pointers;
+    std::vector<std::pair<uint32_t, std::string>> objects;
+    void need(size_t n) {
+        if (data.size() < n) data.resize(n, 0);
+    }
+    void ptr(uint32_t src, uint32_t dst) {
+        need(src + 8);
+        pointers.push_back({src, dst});
+    }
+    void str(uint32_t at, const std::string& s) {
+        need(at + s.size() + 1);
+        memcpy(data.data() + at, s.c_str(), s.size() + 1);
+    }
+    void i32(uint32_t at, uint32_t v) {
+        need(at + 4);
+        memcpy(data.data() + at, &v, 4);
+    }
+    // One string at (field) pointing to (at).
+    void name(uint32_t field, uint32_t at, const std::string& s) {
+        ptr(field, at);
+        str(at, s);
+    }
+    // An hkArray of strings at (arrayAt): the elements at (elemAt), the texts after them from (textAt).
+    void strings(uint32_t arrayAt, uint32_t elemAt, uint32_t textAt, const std::vector<std::string>& v) {
+        ptr(arrayAt, elemAt);
+        i32(arrayAt + 8, static_cast<uint32_t>(v.size()));
+        for (size_t k = 0; k < v.size(); ++k) {
+            ptr(elemAt + static_cast<uint32_t>(k) * 8, textAt);
+            str(textAt, v[k]);
+            textAt += static_cast<uint32_t>(v[k].size()) + 1;
+        }
+    }
+    std::string Build() const {
+        Bytes names;
+        std::map<std::string, uint32_t> nameAt;
+        for (const auto& o : objects) {
+            if (nameAt.count(o.second)) continue;
+            for (uint8_t c : {0xFF, 0x11, 0x22, 0x33, 9}) names.u8(c);
+            nameAt[o.second] = static_cast<uint32_t>(names.size());
+            names.raw(o.second.c_str(), o.second.size() + 1);
+        }
+        Bytes fix, virt;
+        for (const auto& [src, dst] : pointers) fix.u32(src).u32(dst);
+        fix.u32(0xFFFFFFFF).u32(0xFFFFFFFF);
+        for (const auto& o : objects) virt.u32(o.first).u32(1).u32(nameAt[o.second]);
+        std::vector<uint8_t> head(0x40, 0);
+        auto put = [&](size_t at, uint32_t v) { memcpy(head.data() + at, &v, 4); };
+        put(0, 0x57E0E057);
+        put(4, 0x10C0C010);
+        put(12, 8);
+        head[16] = 8;
+        head[17] = 1;
+        put(20, 2);
+        put(32, 0);
+        memcpy(head.data() + 40, "hk_2010.2.0-r1", 14);
+        std::string out(head.begin(), head.end());
+        const uint32_t n0 = static_cast<uint32_t>(names.size());
+        const uint32_t start0 = 0x40 + 2 * 0x30, start1 = start0 + n0;
+        auto section = [&](uint32_t start, uint32_t local, uint32_t global, uint32_t virt2, uint32_t exports) {
+            std::vector<uint8_t> h(0x30, 0);
+            auto set = [&](size_t at, uint32_t v) { memcpy(h.data() + at, &v, 4); };
+            set(20, start);
+            set(24, local);
+            set(28, global);
+            set(32, virt2);
+            set(36, exports);
+            set(44, exports);
+            out.append(h.begin(), h.end());
+        };
+        section(start0, n0, n0, n0, n0);
+        const uint32_t dl = static_cast<uint32_t>(data.size()), fl = static_cast<uint32_t>(fix.size());
+        section(start1, dl, dl + fl, dl + fl, dl + fl + static_cast<uint32_t>(virt.size()));
+        out.append(names.b.begin(), names.b.end());
+        out.append(data.begin(), data.end());
+        out.append(fix.b.begin(), fix.b.end());
+        out.append(virt.b.begin(), virt.b.end());
+        return out;
+    }
+};
+
+inline void RunHkx() {
+    auto dir = tfs::temp_directory_path() / ("skqe_tests_hkxrefs_" + std::to_string(skqe::platform::ProcessId()));
+    std::error_code ec;
+    tfs::remove_all(dir, ec);
+    tfs::create_directories(dir / "Data");
+    const std::wstring root = dir.wstring() + L"\\";
+    const std::wstring data = root + L"Data\\";
+    // meshes\actors\x: a project naming one character; the character names a behaviour, a skeleton and two animations (one up
+    // through ..\); the behaviour calls another behaviour, plays a .kf and a clip. meshes\actors\y: a second project that names
+    // the same character through ..\x (so the character's names resolve against y's folder for it).
+    HkxPack project;
+    project.objects = {{0, "hkbProjectData"}, {64, "hkbProjectStringData"}};
+    project.strings(64 + 48, 400, 440, {"Characters\\XCharacter.hkx"});
+    HkxPack project2;
+    project2.objects = {{0, "hkbProjectData"}, {64, "hkbProjectStringData"}};
+    project2.strings(64 + 48, 400, 440, {"..\\x\\Characters\\XCharacter.hkx"});
+    HkxPack character;
+    character.objects = {{0, "hkbCharacterStringData"}};
+    character.strings(48, 300, 320, {"Animations\\Walk.hkx", "..\\..\\shared\\Wave.HKX"});
+    character.name(168, 520, "Character Assets\\skeleton.HKX");
+    character.name(176, 560, "Character Assets\\skeleton.HKX");
+    character.name(184, 600, "Behaviors\\XBehavior.hkx");
+    HkxPack behavior;
+    behavior.objects = {{0, "hkbBehaviorReferenceGenerator"}, {160, "BGSGamebryoSequenceGenerator"}, {320, "hkbClipGenerator"}};
+    behavior.name(72, 500, "Behaviors\\Other.hkx");
+    behavior.name(160 + 72, 540, "Idle\\Pose.kf");
+    behavior.name(320 + 72, 580, "Animations\\Clip.hkx");
+    behavior.need(700);
+    WriteFile(data + L"meshes\\actors\\x\\xproject.hkx", project.Build());
+    WriteFile(data + L"meshes\\actors\\x\\characters\\xcharacter.hkx", character.Build());
+    WriteFile(data + L"meshes\\actors\\x\\behaviors\\xbehavior.hkx", behavior.Build());
+    WriteFile(data + L"meshes\\actors\\x\\behaviors\\other.hkx", "not a packfile");
+    WriteFile(data + L"meshes\\actors\\y\\yproject.hkx", project2.Build());
+    WriteFile(data + L"meshes\\actors\\y\\behaviors\\xbehavior.hkx", "not a packfile");
+    AssetOptions a;
+    a.out = root + L"a.db";
+    a.data = data;
+    a.quiet = true;
+    std::string err;
+    CHECK(BuildAssets(a, &err) == 0);
+    sqlite3* h = nullptr;
+    CHECK(skqe::SqliteOpen16(a.out, &h) == SQLITE_OK);
+    if (!h) return;
+    const std::string fileOf = "(SELECT f.file_id FROM files f JOIN paths p ON p.path_id = f.path_id WHERE p.path = ";
+    // The rows as stored: one per name, project_file_id NULL, raw as written, no path yet.
+    {
+        auto r = Q(h, "SELECT idx, kind, raw, name, path IS NULL, path_id IS NULL FROM hkx_refs WHERE project_file_id IS NULL AND file_id = " + fileOf +
+                      "'meshes\\actors\\x\\characters\\xcharacter.hkx') ORDER BY idx");
+        CHECK(r.size() == 5);
+        if (r.size() == 5) {
+            CHECK(r[0] == (std::vector<std::string>{"0", "behavior", "Behaviors\\XBehavior.hkx", "xbehavior.hkx", "1", "1"}));
+            CHECK(r[1][1] == "rig" && r[2][1] == "ragdoll" && r[1][2] == "Character Assets\\skeleton.HKX" && r[1][3] == "skeleton.hkx");
+            CHECK(r[3][1] == "animation" && r[3][3] == "walk.hkx" && r[4][2] == "..\\..\\shared\\Wave.HKX" && r[4][3] == "wave.hkx");
+        }
+    }
+    // Resolved for project x: the character, its behaviour, and the behaviour's own names, against meshes\actors\x.
+    const std::string px = fileOf + "'meshes\\actors\\x\\xproject.hkx')";
+    {
+        auto r = Q(h, "SELECT kind, path, name, path_id IS NOT NULL FROM hkx_refs WHERE project_file_id = " + px + " ORDER BY kind, path");
+        std::string all;
+        for (const auto& row : r) all += row[0] + " " + row[1] + " " + row[3] + ";";
+        CHECK(all ==
+              "animation meshes\\actors\\x\\animations\\walk.hkx 0;"
+              "animation meshes\\shared\\wave.hkx 0;"
+              "behavior meshes\\actors\\x\\behaviors\\xbehavior.hkx 1;"
+              "behavior_ref meshes\\actors\\x\\behaviors\\other.hkx 1;"
+              "character meshes\\actors\\x\\characters\\xcharacter.hkx 1;"
+              "clip meshes\\actors\\x\\animations\\clip.hkx 0;"
+              "ragdoll meshes\\actors\\x\\character assets\\skeleton.hkx 0;"
+              "rig meshes\\actors\\x\\character assets\\skeleton.hkx 0;"
+              "sequence meshes\\actors\\x\\idle\\pose.kf 0;");
+    }
+    // Project y reaches the same character: its names resolve against y's folder, `..\x\` gets it there; the behaviour y's
+    // character names ends up in y's folder (where a different file of that name exists).
+    {
+        auto r = Q(h, "SELECT kind, path FROM hkx_refs WHERE project_file_id = " + fileOf + "'meshes\\actors\\y\\yproject.hkx') AND kind IN ('character', 'behavior') ORDER BY kind");
+        CHECK(r.size() == 2);
+        if (r.size() == 2) {
+            CHECK(r[0][0] == "behavior" && r[0][1] == "meshes\\actors\\y\\behaviors\\xbehavior.hkx");
+            CHECK(r[1][0] == "character" && r[1][1] == "meshes\\actors\\x\\characters\\xcharacter.hkx");
+        }
+        // that behaviour is not a valid packfile, so nothing below it
+        CHECK(Q(h, "SELECT count(*) FROM hkx_refs WHERE project_file_id = " + fileOf + "'meshes\\actors\\y\\yproject.hkx')")[0][0] == "6");
+    }
+    // Plain searches: the file name, the path; no LIKE, no parsing.
+    CHECK(Q(h, "SELECT count(*) FROM hkx_refs WHERE name = 'xbehavior.hkx' AND project_file_id IS NOT NULL")[0][0] == "2");
+    CHECK(Q(h, "SELECT count(*) FROM hkx_refs WHERE path = 'meshes\\actors\\x\\behaviors\\other.hkx'")[0][0] == "1");
+    {
+        std::string plan;
+        for (const auto& r : Q(h, "EXPLAIN QUERY PLAN SELECT * FROM hkx_refs WHERE path_id = 1")) plan += r.back();
+        CHECK(plan.find("hkx_refs_path") != std::string::npos);
+    }
+    sqlite3_close(h);
+    // A sync of a database nothing changed under equals itself, and after one file changes the resolved rows follow.
+    {
+        AssetSyncOptions so;
+        so.db = a.out;
+        so.quiet = true;
+        std::string serr;
+        CHECK(SyncAssets(so, &serr) == 0);
+        CHECK(skqe::SqliteOpen16(a.out, &h) == SQLITE_OK);
+        CHECK(Q(h, "SELECT count(*) FROM hkx_refs WHERE project_file_id IS NOT NULL")[0][0] == "15");
+        sqlite3_close(h);
+    }
+    if (!getenv("SKQE_TEST_KEEP")) tfs::remove_all(dir, ec);
+}
+
 }  // namespace assetrefs

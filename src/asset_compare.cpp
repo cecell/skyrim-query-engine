@@ -86,7 +86,7 @@ struct Side {
             const int t = sqlite3_column_type(st, c);
             if (t == SQLITE_NULL) {
                 out += "NULL";
-            } else if (t == SQLITE_INTEGER && (col == "file_id" || col == "archive_id")) {
+            } else if (t == SQLITE_INTEGER && (col == "file_id" || col == "archive_id" || col == "project_file_id")) {
                 out += "{" + File(sqlite3_column_int64(st, c)) + "}";
             } else if (t == SQLITE_INTEGER && col == "path_id") {
                 out += "{" + Path(sqlite3_column_int64(st, c)) + "}";
