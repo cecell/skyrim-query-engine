@@ -39,7 +39,9 @@ namespace skqe {
 namespace {
 constexpr int kBuildBusyMs = 10000;  // how long a build waits out another connection's lock on the file it writes
 
-constexpr int kSchemaVersion = 19;  // 19: forms.id (kFormIdBase + plugin_no * 2^24 + record index); type and child tables are
+constexpr int kSchemaVersion = 20;  // 20: asset_refs gains form_id, idx, kind, raw, name, alt (one plain file name per row, indexed by name);
+                                    // DEBR / LENS / WRLD file names reach it
+                                    // 19: forms.id (kFormIdBase + plugin_no * 2^24 + record index); type and child tables are
                                     // views over the physical t_<name> tables keyed by forms.id (see db_schema.h);
                                     // form_refs is a view over t_form_refs; no <table>_key indexes; st_tables.data_table
                                     // 18: plugin_inputs (what db sync compares); skqe_meta.inputs_hash
@@ -53,7 +55,8 @@ constexpr int kSchemaVersion = 19;  // 19: forms.id (kFormIdBase + plugin_no * 2
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 11;  // 11: PERK.EPFD with EPFT absent or 0 is raw bytes. 10: NAVM.NVNM vertices as {x, y, z} floats, cover triangles and grid cell entries as numbers (navmesh module)
+constexpr int kDmlVersion = 12;  // 12: asset_refs rows are one per occurrence (no merging inside a record), with the .xwm substitute of a .wav
+                                // 11: PERK.EPFD with EPFT absent or 0 is raw bytes. 10: NAVM.NVNM vertices as {x, y, z} floats, cover triangles and grid cell entries as numbers (navmesh module)
                                 // 9: COED +4 of an NPC_ owner is an xref (form_refs, COED.global_variable_or_rank);
                                 // -1 and 0 are none (no row)
                                 // 8: 8: audit 314: signed enums, ALCA none, value lists
@@ -1170,7 +1173,13 @@ CREATE TABLE asset_refs(
   form_key  INTEGER NOT NULL,
   plugin_no INTEGER NOT NULL REFERENCES plugins,
   path      TEXT NOT NULL,
-  path_id   INTEGER NOT NULL REFERENCES ref_paths
+  path_id   INTEGER NOT NULL REFERENCES ref_paths,
+  form_id   INTEGER,                  -- forms.id of the occurrence (NULL for the TES4 header)
+  idx       INTEGER NOT NULL DEFAULT 0,  -- position inside the field: list row, VMAD script, MNAM level; 0 for a single value
+  kind      TEXT,                     -- nif | texture | animation | sound | script | other
+  raw       TEXT,                     -- the value as stored in the plugin
+  name      TEXT,                     -- the plain file name (lower case, no folder): searchable as it is
+  alt       INTEGER NOT NULL DEFAULT 0  -- 0 = the declared path, 1 = a file the game plays instead (.xwm for a .wav)
 );
 
 -- Extra itm (off by default): overrides identical to their masters' version.
@@ -1199,9 +1208,11 @@ const char* kExtraTables[][3] = {
      "fts_names.rowid WHERE fts_names MATCH 'iron sword'."},
     {"itm_forms", "itm", "ITM records: overrides identical to the version in their masters (off by default)."},
     {"asset_refs", "asset_refs",
-     "Every file a form names: path normalized like assets.db (lower case, backslashes, from Data: meshes\\..., "
-     "textures\\..., sound\\..., scripts\\<name>.pex); path_id -> ref_paths (the field). Sound fields name .wav; "
-     "the game also plays .xwm / .fuz of the same name."},
+     "Every file a form occurrence names, one row per name: path normalized like assets.db (lower case, backslashes, from "
+     "Data: meshes\\..., textures\\..., sound\\..., scripts\\<name>.pex), name = its file name alone (indexed: no LIKE "
+     "needed), raw = the text as stored, kind, idx = position inside the field, form_id = forms.id; path_id -> ref_paths "
+     "(the field). Sound fields name .wav; the game plays the .xwm of the same name when there is no .wav: that file has "
+     "its own row with alt = 1."},
     {"plugin_facts", "eslable,deleted,missing_masters,invalid_refs,itm",
      "Facts per plugin: ESLable, master form count, deleted references, missing masters, invalid references."},
     {"invalid_refs", "invalid_refs",
@@ -1235,16 +1246,19 @@ const char kSyncDec[] = " AND plugin_no IN (SELECT plugin_no FROM temp.sync_dec)
 // "SELECT form_key, plugin_no, <column>" over the rows of one type or child table where `cond` (written on t.) holds;
 // reads the physical table joined to forms by id. `partial` (db sync): only the rows of the plugins in temp.sync_dec,
 // driven from forms. The TES4 header tables have no forms row: form_key 0.
-std::string FieldRowsSql(const TableDef& t, const std::string& column, const std::string& cond, bool partial) {
+std::string FieldRowsSql(const TableDef& t, const std::string& column, const std::string& cond, bool partial,
+                         bool withIds = false) {
     const std::string phys = Quote(t.PhysicalName());
     const std::string cols = "t." + Quote(column);
+    // withIds: two more columns, the occurrence's forms.id (NULL for the TES4 header) and the child row's idx (0 for a type table).
+    const std::string ids = !withIds ? "" : t.IsHeader() ? ", NULL, 0" : t.fs.empty() ? ", f.id, 0" : ", f.id, t.idx";
     if (t.IsHeader())
-        return "SELECT 0, t.plugin_no, " + cols + " FROM " + phys + " t WHERE " + cond +
+        return "SELECT 0, t.plugin_no, " + cols + ids + " FROM " + phys + " t WHERE " + cond +
                (partial ? " AND t.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)" : "");
     if (partial)
-        return "SELECT f.form_key, f.plugin_no, " + cols + " FROM forms f CROSS JOIN " + phys + " t ON t." + t.KeyColumn() +
+        return "SELECT f.form_key, f.plugin_no, " + cols + ids + " FROM forms f CROSS JOIN " + phys + " t ON t." + t.KeyColumn() +
                " = f.id WHERE " + cond + " AND f.plugin_no IN (SELECT plugin_no FROM temp.sync_dec) AND f.type = '" + t.rt + "'";
-    return "SELECT f.form_key, f.plugin_no, " + cols + " FROM " + phys + " t CROSS JOIN forms f ON f.id = t." + t.KeyColumn() +
+    return "SELECT f.form_key, f.plugin_no, " + cols + ids + " FROM " + phys + " t CROSS JOIN forms f ON f.id = t." + t.KeyColumn() +
            " WHERE " + cond;
 }
 
@@ -1502,7 +1516,9 @@ bool BuildItm(ExtraContext& c, std::string* error) {
 // field holds no path. Measured on a full install: each field's values
 // resolve to existing files with this root. Left out on purpose: BPTD's
 // "base meshes\..." names (the CK's source files) and TES4.MAST (masters).
-const char* AssetRoot(const std::string& rt, const std::string& field) {
+// `extended`: the fields schema 20 added (DEBR's model, LENS, WRLD XNAM / NNAM, RGDL). The corpus builder reads the plain
+// form, which stays as it was.
+const char* AssetRoot(const std::string& rt, const std::string& field, bool extended = false) {
     static const std::set<std::string> kMeshes = {"MODL", "MOD2", "MOD3", "MOD4", "MOD5", "DMDL"};
     static const std::set<std::string> kTextures = {"ICON", "ICO2", "MICO", "MIC2"};
     static const std::map<std::string, const char*> kTyped = {
@@ -1520,6 +1536,14 @@ const char* AssetRoot(const std::string& rt, const std::string& field) {
         {"FURN.XMRK", "meshes\\"},   {"SNDR.ANAM", "sound\\"},    {"SOUN.FNAM", "sound\\"},
         {"MUST.ANAM", "music\\"},    {"MUST.BNAM", "music\\"},
     };
+    static const std::map<std::string, const char*> kTypedV20 = {
+        {"DEBR.DATA.model", "meshes\\"}, {"LENS.FNAM", "textures\\"}, {"WRLD.XNAM", "textures\\"},
+        {"WRLD.NNAM", "textures\\"},     {"RGDL.ANAM", "meshes\\"},
+    };
+    if (extended) {
+        auto v = kTypedV20.find(rt + "." + field);
+        if (v != kTypedV20.end()) return v->second;
+    }
     if (kMeshes.count(field)) return "meshes\\";
     if (kTextures.count(field)) return "textures\\";
     if (rt == "WTHR" && field.size() == 4 && field.compare(1, 3, "0TX") == 0) return "textures\\";  // cloud layers
@@ -1569,21 +1593,54 @@ void Strings(const Value& v, std::vector<std::string>* out) {
 // Whether a column holds file paths (asset_refs): its ref_paths path
 // (`field`: the subrecord, or VMAD for script names) and the folder its paths
 // are relative to.
-bool AssetColumn(const TableDef& t, const ColumnDef& col, std::string* field, const char** root, bool* vmad) {
+bool AssetColumn(const TableDef& t, const ColumnDef& col, std::string* field, const char** root, bool* vmad,
+                 bool extended = false) {
     *field = col.path.substr(0, col.path.find_first_of(".["));
-    if (col.path == "DATA[1]") *field = col.path;  // DEBR: the model inside DATA
+    if (col.path == "DATA[1]") *field = col.path;  // (the old key of DEBR's model, which never matched its column path)
+    if (extended && t.rt == "DEBR" && col.path == "DATA.model") *field = col.path;  // DEBR: the model inside DATA
     *vmad = *field == "VMAD" && (col.path == "VMAD[3]" || col.path == "VMAD[4]");
-    *root = *vmad ? "scripts\\" : AssetRoot(t.rt, *field);
+    *root = *vmad ? "scripts\\" : AssetRoot(t.rt, *field, extended);
     if (!*root || (col.kind != "text" && col.kind != "json" && col.kind != "any")) return false;
     if (*vmad) *field = "VMAD";
     return true;
 }
 
+// The kind of file a name is, by its extension (the field's root when it has none).
+const char* AssetKindOf(const std::string& path, const char* root) {
+    const assets::PathParts parts = assets::SplitPath(path);
+    const std::string& e = parts.ext;
+    if (e == "nif" || e == "btr" || e == "bto") return "nif";
+    if (e == "dds" || e == "tga") return "texture";
+    if (e == "hkx" || e == "kf") return "animation";
+    if (e == "wav" || e == "xwm" || e == "fuz" || e == "lip") return "sound";
+    if (e == "pex") return "script";
+    if (!e.empty()) return "other";
+    const std::string r = root;
+    if (r == "meshes\\") return "nif";
+    if (r == "textures\\") return "texture";
+    if (r == "sound\\" || r == "music\\") return "sound";
+    if (r == "scripts\\") return "script";
+    return "other";
+}
+
+std::string AssetLower(std::string s) {
+    for (char& c : s) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+    return s;
+}
+
+// The file name alone of a normalized path.
+std::string AssetBaseName(const std::string& path) {
+    const size_t slash = path.rfind('\\');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
 // asset_refs from the path fields of the type and child tables and from
-// VMAD script names (Scripts\<name>.pex).
+// VMAD script names (Scripts\<name>.pex). One row per name an occurrence holds (no merging: idx says where it sits), and
+// for a sound named as .wav a second row, alt = 1, for the .xwm the game plays when there is no .wav.
 bool BuildAssetRefs(ExtraContext& c, std::string* error) {
     if (!c.partial && !c.db.Exec("DELETE FROM asset_refs;", error)) return false;
-    Stmt ins{c.db.Prepare("INSERT INTO asset_refs VALUES(?,?,?,?)", error)};
+    Stmt ins{c.db.Prepare("INSERT INTO asset_refs(form_key, plugin_no, path, path_id, form_id, idx, kind, raw, name, alt) "
+                          "VALUES(?,?,?,?,?,?,?,?,?,?)", error)};
     Stmt addPath{c.db.Prepare("INSERT OR IGNORE INTO ref_paths(type, path) VALUES(?,?)", error)};
     Stmt getPath{c.db.Prepare("SELECT path_id FROM ref_paths WHERE type = ? AND path = ?", error)};
     if (!ins.st || !addPath.st || !getPath.st) return false;
@@ -1592,36 +1649,55 @@ bool BuildAssetRefs(ExtraContext& c, std::string* error) {
             std::string field;
             const char* root = nullptr;
             bool vmad = false;
-            if (!AssetColumn(t, col, &field, &root, &vmad)) continue;
+            if (!AssetColumn(t, col, &field, &root, &vmad, true)) continue;
             addPath.Text(1, t.rt).Text(2, field).Run();
             getPath.Text(1, t.rt).Text(2, field);
             int64_t pathId = sqlite3_step(getPath.st) == SQLITE_ROW ? sqlite3_column_int64(getPath.st, 0) : 0;
             sqlite3_reset(getPath.st);
-            const std::string sql = FieldRowsSql(t, col.name, "t." + Quote(col.name) + " IS NOT NULL", c.partial);
+            const std::string sql = FieldRowsSql(t, col.name, "t." + Quote(col.name) + " IS NOT NULL", c.partial, true);
             Stmt q{c.db.Prepare(sql.c_str(), error)};
             if (!q.st) return false;
             std::vector<std::string> names;
-            std::set<std::string> seen;
             while (sqlite3_step(q.st) == SQLITE_ROW) {
                 const char* text = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2));
                 if (!text) continue;
                 names.clear();
+                const bool listed = vmad || col.kind != "text";  // names inside JSON: idx is the position in the list
                 Value v;
                 std::string ignored;
-                if (vmad || col.kind != "text") {
+                if (listed) {
                     if (text[0] != '[' || !ParseJson(text, &v, &ignored)) continue;
                     if (vmad) ScriptNames(v, col.path == "VMAD[4]", &names);
                     else Strings(v, &names);
                 } else {
                     names.push_back(text);
                 }
-                seen.clear();
-                for (const auto& n : names) {
+                const bool hasForm = sqlite3_column_type(q.st, 3) != SQLITE_NULL;
+                const int64_t formId = sqlite3_column_int64(q.st, 3);
+                const int64_t rowIdx = sqlite3_column_int64(q.st, 4);
+                for (size_t k = 0; k < names.size(); ++k) {
+                    const std::string& n = names[k];
                     std::string p = assets::NormalizeAssetPath(n, root);
-                    if (p.empty() || p == root) continue;
-                    if (vmad) p += ".pex";
-                    if (!seen.insert(p).second) continue;
-                    ins.Int(1, sqlite3_column_int64(q.st, 0)).Int(2, sqlite3_column_int64(q.st, 1)).Text(3, p).Int(4, pathId).Run();
+                    if (p.empty() || p == root) {
+                        // Nothing to normalize to: a row anyway (what the plugin says, lower case) unless the value is blank.
+                        std::string lowered = AssetLower(n);
+                        for (char& ch : lowered) ch = ch == '/' ? '\\' : ch;
+                        if (lowered.find_first_not_of(" \t\r\n\\") == std::string::npos) continue;
+                        p = lowered;
+                    } else if (vmad) {
+                        p += ".pex";
+                    }
+                    const int64_t idx = listed ? (t.fs.empty() ? 0 : rowIdx * 1000) + static_cast<int64_t>(k) : rowIdx;
+                    const char* kind = AssetKindOf(p, root);
+                    auto put = [&](const std::string& path, int alt) {
+                        ins.Int(1, sqlite3_column_int64(q.st, 0)).Int(2, sqlite3_column_int64(q.st, 1)).Text(3, path).Int(4, pathId);
+                        if (hasForm) ins.Int(5, formId);
+                        else ins.Null(5);
+                        ins.Int(6, idx).Text(7, kind).Text(8, n).Text(9, AssetBaseName(path)).Int(10, alt).Run();
+                    };
+                    put(p, 0);
+                    if (!strcmp(kind, "sound") && p.size() > 4 && p.compare(p.size() - 4, 4, ".wav") == 0)
+                        put(p.substr(0, p.size() - 4) + ".xwm", 1);
                 }
             }
         }
@@ -1701,8 +1777,11 @@ const Extra kExtras[] = {
      [](ExtraContext& c, std::string* e) { return c.db.Exec(RefBaseIndexes(c.schema, true), e); }},
     {"asset_refs", "every file a form names (models, textures, sounds, scripts), joinable with assets.db paths", true,
      nullptr, "DELETE FROM asset_refs;", BuildAssetRefs},
-    {"idx_asset_refs", "index asset_refs(path): which forms use a file", true,
-     "CREATE INDEX IF NOT EXISTS asset_refs_path ON asset_refs(path);", "DROP INDEX IF EXISTS asset_refs_path;"},
+    {"idx_asset_refs", "index asset_refs(path), (name) and (form_id): which forms use a file, the files of a form", true,
+     "CREATE INDEX IF NOT EXISTS asset_refs_path ON asset_refs(path);"
+     "CREATE INDEX IF NOT EXISTS asset_refs_name ON asset_refs(name);"
+     "CREATE INDEX IF NOT EXISTS asset_refs_form ON asset_refs(form_id);",
+     "DROP INDEX IF EXISTS asset_refs_path; DROP INDEX IF EXISTS asset_refs_name; DROP INDEX IF EXISTS asset_refs_form;"},
     {"fts_names", "full-text search over editor IDs and names: fts_names (words), fts_names_tri (substrings)", true,
      nullptr,
      "DELETE FROM form_names; INSERT INTO fts_names(fts_names) VALUES('rebuild');"
@@ -3259,8 +3338,8 @@ bool CheckEditable(Db& db, const std::wstring& path, std::string* error) {
         return false;
     }
     const std::string layout = meta("child_tables");
-    if (meta("schema_version") == "19" && layout != "without_rowid") {
-        *error = "the database has an older schema 19 table layout (child_tables = " + (layout.empty() ? std::string("?") : layout) +
+    if (layout != "without_rowid") {  // (schema 19 once had layout variants; the version was checked by the caller)
+        *error = "the database has a table layout this skqe does not write (child_tables = " + (layout.empty() ? std::string("?") : layout) +
                  "): rebuild it with build-db";
         return false;
     }
@@ -3554,5 +3633,17 @@ int AddModules(const AddOptions& opt, std::string* error) {
 
 // skqe corpus build --full (its own file; build-db's steps over a mod collection).
 #include "db_build_corpus.inc"
+
+bool DbReadsAssetColumn(const std::string& recordType, const std::string& path, const std::string& kind) {
+    TableDef t;
+    t.rt = recordType;
+    ColumnDef c;
+    c.path = path;
+    c.kind = kind;
+    std::string field;
+    const char* root = nullptr;
+    bool vmad = false;
+    return AssetColumn(t, c, &field, &root, &vmad, true);
+}
 
 }  // namespace skqe

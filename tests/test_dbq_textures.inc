@@ -61,10 +61,10 @@ inline void Run() {
         sqlite3_close(h);
         CHECK(skqe::SqliteOpen16((root + L"p.db"), &h) == SQLITE_OK);
         // 0x801 names the texture itself (direct); 0x802 names the mesh (through it)
-        Sql(h, "INSERT INTO asset_refs(form_key,plugin_no,path,path_id) VALUES(2049,0,'textures\\tiny\\a.dds',"
-               "(SELECT path_id FROM ref_paths WHERE type='WEAP' AND path='ICON'))");
-        Sql(h, "INSERT INTO asset_refs(form_key,plugin_no,path,path_id) VALUES(2050,0,'meshes\\tiny\\sword.nif',"
-               "(SELECT path_id FROM ref_paths WHERE type='WEAP' AND path='MODL'))");
+        Sql(h, "INSERT INTO asset_refs(form_key,plugin_no,path,path_id,name) VALUES(2049,0,'textures\\tiny\\a.dds',"
+               "(SELECT path_id FROM ref_paths WHERE type='WEAP' AND path='ICON'), 'a.dds')");
+        Sql(h, "INSERT INTO asset_refs(form_key,plugin_no,path,path_id,name) VALUES(2050,0,'meshes\\tiny\\sword.nif',"
+               "(SELECT path_id FROM ref_paths WHERE type='WEAP' AND path='MODL'), 'sword.nif')");
         sqlite3_close(h);
     }
     // dbq's own state goes to the temp folder, never the user's

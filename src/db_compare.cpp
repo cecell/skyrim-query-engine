@@ -208,6 +208,7 @@ void CompareTable(const Side* sides, TableResult* r, bool keep, const std::unord
             else if (fcols != s.formidCols.end() && fcols->second.count(col)) kinds[c] = ColKind::Key;
             else if (jcols != s.jsonCols.end() && jcols->second.count(col)) kinds[c] = ColKind::Json;
             if ((r->name == "form_names" || r->name == "forms") && col == "id") kinds[c] = ColKind::Skip;
+            if (r->name == "asset_refs" && col == "form_id") kinds[c] = ColKind::Skip;  // forms.id: (form_key, plugin_no) say the same
             if ((r->name == "skqe_modules" && col == "built_at") ||
                 (r->name == "skqe_version" && col != "ddl_version" && col != "dml_version"))
                 kinds[c] = ColKind::Skip;

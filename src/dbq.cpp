@@ -209,7 +209,8 @@ struct Resolved {
     std::vector<std::string> keywords;                  // type slots: keyword editor IDs that narrow the type
     Noun noun;                                          // type slots: the parsed noun phrase
 };
-constexpr int kPluginSchema = 19;  // the plugin database layout dbq reads (forms.id, t_<name> physical tables)
+constexpr int kPluginSchema = 20;  // the plugin database layout dbq reads (forms.id, t_<name> physical tables; schema 20: asset_refs.name)
+constexpr int kAssetSchema = 6;    // the assets database layout dbq reads
 constexpr int64_t kNullId = INT64_MIN;
 
 struct Candidate {
@@ -1643,7 +1644,7 @@ struct Engine::Impl {
                 return false;
             }
             if (info.builtBy.find("build-db") != std::string::npos) {
-                // The plugin database's physical layout (forms.id, t_<name> tables) is schema 19; the questions read it directly.
+                // The plugin database's physical layout (forms.id, t_<name> tables) is schema 20; the questions read it directly.
                 if (info.schema != kPluginSchema) {
                     *error = ToUtf8(p) + (info.schema < kPluginSchema ? " was built by an older skqe" : " was built by a newer skqe") +
                              " (schema " + std::to_string(info.schema) + "); " +
@@ -1653,6 +1654,13 @@ struct Engine::Impl {
                 info.ok = true;
                 pinfo = info;
             } else if (info.builtBy.find("build-assets") != std::string::npos) {
+                if (info.schema != kAssetSchema) {
+                    *error = ToUtf8(p) + (info.schema < kAssetSchema ? " was built by an older skqe" : " was built by a newer skqe") +
+                             " (schema " + std::to_string(info.schema) + "); " +
+                             (info.schema < kAssetSchema ? "rebuild it with skqe build-assets"
+                                                         : "this skqe reads schema " + std::to_string(kAssetSchema));
+                    return false;
+                }
                 info.ok = true;
                 ainfo = info;
             } else {
@@ -2216,7 +2224,7 @@ struct Engine::Impl {
         std::string t = NormPath(typed);
         std::string root = KindRoot("", Ext(t));
         auto rows = Rows("SELECT DISTINCT path FROM asset_refs WHERE path IN (?1, ?2) LIMIT 5", {t, root + t});
-        if (rows.empty()) rows = Rows("SELECT DISTINCT path FROM asset_refs WHERE path LIKE '%\\' || ?1 LIMIT 51", {BaseName(t)});
+        if (rows.empty()) rows = Rows("SELECT DISTINCT path FROM asset_refs WHERE name = lower(?1) LIMIT 51", {BaseName(t)});
         for (const auto& row : rows) r.rows.push_back({kNullId, row[0]});
         if (r.rows.empty()) {
             r.why = "no record names a file \"" + typed + "\"";

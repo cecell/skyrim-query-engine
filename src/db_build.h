@@ -55,6 +55,9 @@ int BuildDb(const BuildOptions& opt, std::string* error);
 // The schema and dml versions this build writes (skqe_meta.schema_version, skqe_version.dml_version).
 int DbSchemaVersion();
 int DbDmlVersion();
+// Whether build-db fills asset_refs from a column of this record type: its path in the record (the st_columns.path) and kind
+// (text, json or any). The data-dictionary test walks every column with it.
+bool DbReadsAssetColumn(const std::string& recordType, const std::string& path, const std::string& kind);
 
 struct AddOptions {
     std::wstring db;                   // a database build-db wrote

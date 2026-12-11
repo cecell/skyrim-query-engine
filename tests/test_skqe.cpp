@@ -1328,6 +1328,7 @@ void TestSyncMo2(const std::wstring& patterns) {
 #include "test_dump_strings.inc"
 #include "test_corpus_pg.inc"
 #include "test_corpus_assets_pg.inc"
+#include "test_asset_refs.inc"
 
 // skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
 // load order (two plugins, loose files and a BSA) and the two databases built from it,
@@ -2246,6 +2247,11 @@ int TestsMain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "assetrefs") {  // the asset_refs / assets database tests
+        assetrefs::Run();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "corpus") {
         corpustest::Run(patterns);
         printf("%d passed, %d failed\n", g_passed, g_failed);
@@ -2314,6 +2320,8 @@ int TestsMain(int argc, wchar_t** argv) {
     dbqfields::Run();
     if (trace) fprintf(stderr, "test: %s\n", "dbqtex::Run");
     dbqtex::Run();
+    if (trace) fprintf(stderr, "test: %s\n", "assetrefs::Run");
+    assetrefs::Run();
     if (trace) fprintf(stderr, "test: %s\n", "vortexskip::Run");
     vortexskip::Run();
     if (trace) fprintf(stderr, "test: %s\n", "invalidrefs::Run");

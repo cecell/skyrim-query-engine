@@ -997,7 +997,7 @@ STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
   Settings (skqe help settings) supply --data, --load-order, --threads and the output
   folder; a flag on the command line always wins.
 
-WHAT IS IN IT (schema version 19)
+WHAT IS IN IT (schema version 20)
   plugins         one row per plugin: plugin_no (its number in this DB),
                   load_order, mod_index (light slot for light plugins),
                   is_light, is_master, header facts, size, mtime, crc32.
@@ -1060,11 +1060,16 @@ WHAT IS IN IT (schema version 19)
                      form another form references (most others are
                      leftovers nothing uses), invalid_refs_all counts all
     asset_refs       asset_refs: every file a form names (models, textures,
-                     sounds, music, VMAD scripts as scripts\<name>.pex),
-                     normalized like assets.db paths so the two join on
-                     path; path_id -> ref_paths says which field. Sound
-                     fields name .wav; the game also plays .xwm / .fuz.
-                     idx_asset_refs indexes path (which forms use a file).
+                     sounds, music, VMAD scripts as scripts\<name>.pex), one
+                     row per name: path (normalized like assets.db paths so
+                     the two join on path), name (the file name alone, lower
+                     case), raw (as stored), kind (nif texture animation
+                     sound script other), idx (position inside the field),
+                     form_id (forms.id); path_id -> ref_paths says which
+                     field. Sound fields name .wav; a .wav also gets a row
+                     with alt = 1 for the .xwm the game plays instead.
+                     idx_asset_refs indexes path, name and form_id (which
+                     forms use a file: WHERE name = 'sword.nif', no LIKE).
     itm              OFF by default (--with itm): itm_forms, overrides
                      identical to their masters' version, compared as
                      xEdit's Quick Auto Clean does minus its known false

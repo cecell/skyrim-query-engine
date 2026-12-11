@@ -86,7 +86,7 @@ using skqe::panel::ValidateResultJson;
 
 static const char *kPanelId = "skqe.query";
 static const char *kVersion = "0.1.0";
-static const int kMinSchema = 19, kMaxSchema = 19;
+static const int kMinSchema = 20, kMaxSchema = 20;
 static const int kPage = 500;
 
 namespace {
@@ -1890,7 +1890,7 @@ SKQE_PANEL_EXPORT int skqe_panel_selftest(const SkqePanelHost *host, void *panel
         if (!p->waitOpen(20000)) return fail(report, cap, "the database did not open in 20 s");
         if (!p->openError().isEmpty()) return fail(report, cap, "open failed: " + S(p->openError()));
         if (p->dbSchema() < kMinSchema || p->dbSchema() > kMaxSchema)
-            return fail(report, cap, "database schema " + std::to_string(p->dbSchema()) + " is not 19");
+            return fail(report, cap, "database schema " + std::to_string(p->dbSchema()) + " is not 20");
         if (p->scopeCount() < 2) return fail(report, cap, "the scope rail lists fewer than 2 plugins");
 
         // 1. A short FormID (id: chip) finds TinySword and TinyDagger's neighbours.

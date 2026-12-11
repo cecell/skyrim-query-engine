@@ -314,11 +314,11 @@ OpenResult QueryData::Open(const std::string& pluginsDb, const std::string& asse
         }
         r.schema = d_->schema = (int)std::atoi(s.text(0).c_str());
     }
-    // Schema 19: forms.id and the physical t_<name> tables the queries below read.
-    if (d_->schema != 19) {
-        r.error = pluginsDb + (d_->schema < 19 ? " was built by an older skqe" : " was built by a newer skqe") + " (schema " +
+    // Schema 20: forms.id and the physical t_<name> tables the queries below read (20 added columns to asset_refs only).
+    if (d_->schema != 20) {
+        r.error = pluginsDb + (d_->schema < 20 ? " was built by an older skqe" : " was built by a newer skqe") + " (schema " +
                   std::to_string(d_->schema) + "); " +
-                  (d_->schema < 19 ? "rebuild it with skqe build-db" : "this panel reads schema 19");
+                  (d_->schema < 20 ? "rebuild it with skqe build-db" : "this panel reads schema 20");
         Close();
         return r;
     }
@@ -1084,7 +1084,7 @@ RecordView QueryData::Record(int64_t key) {
             rows[i].description = cols[i].desc;
             rows[i].perCopy.assign(nc, "");
         }
-        // The physical table (schema 19: t_<name>, keyed by forms.id); each copy has its own row.
+        // The physical table (schema 19 and later: t_<name>, keyed by forms.id); each copy has its own row.
         Stmt s(d_->db, "SELECT id, " + sel + " FROM \"" + physOf(table) + "\" WHERE id IN (" + idList + ")");
         if (s.ok()) {
             while (s.step()) {
