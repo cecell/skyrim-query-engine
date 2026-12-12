@@ -622,7 +622,7 @@ if(SKQE_FUZZ)
     # Everything linked into skqe_fuzz must agree on ASan (container
     # annotations). Coverage-instrumented code needs libFuzzer's runtime, so
     # in a fuzz build only skqe_fuzz links: build that target alone.
-    foreach(t skqe skqe_edit bsa_reader asset_metadata)
+    foreach(t skqe skqe_edit bsa_reader asset_metadata skqe_papyrus)
         target_compile_options(${t} PRIVATE /Zi /bigobj /fsanitize=address /fsanitize-coverage=inline-8bit-counters
             /fsanitize-coverage=edge /fsanitize-coverage=trace-cmp)
     endforeach()
