@@ -181,6 +181,22 @@ private:
     int producers_ = 0;
 };
 
+// What a plugin file is, as the pair check compares it: size, write time in unix seconds, and the write time in 100 ns ticks. Both
+// builders (build-db's ReadHeader, build-assets' load-order identity) take it from here, so they cannot diverge: it asks the file
+// itself (platform::StatFile), not a directory listing, so a hard link, a junction or a symlink gives the size and time of the file
+// the game would load. False when the file cannot be reached.
+struct PluginFileStamp {
+    int64_t size = 0, mtime = 0, fileTime = 0;
+};
+inline bool ReadPluginFileStamp(const std::filesystem::path& path, PluginFileStamp* out) {
+    platform::FileInfo fi;
+    if (!platform::StatFile(path, &fi) || fi.isDir) return false;
+    out->size = static_cast<int64_t>(fi.size);
+    out->fileTime = fi.writeTime;
+    out->mtime = platform::UnixFromFileTime(fi.writeTime);
+    return true;
+}
+
 inline std::string NowIso() {
     std::tm t{};
     platform::UtcTime(std::time(nullptr), &t);

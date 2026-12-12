@@ -242,6 +242,25 @@ bool Stat(const std::filesystem::path& p, FileInfo* out) {
     return true;
 }
 
+bool StatFile(const std::filesystem::path& p, FileInfo* out) {
+    // Attribute access only: no data is read, and no sharing rule of another process can refuse it. Without FILE_FLAG_OPEN_REPARSE_POINT
+    // a symbolic link or junction on the way is followed to the file it names.
+    HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION bi{};
+    const bool ok = GetFileInformationByHandle(h, &bi) != 0;
+    CloseHandle(h);
+    if (!ok) return false;
+    if (out) {
+        out->isDir = (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        out->readOnly = (bi.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+        out->size = (static_cast<uint64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow;
+        out->writeTime = Ticks(bi.ftLastWriteTime);
+    }
+    return true;
+}
+
 bool ReadWholeFile(const std::filesystem::path& p, std::vector<uint8_t>* out, uint64_t maxBytes, int64_t* writeTime) {
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);

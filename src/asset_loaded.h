@@ -78,6 +78,10 @@ struct LoadedReport {
 
 // Checks that the two databases are one snapshot this code reads: both exist, schema 20 and 7, built from the same Data
 // folder and load order, asset_refs and the asset names built. False with *error (the way out included).
+// The Data folder the pair recorded (skqe_meta data_dir of the plugin database, else of the assets database), "" when neither can be
+// read. One meta read, nothing else: a caller uses it to refuse an output path inside Data before the run starts.
+std::string PairDataDir(const std::wstring& pluginDb, const std::wstring& assetsDb);
+
 bool CheckLoadedPair(const std::wstring& pluginDb, const std::wstring& assetsDb, std::string* error);
 
 // The whole check. False with *error when the pair is refused or a database cannot be read.

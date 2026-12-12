@@ -176,12 +176,11 @@ bool ReadHeader(PluginInfo* p) {
     platform::InputFile in;
     if (!in.Open(p->path, nullptr)) return false;
     p->exists = true;  // on disk; whether its header reads is the return value
-    platform::FileInfo fi;
-    platform::Stat(p->path, &fi);
-    p->size = static_cast<int64_t>(fi.size);
-    int64_t ft = fi.writeTime;
-    p->mtime = ft / 10000000 - 11644473600LL;  // unix seconds
-    p->fileTime = ft;
+    PluginFileStamp stamp;
+    ReadPluginFileStamp(p->path, &stamp);  // the file itself (also what build-assets records for the pair check)
+    p->size = stamp.size;
+    p->mtime = stamp.mtime;  // unix seconds
+    p->fileTime = stamp.fileTime;
     // Whole reads: a read may return less than asked (it never does for a local file on Windows).
     auto readAll = [&](uint8_t* dst, size_t n) {
         size_t done = 0, got = 0;

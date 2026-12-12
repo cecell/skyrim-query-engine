@@ -676,6 +676,27 @@ inline void RunRefusals(const World& w) {
                                                  "UPDATE plugins SET load_order = load_order + CASE name WHEN 'Over.esp' THEN 1 WHEN 'Dyn.esp' THEN -1 ELSE 0 END"),
                                          w.assetsDb, &err) &&
           Has(err, "not built from the same plugin files") && Has(err, "position 3"));
+    // The refusal says what each side saw (R2-2) and no longer tells the user to match stamps (they are not compared).
+    {
+        CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"msg1.db", "UPDATE plugins SET size = size + 1 WHERE name = 'Over.esp'"), w.assetsDb, &err));
+        CHECK(Has(err, "The plugin database read ") && Has(err, "Over.esp, size ") && Has(err, "the assets database read ") && Has(err, "written 20"));
+        CHECK(!Has(err, "--stamp") && Has(err, "no plugin changed in between"));
+        // MO2 with files deployed into Data: the assets database read the deployed Data, the plugin database the profile. A rebuild of
+        // both the same way gives the same refusal, so the message says so and what to do instead.
+        const std::wstring p1 = patched(w.pluginDb, L"mo2p.db",
+                                        "UPDATE plugins SET size = size + 1 WHERE name = 'Over.esp';"
+                                        "INSERT OR REPLACE INTO skqe_meta VALUES('mo2_instance', 'C:\\MO2\\Inst');"
+                                        "INSERT OR REPLACE INTO skqe_meta VALUES('mo2_profile', 'Default')");
+        const std::wstring a1 = patched(w.assetsDb, L"mo2a.db",
+                                        "INSERT OR REPLACE INTO skqe_meta VALUES('mo2_instance', 'C:\\MO2\\Inst');"
+                                        "INSERT OR REPLACE INTO skqe_meta VALUES('mo2_virtual_data', '0');"
+                                        "INSERT OR REPLACE INTO skqe_meta VALUES('hardlink_matches', '12')");
+        CHECK(!skqe::assets::CheckLoadedPair(p1, a1, &err));
+        CHECK(Has(err, "read different views of the files") && Has(err, "the plugin database read the MO2 profile Default of C:\\MO2\\Inst"));
+        CHECK(Has(err, "the assets database read the Data folder ") && Has(err, "as deployed by MO2 (12 hard links"));
+        CHECK(Has(err, "Plugin database: ") && Has(err, "Over.esp, size ") && Has(err, "; assets database: ") && Has(err, "Rebuilding as before gives this again"));
+        CHECK(Has(err, "from the MO2 virtual Data with nothing deployed") && Has(err, "no --mo2"));
+    }
     // The real thing: a mod update between the two builds (same plugins.txt, same count, same names).
     {
         const std::wstring over = w.data + L"Over.esp";
@@ -817,6 +838,13 @@ inline void RunCli(const World& w) {
         CHECK(rc == 2 && Has(err, "inside --data") && !tfs::exists(w.dir / "Data" / "r.csv") && !tfs::exists(w.dir / "built2"));
         rc = run(pair + L" --csv \"" + dataArg + L"\\r.csv\"", &out, &err);  // the pair's own Data folder, which --data would not have named
         CHECK(rc == 2 && Has(err, "inside the Data folder the databases were built from") && !tfs::exists(w.dir / "Data" / "r.csv"));
+        // ... before the run starts: with an assets database that does not even exist the refusal is still this one (the pair is never
+        // opened for the check, nothing is read beyond the recorded Data folder, nothing is written), not "no such database"
+        rc = run(L"--plugin-db \"" + w.pluginDb + L"\" --assets-db \"" + w.root + L"missing.db\" --csv \"" + dataArg + L"\\r2.csv\"", &out, &err);
+        CHECK(rc == 2 && out.empty() && Has(err, "inside the Data folder the databases were built from") && !Has(err, "no such database") && !tfs::exists(w.dir / "Data" / "r2.csv"));
+        CHECK(err.find("used set") == std::string::npos && err.find("file graph") == std::string::npos);
+        rc = run(L"--plugin-db \"" + w.pluginDb + L"\" --assets-db \"" + w.root + L"missing.db\" --csv \"" + w.root + L"ok.csv\"", &out, &err);  // outside Data: the run goes on (and fails on the missing database)
+        CHECK(rc == 2 && Has(err, "no such database") && !tfs::exists(w.dir / "ok.csv"));
     }
     // file mode is unchanged, but says `loaded: unknown`
     rc = run(L"\"" + w.data + L"textures\\ref\\used_d.dds\" --json", &out, &err);
@@ -825,6 +853,83 @@ inline void RunCli(const World& w) {
     if (const skqe::Value* list = v.Find("findings"))
         for (const skqe::Value& f : list->Items()) CHECK(f.Find("loaded")->AsString() == "unknown");
     CHECK(v.Find("findings") && v.Find("findings")->Items().size() == 1);
+}
+
+// R2-1: a load-order plugin that is a hard link or a symlink, rewritten in place through one name. build-db and build-assets must both
+// record the size and write time of the FILE (not of a directory entry that can be stale for the other name of a hard link), so the
+// pair is accepted, whichever name the rewrite went through, with a different size and with the same size and a new write time.
+inline void RunLinkedPlugin(const char* tag, bool symlink) {
+    World w;
+    Build(&w, tag);
+    const fs::path ext = w.dir / "ext";
+    tfs::create_directories(ext);
+    const fs::path inData = w.dir / "Data" / "Over.esp", outside = ext / "Over.esp";
+    std::error_code ec;
+    tfs::copy_file(inData, outside, tfs::copy_options::overwrite_existing, ec);
+    tfs::remove(inData, ec);
+    if (symlink) {
+        fs::create_symlink(outside, inData, ec);
+        if (ec) {
+            SKIP_TEST("cannot create a symbolic link here");
+            tfs::remove_all(w.dir, ec);
+            return;
+        }
+    } else {
+        CHECK(skqe::platform::HardLink(inData, outside));
+    }
+    auto rewrite = [&](const fs::path& through, const char* nif) {
+        Bytes upd = Header({"Used.esp"});
+        upd.add(Group("STAT", 0, Stat(0x00000802, "OverStat", nif)));
+        std::ofstream f(through, std::ios::binary | std::ios::trunc);  // in place: the link (or symlink) stays
+        f.write(reinterpret_cast<const char*>(upd.b.data()), static_cast<std::streamsize>(upd.b.size()));
+    };
+    int round = 0;
+    auto buildAndCheck = [&](const char* what) {
+        ++round;
+        BuildOptions o;
+        o.out = w.root + L"r" + std::to_wstring(round) + L"_plugin.db";
+        o.data = w.data;
+        o.loadOrderFile = w.root + L"plugins.txt";
+        o.quiet = true;
+        o.stamp = "2026-02-0" + std::to_string(round) + "_000000";
+        std::string err;
+        CHECK(BuildDb(o, &err) == 0);
+        AssetOptions a;
+        a.out = w.root + L"r" + std::to_wstring(round) + L"_assets.db";
+        a.data = w.data;
+        a.loadOrderFile = w.root + L"plugins.txt";
+        a.quiet = true;
+        a.stamp = o.stamp;
+        CHECK(BuildAssets(a, &err) == 0);
+        err.clear();
+        const bool ok = skqe::assets::CheckLoadedPair(o.out, a.out, &err);
+        if (!ok) fprintf(stderr, "%s (%s): %s\n", tag, what, err.c_str());
+        CHECK(ok);
+        // the recorded line is the file's own size and time
+        skqe::platform::FileInfo fi;
+        CHECK(skqe::platform::StatFile(outside, &fi));
+        sqlite3* h = nullptr;
+        CHECK(skqe::SqliteOpen16(a.out, &h) == SQLITE_OK);
+        std::string recorded;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(h, "SELECT value FROM skqe_meta WHERE key = 'load_order_plugins'", -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+            recorded = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+        sqlite3_finalize(st);
+        sqlite3_close(h);
+        const std::string want = "\nover.esp|" + std::to_string(fi.size) + "|" + std::to_string(skqe::platform::UnixFromFileTime(fi.writeTime)) + "\n";
+        CHECK(Has(recorded, want));
+    };
+    buildAndCheck("untouched");
+    rewrite(inData, "ref\\other_updated_a_longer_name.nif");  // through Data, another size
+    buildAndCheck("rewritten through Data");
+    skqe::platform::FileInfo before;
+    CHECK(skqe::platform::StatFile(outside, &before));
+    rewrite(outside, "ref\\other_updated_a_longer_nam2.nif");  // through the other name, the same size ...
+    CHECK(skqe::platform::SetWriteTime(outside, before.writeTime + int64_t{36000} * 10000000));  // ... and a new write time
+    skqe::platform::FileInfo after;
+    CHECK(skqe::platform::StatFile(inData, &after) && after.size == before.size && after.writeTime != before.writeTime);
+    buildAndCheck("same size, new time, through the other name");
+    if (!getenv("SKQE_TEST_KEEP")) tfs::remove_all(w.dir, ec);
 }
 
 inline void Run() {
@@ -837,6 +942,8 @@ inline void Run() {
     RunCli(w);
     std::error_code ec;
     if (!getenv("SKQE_TEST_KEEP")) tfs::remove_all(w.dir, ec);
+    RunLinkedPlugin("hardlink", false);
+    RunLinkedPlugin("symlink", true);
     // asset_refs left out: the pair is refused (the plugin database holds no record -> file names)
     World n;
     Build(&n, "noref", true);

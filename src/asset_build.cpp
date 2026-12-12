@@ -1700,9 +1700,20 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
             const std::string ext = assets::SplitPath(f.path).ext;
             if (ext == "esm" || ext == "esp" || ext == "esl") byName[Lower(f.topName)] = &f;
         }
+        // The size and write time come from the plugin FILE (db_util.h ReadPluginFileStamp, the helper build-db's ReadHeader uses too), not
+        // from the directory listing the walk made: a hard link's other names (a Vortex staging copy) can keep a stale size and time in
+        // their directory entries after the file was rewritten through the Data name. The path is the one the game loads: the Data
+        // folder (a staging copy and its Data name are one file), or the winning root's own path in an MO2 virtual Data.
         for (const std::string& name : order) {
             auto it = byName.find(Lower(name));
-            s->orderPlugins += Lower(name) + "|" + (it == byName.end() ? std::string("-|-") : std::to_string(it->second->size) + "|" + std::to_string(it->second->mtime)) + "\n";
+            std::string cells = "-|-";
+            if (it != byName.end()) {
+                const Loose& f = *it->second;
+                const std::wstring path = (virtualData ? roots[f.root].path : roots[0].path) + Widen(f.topName);
+                PluginFileStamp stamp;
+                if (ReadPluginFileStamp(LongPath(path), &stamp)) cells = std::to_string(stamp.size) + "|" + std::to_string(stamp.mtime);
+            }
+            s->orderPlugins += Lower(name) + "|" + cells + "\n";
         }
     }
     std::vector<std::wstring> iniDirs;

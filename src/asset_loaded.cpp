@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -151,8 +152,23 @@ bool ParseLoaded(const std::string& name, Loaded* out) {
     return false;
 }
 
+std::string PairDataDir(const std::wstring& pluginDb, const std::wstring& assetsDb) {
+    // One meta read of the pair's recorded Data folder (the plugin database's; the assets database's when that cannot be read). Nothing
+    // else is read: this is what the caller asks before it lets a run start (the report file must not be inside it).
+    for (const std::wstring* p : {&pluginDb, &assetsDb}) {
+        std::error_code ec;
+        if (!fs::is_regular_file(platform::LongFsPath(*p), ec)) continue;
+        Ro db;
+        std::string e;
+        if (!db.Open(*p, &e) || !TableExists(db.h, "skqe_meta")) continue;
+        const std::string dir = Meta(db.h, "data_dir");
+        if (!dir.empty()) return dir;
+    }
+    return std::string();
+}
+
 bool CheckLoadedPair(const std::wstring& pluginDb, const std::wstring& assetsDb, std::string* error) {
-    const std::string rebuildP = " (rebuild it with skqe build-db, and the assets database with skqe build-assets, with the same --stamp)";
+    const std::string rebuildP = " (rebuild it with skqe build-db, and the assets database with skqe build-assets, both from the same Data folder and load order, with no plugin changed in between)";
     for (const auto* p : {&pluginDb, &assetsDb}) {
         std::error_code ec;
         if (!fs::is_regular_file(platform::LongFsPath(*p), ec)) {
@@ -249,8 +265,64 @@ bool CheckLoadedPair(const std::wstring& pluginDb, const std::wstring& assetsDb,
             const std::string stamps = Meta(a.h, "build_stamp").empty() || Meta(b.h, "build_stamp").empty()
                                            ? std::string()
                                            : " (build stamps " + Meta(a.h, "build_stamp") + " and " + Meta(b.h, "build_stamp") + ")";
+            // What each side saw: its source (Data folder, MO2 profile, MO2 virtual Data, deployed Data) and the file it read.
+            auto cells = [](const std::string& l, std::string* name, std::string* size, std::string* time) {
+                const size_t p1 = l.find('|'), p2 = p1 == std::string::npos ? p1 : l.find('|', p1 + 1);
+                *name = l.substr(0, p1);
+                *size = p1 == std::string::npos ? std::string() : l.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1);
+                *time = p2 == std::string::npos ? std::string() : l.substr(p2 + 1);
+            };
+            auto when = [](const std::string& unix) {
+                if (unix.empty() || unix == "-") return std::string("-");
+                std::tm t{};
+                platform::UtcTime(static_cast<std::time_t>(std::strtoll(unix.c_str(), nullptr, 10)), &t);
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d UTC", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+                return std::string(buf) + " (" + unix + ")";
+            };
+            std::string n1, s1, t1, n2, s2, t2;
+            cells(line1, &n1, &s1, &t1);
+            cells(line2, &n2, &s2, &t2);
+            const std::string name = !n1.empty() ? n1 : n2;
+            const bool pMo2 = !Meta(a.h, "mo2_instance").empty(), aMo2 = !Meta(b.h, "mo2_instance").empty();
+            const bool deployed = aMo2 && Meta(b.h, "mo2_virtual_data") == "0";
+            std::string pPath, aPath;
+            if (!name.empty()) {
+                std::string quoted;
+                for (char c : name) {
+                    quoted += c;
+                    if (c == '\'') quoted += c;
+                }
+                std::string e2;
+                Sql qp(a.h, "SELECT path FROM plugins WHERE lower(name) = '" + quoted + "'", &e2);
+                if (qp.ok() && qp.Next() && !qp.Null(0)) pPath = qp.S(0);
+                if (aMo2 && !deployed) {  // the virtual Data: the winning root's own path
+                    Sql qa(b.h, "SELECT r.path, p.path FROM files f JOIN paths p ON p.path_id = f.path_id JOIN roots r ON r.root_id = f.root_id WHERE f.archive_id IS NULL AND f.in_data = 1 AND p.path = '" + quoted + "'", &e2);
+                    if (qa.ok() && qa.Next()) aPath = qa.S(0) + qa.S(1);
+                } else {  // build-assets looks at the file in the Data folder
+                    const std::string dd = Meta(b.h, "data_dir");
+                    if (!dd.empty()) aPath = dd + (dd.back() == '\\' || dd.back() == '/' ? std::string() : std::string(1, static_cast<char>(fs::path::preferred_separator))) + name;
+                }
+            }
+            const std::string pView = pMo2 ? "the MO2 profile " + Meta(a.h, "mo2_profile") + " of " + Meta(a.h, "mo2_instance") : "the Data folder " + Meta(a.h, "data_dir");
+            const std::string aView = !aMo2 ? "the Data folder " + Meta(b.h, "data_dir")
+                                      : deployed ? "the Data folder " + Meta(b.h, "data_dir") + " as deployed by MO2 (" + Meta(b.h, "hardlink_matches") + " hard links: winners from Data, not from the profile)"
+                                                 : "the MO2 virtual Data of " + Meta(b.h, "mo2_instance");
+            auto seen = [&](const std::string& path, const std::string& size, const std::string& time) {
+                return (path.empty() ? std::string("no file") : path) + ", size " + (size.empty() || size == "-" ? "-" : size) + ", written " + when(time);
+            };
             *error = "the two databases were not built from the same plugin files" + stamps + ": at position " + std::to_string(n + 1) + " of the load order the plugin database has " +
-                     show(line1) + " and the assets database " + show(line2) + " (name|size|write time)" + rebuildP;
+                     show(line1) + " and the assets database " + show(line2) + " (name|size|write time).";
+            if (pMo2 != aMo2 || deployed) {
+                // The two builders looked at different views of the game's files, so a rebuild of both would give the same refusal.
+                *error += std::string(" The two sides read different views of the files: the plugin database read ") + pView + ", the assets database read " + aView + ". Plugin database: " +
+                          seen(pPath, s1, t1) + "; assets database: " + seen(aPath, s2, t2) +
+                          ". Rebuilding as before gives this again: build both from the same view, either both from the MO2 virtual Data with nothing deployed in Data, or both from the deployed Data folder (build-db --data and build-assets --data, no --mo2)";
+            } else if (!name.empty() && n1 == n2) {
+                *error += " The plugin database read " + seen(pPath, s1, t1) + "; the assets database read " + seen(aPath, s2, t2) + "." + rebuildP;
+            } else {
+                *error += rebuildP;
+            }
             return false;
         }
     }

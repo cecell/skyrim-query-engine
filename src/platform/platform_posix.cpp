@@ -483,6 +483,11 @@ bool Stat(const fs::path& p, FileInfo* out) {
     return true;
 }
 
+bool StatFile(const fs::path& p, FileInfo* out) {
+    // stat() reads the inode of the file the path leads to (symlinks followed), never a directory entry: a hard link's names agree.
+    return Stat(p, out);
+}
+
 bool ReadWholeFile(const fs::path& p, std::vector<uint8_t>* out, uint64_t maxBytes, int64_t* writeTime) {
     const int fd = open(Native(p).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;

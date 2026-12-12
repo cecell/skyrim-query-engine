@@ -192,6 +192,11 @@ struct FileInfo {
 };
 // False when the path does not exist (or cannot be read).
 bool Stat(const std::filesystem::path& p, FileInfo* out = nullptr);
+// Like Stat, but asks the file itself, not the directory entry that names it: the size and write time come from an open handle
+// (Windows: CreateFileW + GetFileInformationByHandle; a hard link's other names can keep a stale size and time in their directory
+// entries after the file was rewritten through one name) and the path is followed through links, junctions and symlinks, the way the
+// game opens a plugin. POSIX: stat(), which already reads the inode and follows symlinks. False when the path cannot be opened.
+bool StatFile(const std::filesystem::path& p, FileInfo* out = nullptr);
 bool Exists(const std::filesystem::path& p);
 bool IsFile(const std::filesystem::path& p);
 bool IsDir(const std::filesystem::path& p);

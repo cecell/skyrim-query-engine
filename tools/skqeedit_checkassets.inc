@@ -238,17 +238,20 @@ int CmdCheckAssetsLoaded(skqe::assets::LoadedOptions opt, const std::wstring& cs
     skqe::assets::LoadedReport rep;
     std::string err;
     opt.progress = LoadedProgress;
+    // The report file never goes into the Data folder the pair was built from: refused before anything is read or written (one meta read).
+    if (!csvPath.empty()) {
+        const std::string dataDir = skqe::assets::PairDataDir(opt.pluginDb, opt.assetsDb);
+        if (!dataDir.empty() && eslify::InsideOrSame(fs::path(csvPath), fs::path(skqe::platform::FromUtf8(dataDir)))) {
+            fprintf(stderr, "check-assets --csv %ls: refused: it is inside the Data folder the databases were built from (%s), which is never written\n", PW(csvPath),
+                    dataDir.c_str());
+            return 2;
+        }
+    }
     if (!skqe::assets::CheckAssetsLoaded(opt, &rep, &err)) {
         fprintf(stderr, "check-assets: %s\n", err.c_str());
         return 2;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    if (!csvPath.empty() && !rep.dataDir.empty() && eslify::InsideOrSame(fs::path(csvPath), fs::path(skqe::platform::FromUtf8(rep.dataDir)))) {
-        // (The Data folder the pair was built from: only known once the pair is read.)
-        fprintf(stderr, "check-assets --csv %ls: refused: it is inside the Data folder the databases were built from (%s), which is never written\n", PW(csvPath),
-                rep.dataDir.c_str());
-        return 2;
-    }
     if (!csvPath.empty()) {
         FILE* csv = skqe::platform::OpenFile(skqe::platform::LongFsPath(csvPath), "wb");
         if (!csv) {
