@@ -80,9 +80,10 @@ const AssetRule kRules[] = {
     {"AS-HKX-003", 1, "hkx", "Havok tagfile instead of a packfile", "rare, but Bethesda ships some (Creation Club fishing)"},
     {"AS-NIF-004", 3, "nif", "skinned mesh still in the LE layout (NiTriShape with a skin, no strips)",
      "reported to be invisible or to crash in SE until converted; not proven here"},
-    {"AS-PEX-001", 2, "pex", "Game.GetForm / GetFormEx with a hard-coded FormID whose load-order byte is 05-FD or FE (the light slot)",
+    {"AS-PEX-001", 2, "pex", "Game.GetForm / GetFormEx with a hard-coded FormID whose load-order byte is 05-FD, FE (the light slot) or FF (a form created during play)",
      "Game.GetForm takes a runtime FormID whose top byte is the plugin's position in the load order; that position differs per installation, so a hard-coded id can point at another "
-     "plugin's form or at nothing: use Game.GetFormFromFile(<object id>, \"<plugin>.esp\") instead"},
+     "plugin's form or at nothing (Creation Club masters take slots from 05 up and Creation Club .esl files sit in the FE light slot; byte FF is a form created during play, so it depends on the save): use "
+     "Game.GetFormFromFile(<object id>, \"<plugin>.esp\") instead"},
     {"AS-PEX-002", 2, "pex", "Game.GetForm / GetFormEx with a computed FormID (cannot be checked statically)",
      "the argument is not a constant, so its load-order byte cannot be known from the script; if it is built from a hard-coded id it is as unreliable as AS-PEX-001 (use "
      "Game.GetFormFromFile(<object id>, \"<plugin>.esp\")), if it comes from a form's own GetFormID() it is fine"},
@@ -284,7 +285,7 @@ bool CheckScriptCall(const ScriptFormCall& c, AssetProblem* out) {
                       Hex(raw & 0xFFF, 3) + ", \"<plugin>.esl\")";
     } else if (hi == 0xFF) {
         out->rule = &AssetRules()[kPexLoadOrder];
-        out->detail = text + ": load-order byte FF, a form created in play, not a plugin's; use Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) + ", \"<plugin>.esp\") for a plugin's form";
+        out->detail = text + ": load-order byte FF, a form created during play (it exists only in that save), not a plugin's; use Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) + ", \"<plugin>.esp\") for a plugin's form";
     } else {
         out->rule = &AssetRules()[kPexLoadOrder];
         out->detail = text + ": load-order byte " + Hex(hi, 2).substr(2) + " (which plugin holds it depends on the load order); use Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) +

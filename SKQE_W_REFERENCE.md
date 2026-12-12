@@ -1632,14 +1632,14 @@ Creation Club ones: 25433 meshes, 7705 Havok files, 35665 textures) the check fi
 | AS-DDS-007 | 1 | width or height not a power of two | 2 |
 | AS-DDS-008 | 1 | not square (normal; there is no such requirement) | 1085 |
 | AS-DDS-009 | 2 | a 24-bit RGB texture outside a `tintmasks` folder (Bethesda's 188 face tint masks are 24-bit and not reported) | 0 |
-| AS-PEX-001 | 2 | `Game.GetForm` / `Game.GetFormEx` with a hard-coded FormID whose load-order byte is 05-FD, FE (light slot) or FF | 0 |
+| AS-PEX-001 | 2 | `Game.GetForm` / `Game.GetFormEx` with a hard-coded FormID whose load-order byte is 05-FD, FE (light slot) or FF (a form created during play) | 0 |
 | AS-PEX-002 | 2 | `Game.GetForm` / `Game.GetFormEx` with a computed FormID (cannot be checked statically) | 0 |
 | AS-PEX-003 | 1 | `Game.GetForm` / `Game.GetFormEx` with a hard-coded FormID whose byte is 00-04 (the five official masters: reliable) | 2 scripts, 8 calls |
 
 Script checks (AS-PEX-*): `Game.GetForm(id)` takes a runtime FormID whose top byte is the plugin's position in the load order. That
 position differs per installation, so a hard-coded id can point at another plugin's form, or at nothing; only the five official
 masters (Skyrim.esm, Update.esm, Dawnguard.esm, HearthFires.esm, Dragonborn.esm, bytes 00-04) always load first in that order. Use
-`Game.GetFormFromFile(<object id>, "<plugin>.esp")` instead. Creation Club masters have no fixed position, so they are AS-PEX-001.
+`Game.GetFormFromFile(<object id>, "<plugin>.esp")` instead. Creation Club content has no fixed position either: its .esm masters take slots from 05 up (by Skyrim.ccc and what is installed) and its .esl files are light plugins in the FE slot, so both are AS-PEX-001. Byte FF is the range of forms created during play, kept in the save, so a literal FF id depends on the save.
 One finding per call site: the script, the object, function and state, the instruction, the literal id (or `<computed FormID>`),
 and the advice. A literal is a constant at the call, a local assigned a constant, or an auto property's default value. Only
 `Game.GetForm` and `Game.GetFormEx` count (not `GetFormFromFile`, nor another class's `GetForm`). A script the Papyrus reader
