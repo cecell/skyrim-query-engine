@@ -1649,7 +1649,12 @@ or `skqe-w check-assets --build [--data <Data>] [--load-order <plugins.txt>] [--
 `build.load_order` and `output.dir` when not given; writes `<stamp>_plugin.db` and `<stamp>_assets.db`, one heavy run).
 
 A troubled file matters only when the game loads it. The pair must be one snapshot: same `--stamp`, same Data folder and load
-order, schema 20 (plugin) and 7 (assets), `asset_refs` and `nif_textures` built. Checked first; a mismatch is refused with the way out.
+order, schema 20 (plugin) and 7 (assets), `asset_refs` and `nif_textures` built, and the same plugin files: build-assets records the
+load order's plugins (name, size, write time) in `skqe_meta.load_order_plugins` and the check compares them, in order, with the plugin
+database's `plugins` table (a mod update between the two builds is refused, naming the first plugin that differs; an assets database
+from before this check is refused with "rebuild"). Checked first; a mismatch is refused with the way out. `--csv` and the output folder of `--build`
+are never written inside the Data folder the databases were built from. A winning script the Papyrus reader refuses (`files.error` `pex calls: ...`)
+loses its form lookups; a note counts them.
 
 Used forms (reachable from the roots over the form references of the winning records): placed objects (REFR ACHR PGRE PHZD PMIS
 PARW PBAR PBEA PCON PFLA; initially disabled ones count, deleted ones do not), CELL, WRLD, LAND, LSCR, COBJ, IDLE, SMBN, SMQN,

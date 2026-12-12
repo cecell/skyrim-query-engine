@@ -31,10 +31,11 @@ FetchContent_MakeAvailable(bsa_reader)
 # doesn't call read_prefix): -DSKQE_ASSET_METADATA_REPO=C:/projects/beth-asset-metadata
 # -DSKQE_ASSET_METADATA_TAG=94684924fb4099b1bcd384a1e5eb2ccef49b0325
 set(SKQE_ASSET_METADATA_REPO "https://github.com/cecell/beth-asset-metadata.git" CACHE STRING "beth-asset-metadata: the git repository to fetch")
-# 667eec8: v0.4.0 plus read_hkx's project / character / behaviour-reference / sequence names and read_nif_body's sky shader,
-# NiSourceTexture and extra data names (local branch hkx-refs of the library, NOT PUSHED yet: until it is, configure with
-# -DSKQE_ASSET_METADATA_REPO=C:/projects/beth-asset-metadata-hkxrefs; then pin the tag of its release here).
-set(SKQE_ASSET_METADATA_TAG 667eec8a2323f7a3fb16186a5e05cf8c9c29348f CACHE STRING "beth-asset-metadata: the commit")  # v0.4.0 + hkx-refs
+# 372077c: v0.4.0 plus read_hkx's project / character / behaviour-reference / sequence names and read_nif_body's sky shader,
+# NiSourceTexture and extra data names, and a 32-bit hkx test (667eec8 + one test-only commit; local branch hkx-refs of the library,
+# NOT PUSHED yet: until it is, configure with -DSKQE_ASSET_METADATA_REPO=C:/projects/beth-asset-metadata-hkxrefs; then pin the tag of
+# its release here).
+set(SKQE_ASSET_METADATA_TAG 372077cd6481bfe636c866df2ded61e36bddc0e8 CACHE STRING "beth-asset-metadata: the commit")  # v0.4.0 + hkx-refs
 FetchContent_Declare(asset_metadata
     GIT_REPOSITORY ${SKQE_ASSET_METADATA_REPO}
     GIT_TAG ${SKQE_ASSET_METADATA_TAG})
