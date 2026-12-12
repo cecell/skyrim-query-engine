@@ -180,13 +180,13 @@ jobs:
   # macOS on Apple silicon (arm64 only): Apple clang from the runner's Xcode, the same steps as Linux. nif-ffi is built for
   # aarch64-apple-darwin. The deployment target is macOS 14, the oldest system the release promises.
   # SKQE_TEST_TRASH=1: the test that moves a file of its own to the Finder's Trash runs (only here, never on a person's Mac).
-  # macos-14 (Sonoma) is the oldest system the release promises, so its tests run there too (libiconv, FSEvents and libc
-  # behaviour can differ by version); macos-15 is what the release is built on.
+  # GitHub retired the macos-14 runner image (12-2026: "configuration not supported"), so the tests run on macos-15 only; the
+  # binaries still target macOS 14. macos-15 also covers the pre-26 strtod_l number path.
   macos:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-14]
+        runner: [macos-15]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
