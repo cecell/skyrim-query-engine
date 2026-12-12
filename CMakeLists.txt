@@ -189,6 +189,7 @@ add_library(skqe STATIC
     src/asset_search.cpp
     src/check_tiers.cpp
     src/asset_check.cpp
+    src/asset_loaded.cpp
     src/data_files.cpp
     src/record_diff.cpp
     src/bash_tags.cpp
@@ -588,6 +589,7 @@ if(SKQE_EDIT)
     skqe_use_allocator(skqe-w)
     target_compile_definitions(skqe-w PRIVATE SKQE_VERSION="${PROJECT_VERSION}" SKQE_GIT_COMMIT="${SKQE_GIT_COMMIT}")
     add_dependencies(skqe-w skqe_patterns)
+    add_dependencies(skqe_tests skqe-w)  # the check-assets database mode tests run skqe-w.exe
     # skqe-w.exe also reads these next to itself.
     foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}

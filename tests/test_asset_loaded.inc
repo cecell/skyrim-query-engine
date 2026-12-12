@@ -1,0 +1,556 @@
+// check-assets, database mode (src/asset_loaded.cpp): which problem files the game provably loads. A small load order built here
+// (three plugins, loose files and one archive, one script) is built into a plugin and an assets database; every level is
+// asserted with its `via` chain: a used placed object -> STAT -> mesh -> texture, an unused STAT, an override that changes MODL, a
+// loose file that beats an archive copy, a GetFormFromFile literal and a computed one, a project -> character -> behaviour -> clip
+// chain with ..\ , FaceGen / terrain / interface / DAR and OAR conventions. Then the command (skqe-w beside the tests): arguments,
+// exit codes, tiers, --loaded, JSON, CSV, --build and the refusals. Included from tests/test_skqe.cpp after test_asset_refs.inc.
+#include "asset_loaded.h"
+
+namespace assetloaded {
+
+namespace fs = std::filesystem;
+
+inline std::string Sz(const std::string& s) {
+    Bytes b;
+    b.u32(static_cast<uint32_t>(s.size())).raw(s.data(), s.size());
+    return std::string(b.b.begin(), b.b.end());
+}
+
+// A Skyrim NIF: a node, optionally a NiTriStrips shape (Skyrim LE's geometry), and a texture set naming `textures`.
+inline std::string LoadedNif(const std::vector<std::string>& textures, bool le) {
+    Bytes set;
+    set.u32(static_cast<uint32_t>(textures.size()));
+    for (const auto& t : textures) {
+        const std::string z = Sz(t);
+        set.raw(z.data(), z.size());
+    }
+    std::vector<Bytes> bodies = {Bytes().u32(0)};
+    std::vector<std::string> types = {"NiNode"};
+    std::vector<uint16_t> kinds = {0};
+    if (le) {
+        types.push_back("NiTriStrips");
+        bodies.push_back(Bytes().u32(0));
+        kinds.push_back(static_cast<uint16_t>(types.size() - 1));
+    }
+    if (!textures.empty()) {
+        types.push_back("BSShaderTextureSet");
+        bodies.push_back(set);
+        kinds.push_back(static_cast<uint16_t>(types.size() - 1));
+    }
+    Bytes b;
+    const char* line = "Gamebryo File Format, Version 20.2.0.7\n";
+    b.raw(line, strlen(line));
+    b.u32(0x14020007).u8(1).u32(12).u32(static_cast<uint32_t>(bodies.size())).u32(le ? 83 : 100);
+    for (const char* a : {"a", "p", "e"}) b.u8(1).raw(a, 1);
+    b.u16(static_cast<uint16_t>(types.size()));
+    for (const auto& t : types) {
+        const std::string z = Sz(t);
+        b.raw(z.data(), z.size());
+    }
+    for (uint16_t k : kinds) b.u16(k);
+    for (const auto& body : bodies) b.u32(static_cast<uint32_t>(body.b.size()));
+    b.u32(0).u32(0).u32(0);
+    for (const auto& body : bodies) b.add(body);
+    return std::string(b.b.begin(), b.b.end());
+}
+
+// A texture whose file ends inside its largest image (AS-DDS-002, tier 3): the header is good.
+inline std::string DdsCut() {
+    std::string d = Dds(64, 64);
+    d.resize(128 + 100);
+    return d;
+}
+
+// The smallest 32-bit (Skyrim LE) packfile the reader recognises.
+inline std::string Hkx32() {
+    std::string b(0x70, '\0');
+    auto put = [&](size_t at, uint32_t v) { memcpy(&b[at], &v, 4); };
+    put(0, 0x57E0E057);
+    put(4, 0x10C0C010);
+    put(12, 8);
+    b[16] = 4;
+    b[17] = 1;
+    put(20, 1);
+    memcpy(&b[40], "hk_2010.2.0-r1", 14);
+    put(0x40 + 20, 0x70);
+    return b;
+}
+
+// A compiled script whose OnInit makes the lookups the check is about.
+inline std::string FetchScript(const char* name) {
+    namespace pex = papyrus::pex;
+    pex::Script sc;
+    auto str = [&](const char* t) {
+        pex::StrIdx i = 0;
+        sc.intern(t, i);
+        return i;
+    };
+    const pex::StrIdx empty = str("");
+    sc.header.sourceName = std::string(name) + ".psc";
+    sc.header.userName = "user";
+    sc.header.computerName = "machine";
+    pex::Object o;
+    o.name = str(name);
+    o.parent = empty;
+    o.docString = empty;
+    o.autoState = empty;
+    pex::State st;
+    st.name = empty;
+    pex::NamedFunction nf;
+    nf.name = str("OnInit");
+    nf.body.returnType = str("None");
+    nf.body.docString = empty;
+    auto call = [&](std::vector<pex::Value> args) {
+        pex::Instruction ins;
+        ins.op = pex::Opcode::CallStatic;
+        ins.args = {pex::Value::identifier(str("Game")), pex::Value::identifier(str("GetFormFromFile")), pex::Value::identifier(str("::temp0"))};
+        for (const auto& a : args) ins.args.push_back(a);
+        nf.body.code.push_back(ins);
+    };
+    call({pex::Value::integer(0x803), pex::Value::string(str("Used.esp"))});               // a literal: ScriptStat
+    call({pex::Value::identifier(str("::temp1")), pex::Value::string(str("Dyn.esp"))});   // a computed id of Dyn.esp
+    st.functions.push_back(nf);
+    o.states.push_back(st);
+    sc.objects.push_back(o);
+    std::vector<uint8_t> bytes;
+    std::string err;
+    CHECK(pex::write(sc, bytes, &err) == pex::Status::Ok);
+    return std::string(bytes.begin(), bytes.end());
+}
+
+inline Bytes Stat(uint32_t id, const char* edid, const char* model) {
+    return Rec("STAT", id, Sub("EDID", Zstring(edid)).add(Sub("MODL", Zstring(model))));
+}
+inline Bytes Placed(const char* type, uint32_t id, uint32_t base, uint32_t flags = 0) {
+    return Rec(type, id, Sub("NAME", Bytes().u32(base)).add(Sub("DATA", Bytes().f32(1).f32(2).f32(3).f32(0).f32(0).f32(0))), flags);
+}
+inline std::string Label(uint32_t v) { return std::string(reinterpret_cast<const char*>(&v), 4); }
+
+struct Found {
+    std::string id, level, via, file, entry;
+    int tier = 0;
+    int64_t records = 0;
+};
+
+// "path id" -> the finding.
+inline std::map<std::string, Found> Index(const skqe::assets::LoadedReport& rep) {
+    std::map<std::string, Found> m;
+    for (const auto& f : rep.findings) m[f.path + " " + f.rule->id] = {f.rule->id, skqe::assets::LoadedName(f.loaded), f.via, f.file, f.entry, f.tier, f.records};
+    return m;
+}
+
+inline bool Has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+struct World {
+    fs::path dir;
+    std::wstring root, data, pluginDb, assetsDb;
+};
+
+// The fixture: plugins, files, databases.
+inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
+    w->dir = tfs::temp_directory_path() / (std::string("skqe_tests_loaded_") + name + "_" + std::to_string(skqe::platform::ProcessId()));
+    std::error_code ec;
+    tfs::remove_all(w->dir, ec);
+    tfs::create_directories(w->dir / "Data");
+    w->root = w->dir.wstring() + L"\\";
+    w->data = w->root + L"Data\\";
+    auto mesh = [&](const char* rel, std::vector<std::string> tex, bool le = false) {
+        WriteFile(w->data + L"meshes\\" + skqe::platform::FromUtf8(rel), LoadedNif(tex, le));
+    };
+    auto tex = [&](const char* rel, const std::string& bytes) { WriteFile(w->data + L"textures\\" + skqe::platform::FromUtf8(rel), bytes); };
+
+    // Used.esp
+    Bytes used = Header({});
+    Bytes stats = Stat(0x800, "UsedStat", "ref\\used.nif");
+    stats.add(Stat(0x801, "UnusedStat", "ref\\unusedstat.nif"));
+    stats.add(Stat(0x802, "OverStat", "ref\\orig.nif"));
+    stats.add(Stat(0x803, "ScriptStat", "ref\\scriptstat.nif"));
+    stats.add(Stat(0x804, "LoadStat", "ref\\loadstat.nif"));
+    stats.add(Stat(0x805, "DeletedRefStat", "ref\\deletedref.nif"));
+    stats.add(Stat(0x806, "DisabledRefStat", "ref\\disabledref.nif"));
+    used.add(Group("STAT", 0, stats));
+    Bytes kids = Placed("REFR", 0x811, 0x800);
+    kids.add(Placed("REFR", 0x812, 0x802));
+    kids.add(Placed("ACHR", 0x813, 0x820));
+    kids.add(Placed("REFR", 0x814, 0x805, 0x20));    // deleted: no root
+    kids.add(Placed("REFR", 0x815, 0x806, 0x800));   // initially disabled: still placed
+    const std::string cl = Label(0x810);
+    Bytes cell = Rec("CELL", 0x810, Sub("EDID", Zstring("UsedCell")).add(Sub("DATA", Bytes().u16(1))));
+    cell.add(Group(cl.c_str(), 6, Group(cl.c_str(), 9, kids)));
+    used.add(Group("CELL", 0, Group("\0\0\0\0", 2, Group("\0\0\0\0", 3, cell))));
+    used.add(Group("NPC_", 0, Rec("NPC_", 0x820, Sub("EDID", Zstring("UsedNpc"))).add(Rec("NPC_", 0x821, Sub("EDID", Zstring("UnusedNpc"))))));
+    used.add(Group("WRLD", 0, Rec("WRLD", 0x840, Sub("EDID", Zstring("TestWorld")))));
+    used.add(Group("IDLE", 0, Rec("IDLE", 0x850, Sub("EDID", Zstring("XIdle")).add(Sub("DNAM", Zstring("Actors\\X\\XProject.hkx"))))));
+    used.add(Group("LSCR", 0, Rec("LSCR", 0x860, Sub("EDID", Zstring("Loading")).add(Sub("NNAM", Bytes().u32(0x804))))));
+    Bytes heads = Rec("HDPT", 0x830, Sub("EDID", Zstring("PlayableHead")).add(Sub("DATA", Bytes().u8(1))).add(Sub("MODL", Zstring("ref\\headplay.nif"))));
+    heads.add(Rec("HDPT", 0x831, Sub("EDID", Zstring("HiddenHead")).add(Sub("DATA", Bytes().u8(0))).add(Sub("MODL", Zstring("ref\\headno.nif")))));
+    used.add(Group("HDPT", 0, heads));
+    const std::string dl = Label(0x900);
+    used.add(Group("DIAL", 0, Rec("DIAL", 0x900, Sub("EDID", Zstring("Talk"))).add(Group(dl.c_str(), 7, Rec("INFO", 0x901, Sub("ENAM", Bytes().u16(0).u16(0)))))));
+    WriteFile(w->data + L"Used.esp", std::string(used.b.begin(), used.b.end()));
+    // Over.esp: overrides OverStat's model.
+    Bytes over = Header({"Used.esp"});
+    over.add(Group("STAT", 0, Stat(0x00000802, "OverStat", "ref\\other.nif")));
+    WriteFile(w->data + L"Over.esp", std::string(over.b.begin(), over.b.end()));
+    // Dyn.esp: its forms may be fetched by a script that computes the id.
+    Bytes dyn = Header({});
+    dyn.add(Group("STAT", 0, Stat(0x800, "DynStat", "ref\\dynstat.nif")));
+    WriteFile(w->data + L"Dyn.esp", std::string(dyn.b.begin(), dyn.b.end()));
+    WriteFile(w->root + L"plugins.txt", "*Used.esp\r\n*Over.esp\r\n*Dyn.esp\r\n");
+
+    // Meshes and their textures (every texture is broken: DDS-002, tier 3).
+    mesh("ref\\used.nif", {"ref\\used_d.dds", "ref\\inbsa_d.dds", "ref\\shadow_d.dds"});
+    mesh("ref\\unusedstat.nif", {"ref\\unusedstat_d.dds"});
+    mesh("ref\\orig.nif", {"ref\\orig_d.dds"});
+    mesh("ref\\other.nif", {"ref\\other_d.dds"});
+    mesh("ref\\scriptstat.nif", {"ref\\scriptstat_d.dds"});
+    mesh("ref\\loadstat.nif", {"ref\\loadstat_d.dds"});
+    mesh("ref\\deletedref.nif", {"ref\\deletedref_d.dds"});
+    mesh("ref\\disabledref.nif", {"ref\\disabledref_d.dds"});
+    mesh("ref\\dynstat.nif", {"ref\\dynstat_d.dds"});
+    mesh("ref\\headplay.nif", {"ref\\headplay_d.dds"});
+    mesh("ref\\headno.nif", {"ref\\headno_d.dds"});
+    mesh("ref\\orphan.nif", {}, true);  // LE geometry, named by nothing
+    for (const char* t : {"used", "unusedstat", "orig", "scriptstat", "loadstat", "deletedref", "disabledref", "dynstat", "headplay", "headno"})
+        tex((std::string("ref\\") + t + "_d.dds").c_str(), DdsCut());
+    tex("ref\\other_d.dds", Dds(64, 64));
+    tex("ref\\shadow_d.dds", Dds(64, 64));  // the loose copy beats the archive's broken one
+    WriteFile(w->data + L"Used.bsa", Bsa("textures\\ref", {{"inbsa_d.dds", DdsCut()}, {"shadow_d.dds", DdsCut()}}));
+    // The conventions.
+    const std::string facegen = "meshes\\actors\\character\\facegendata\\facegeom\\Used.esp\\";
+    WriteFile(w->data + skqe::platform::FromUtf8(facegen + "00000820.nif"), LoadedNif({}, true));
+    WriteFile(w->data + skqe::platform::FromUtf8(facegen + "00000821.nif"), LoadedNif({}, true));
+    tex("terrain\\testworld\\testworld.4.0.0.dds", DdsCut());
+    tex("terrain\\otherworld\\otherworld.4.0.0.dds", DdsCut());
+    tex("interface\\ref\\panel.dds", DdsCut());
+    WriteFile(w->data + L"sound\\voice\\Used.esp\\femaleeven\\talk_talk_00000901_1.fuz", "x");
+    // The Havok chain: IDLE.DNAM -> project -> character -> behaviour -> clip (..\ in a character's animation list).
+    {
+        assetrefs::HkxPack project;
+        project.objects = {{0, "hkbProjectData"}, {64, "hkbProjectStringData"}};
+        project.strings(64 + 48, 400, 440, {"Characters\\XCharacter.hkx"});
+        assetrefs::HkxPack character;
+        character.objects = {{0, "hkbCharacterStringData"}};
+        character.strings(48, 300, 320, {"Animations\\Walk.hkx", "..\\..\\shared\\Wave.HKX"});
+        character.name(168, 520, "Character Assets\\skeleton.HKX");
+        character.name(176, 560, "Character Assets\\skeleton.HKX");
+        character.name(184, 600, "Behaviors\\XBehavior.hkx");
+        assetrefs::HkxPack behavior;
+        behavior.objects = {{0, "hkbBehaviorReferenceGenerator"}, {160, "BGSGamebryoSequenceGenerator"}, {320, "hkbClipGenerator"}};
+        behavior.name(72, 500, "Behaviors\\Other.hkx");
+        behavior.name(160 + 72, 540, "Idle\\Pose.kf");
+        behavior.name(320 + 72, 580, "Animations\\Clip.hkx");
+        behavior.need(700);
+        WriteFile(w->data + L"meshes\\actors\\x\\xproject.hkx", project.Build());
+        WriteFile(w->data + L"meshes\\actors\\x\\characters\\xcharacter.hkx", character.Build());
+        WriteFile(w->data + L"meshes\\actors\\x\\behaviors\\xbehavior.hkx", behavior.Build());
+        WriteFile(w->data + L"meshes\\actors\\x\\behaviors\\other.hkx", "not a packfile");
+        WriteFile(w->data + L"meshes\\actors\\x\\animations\\clip.hkx", Hkx32());
+        WriteFile(w->data + L"meshes\\shared\\wave.hkx", "not a packfile");
+        WriteFile(w->data + L"meshes\\actors\\z\\orphan.hkx", Hkx32());
+        WriteFile(w->data + L"meshes\\actors\\character\\animations\\dynamicanimationreplacer\\_customconditions\\1\\a.hkx", Hkx32());
+        WriteFile(w->data + L"meshes\\actors\\character\\animations\\openanimationreplacer\\mymod\\b.hkx", "not a packfile");
+    }
+    WriteFile(w->data + L"scripts\\fixer.pex", FetchScript("Fixer"));
+
+    w->pluginDb = w->root + L"1_plugin.db";
+    w->assetsDb = w->root + L"1_assets.db";
+    std::string err;
+    BuildOptions o;
+    o.out = w->pluginDb;
+    o.data = w->data;
+    o.loadOrderFile = w->root + L"plugins.txt";
+    o.quiet = true;
+    if (skipAssetRefs) o.skip = {"asset_refs"};
+    CHECK(BuildDb(o, &err) == 0);
+    AssetOptions a;
+    a.out = w->assetsDb;
+    a.data = w->data;
+    a.loadOrderFile = w->root + L"plugins.txt";
+    a.quiet = true;
+    CHECK(BuildAssets(a, &err) == 0);
+    return true;
+}
+
+// The levels, with every tier and every level asked for.
+inline void RunLevels(const World& w) {
+    skqe::assets::LoadedOptions opt;
+    opt.pluginDb = w.pluginDb;
+    opt.assetsDb = w.assetsDb;
+    opt.tiers = skqe::checks::kDefaultTiers | skqe::checks::TierBit(1);
+    opt.show = skqe::assets::LoadedFilter::All;
+    skqe::assets::LoadedReport rep;
+    std::string err;
+    CHECK(skqe::assets::CheckAssetsLoaded(opt, &rep, &err));
+    if (!err.empty()) fprintf(stderr, "loaded: %s\n", err.c_str());
+    const auto m = Index(rep);
+    auto level = [&](const char* path, const char* id) -> std::string {
+        auto it = m.find(std::string(path) + " " + id);
+        return it == m.end() ? "MISSING" : it->second.level;
+    };
+    auto via = [&](const char* path, const char* id) -> std::string {
+        auto it = m.find(std::string(path) + " " + id);
+        return it == m.end() ? "" : it->second.via;
+    };
+    for (const auto& kv : m)
+        if (getenv("SKQE_TEST_TRACE")) fprintf(stderr, "  %s -> %s | %s\n", kv.first.c_str(), kv.second.level.c_str(), kv.second.via.c_str());
+    // a used placed object -> STAT -> mesh -> texture
+    CHECK(level("textures\\ref\\used_d.dds", "AS-DDS-002") == "proven");
+    {
+        const std::string v = via("textures\\ref\\used_d.dds", "AS-DDS-002");
+        CHECK(v == "REFR Used.esp:000811 -> STAT Used.esp:000800 (UsedStat) MODL -> meshes\\ref\\used.nif -> textures\\ref\\used_d.dds");
+        CHECK(m.at("textures\\ref\\used_d.dds AS-DDS-002").records == 1 && m.at("textures\\ref\\used_d.dds AS-DDS-002").tier == 3);
+    }
+    // in an archive: the entry and the archive are named
+    CHECK(level("textures\\ref\\inbsa_d.dds", "AS-DDS-002") == "proven");
+    if (m.count("textures\\ref\\inbsa_d.dds AS-DDS-002")) {
+        const Found& f = m.at("textures\\ref\\inbsa_d.dds AS-DDS-002");
+        CHECK(Has(f.file, "used.bsa") && f.entry == "textures\\ref\\inbsa_d.dds");
+    }
+    // a loose file beats the archive copy: the archive's broken copy does not win
+    CHECK(level("textures\\ref\\shadow_d.dds", "AS-DDS-002") == "not-winner");
+    // an unused STAT
+    CHECK(level("textures\\ref\\unusedstat_d.dds", "AS-DDS-002") == "unused-records");
+    CHECK(Has(via("textures\\ref\\unusedstat_d.dds", "AS-DDS-002"), "unused STAT Used.esp:000801 (UnusedStat) MODL -> meshes\\ref\\unusedstat.nif"));
+    CHECK(m.at("textures\\ref\\unusedstat_d.dds AS-DDS-002").tier == 1);  // not proven: tier 1
+    // an override that changes MODL: the old mesh is named only by the version that lost; the new one is clean
+    CHECK(level("textures\\ref\\orig_d.dds", "AS-DDS-002") == "overridden-only");
+    CHECK(Has(via("textures\\ref\\orig_d.dds", "AS-DDS-002"), "overridden: STAT Used.esp:000802 (OverStat), the version in Used.esp"));
+    CHECK(level("textures\\ref\\other_d.dds", "AS-DDS-002") == "MISSING");  // (it is a good texture)
+    // deleted and initially disabled placed references
+    CHECK(level("textures\\ref\\deletedref_d.dds", "AS-DDS-002") == "unused-records");
+    CHECK(level("textures\\ref\\disabledref_d.dds", "AS-DDS-002") == "proven");
+    // a root type (LSCR), a playable head part, one that is not
+    CHECK(level("textures\\ref\\loadstat_d.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\ref\\loadstat_d.dds", "AS-DDS-002"), "LSCR Used.esp:000860 (Loading) -> STAT Used.esp:000804 (LoadStat) MODL"));
+    CHECK(level("textures\\ref\\headplay_d.dds", "AS-DDS-002") == "proven");
+    CHECK(level("textures\\ref\\headno_d.dds", "AS-DDS-002") == "unused-records");
+    // scripts: a literal GetFormFromFile fetches ScriptStat; a computed id of Dyn.esp may fetch any of its forms
+    CHECK(level("textures\\ref\\scriptstat_d.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\ref\\scriptstat_d.dds", "AS-DDS-002"), "script scripts\\fixer.pex (Game.GetFormFromFile in OnInit) fetches it by number -> STAT Used.esp:000803 (ScriptStat) MODL"));
+    CHECK(level("textures\\ref\\dynstat_d.dds", "AS-DDS-002") == "possible-script");
+    CHECK(Has(via("textures\\ref\\dynstat_d.dds", "AS-DDS-002"), "takes a computed id of Dyn.esp -> STAT Dyn.esp:000800 (DynStat) MODL"));
+    // the Havok chain: IDLE.DNAM -> project -> character -> behaviour -> clip, and the ..\ in the character's animation list
+    CHECK(level("meshes\\actors\\x\\animations\\clip.hkx", "AS-HKX-001") == "proven");
+    CHECK(via("meshes\\actors\\x\\animations\\clip.hkx", "AS-HKX-001") ==
+          "IDLE Used.esp:000850 (XIdle) DNAM -> meshes\\actors\\x\\xproject.hkx -> meshes\\actors\\x\\characters\\xcharacter.hkx -> meshes\\actors\\x\\behaviors\\xbehavior.hkx -> "
+          "meshes\\actors\\x\\animations\\clip.hkx");
+    CHECK(level("meshes\\shared\\wave.hkx", "AS-HKX-002") == "proven");
+    CHECK(Has(via("meshes\\shared\\wave.hkx", "AS-HKX-002"), "xproject.hkx -> meshes\\actors\\x\\characters\\xcharacter.hkx -> meshes\\shared\\wave.hkx"));
+    CHECK(level("meshes\\actors\\x\\behaviors\\other.hkx", "AS-HKX-002") == "proven");
+    CHECK(level("meshes\\actors\\z\\orphan.hkx", "AS-HKX-001") == "unreferenced");
+    // DAR and OAR folders are loaded by convention
+    CHECK(level("meshes\\actors\\character\\animations\\dynamicanimationreplacer\\_customconditions\\1\\a.hkx", "AS-HKX-001") == "proven");
+    CHECK(via("meshes\\actors\\character\\animations\\dynamicanimationreplacer\\_customconditions\\1\\a.hkx", "AS-HKX-001") ==
+          "DAR/OAR animation folder -> meshes\\actors\\character\\animations\\dynamicanimationreplacer\\_customconditions\\1\\a.hkx");
+    CHECK(level("meshes\\actors\\character\\animations\\openanimationreplacer\\mymod\\b.hkx", "AS-HKX-002") == "proven");
+    // FaceGen (tied to its NPC_): the placed NPC's is proven, the other's is not
+    const std::string g = "meshes\\actors\\character\\facegendata\\facegeom\\used.esp\\";
+    CHECK(level((g + "00000820.nif").c_str(), "AS-NIF-001") == "proven");
+    CHECK(Has(via((g + "00000820.nif").c_str(), "AS-NIF-001"), "ACHR Used.esp:000813 -> NPC_ Used.esp:000820 (UsedNpc)") || Has(via((g + "00000820.nif").c_str(), "AS-NIF-001"), "FaceGen of NPC_ Used.esp:000820 (UsedNpc)"));
+    CHECK(Has(via((g + "00000820.nif").c_str(), "AS-NIF-001"), "FaceGen of NPC_ Used.esp:000820 (UsedNpc) -> " + g + "00000820.nif"));
+    CHECK(level((g + "00000821.nif").c_str(), "AS-NIF-001") == "unused-records");
+    // terrain LOD (tied to the worldspace), interface (the engine's)
+    CHECK(level("textures\\terrain\\testworld\\testworld.4.0.0.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\terrain\\testworld\\testworld.4.0.0.dds", "AS-DDS-002"), "terrain LOD of WRLD Used.esp:000840 (TestWorld)"));
+    CHECK(level("textures\\terrain\\otherworld\\otherworld.4.0.0.dds", "AS-DDS-002") == "unreferenced");
+    CHECK(level("textures\\interface\\ref\\panel.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\interface\\ref\\panel.dds", "AS-DDS-002"), "engine: interface texture"));
+    // a mesh with LE geometry that no record names
+    CHECK(level("meshes\\ref\\orphan.nif", "AS-NIF-001") == "unreferenced");
+    CHECK(via("meshes\\ref\\orphan.nif", "AS-NIF-001").empty());
+    // what was found in the world
+    CHECK(rep.conventions[1] == 2);  // FaceGen: two NPCs
+    CHECK(rep.conventions[2] == 1);  // voice: one line
+    CHECK(rep.conventions[3] == 1);  // terrain LOD of a worldspace that exists (the other folder has none)
+    CHECK(rep.conventions[4] == 1 && rep.conventions[5] == 2);
+    CHECK(rep.scriptExact == 1 && rep.scriptPossibleRoots == 1);  // ScriptStat; Dyn.esp's one form
+    CHECK(rep.perLevel[static_cast<int>(skqe::assets::Loaded::NotWinner)] == 1);
+    CHECK(rep.reread > 0 && rep.errors.empty());
+    CHECK(rep.counts.size() == skqe::assets::AssetRules().size());
+}
+
+// Only what the default asks for: proven findings of tiers 2-4.
+inline void RunDefaults(const World& w) {
+    skqe::assets::LoadedOptions opt;
+    opt.pluginDb = w.pluginDb;
+    opt.assetsDb = w.assetsDb;
+    skqe::assets::LoadedReport rep;
+    std::string err;
+    CHECK(skqe::assets::CheckAssetsLoaded(opt, &rep, &err));
+    for (const auto& f : rep.findings) {
+        CHECK(f.loaded == skqe::assets::Loaded::Proven && f.tier >= 2 && f.shown);
+        CHECK(!f.via.empty() && f.records >= 1);
+    }
+    const auto m = Index(rep);
+    CHECK(m.count("textures\\ref\\used_d.dds AS-DDS-002") == 1 && m.count("textures\\ref\\dynstat_d.dds AS-DDS-002") == 0 && m.count("textures\\ref\\unusedstat_d.dds AS-DDS-002") == 0);
+    CHECK(m.count("meshes\\actors\\x\\animations\\clip.hkx AS-HKX-001") == 1);
+    // the first finding is the highest tier
+    CHECK(!rep.findings.empty() && rep.findings.front().tier == 4);
+    // --loaded possible adds the possible-script ones, flagged, with their own tier
+    opt.show = skqe::assets::LoadedFilter::Possible;
+    skqe::assets::LoadedReport rep2;
+    CHECK(skqe::assets::CheckAssetsLoaded(opt, &rep2, &err));
+    const auto m2 = Index(rep2);
+    CHECK(m2.count("textures\\ref\\dynstat_d.dds AS-DDS-002") == 1 && m2.at("textures\\ref\\dynstat_d.dds AS-DDS-002").tier == 3);
+    CHECK(m2.count("textures\\ref\\unusedstat_d.dds AS-DDS-002") == 0 && rep2.findings.size() == rep.findings.size() + 1);
+    // the counts do not depend on what is shown
+    CHECK(rep.counts == rep2.counts && rep.perLevel[0] == rep2.perLevel[0]);
+}
+
+inline void RunRefusals(const World& w) {
+    std::string err;
+    CHECK(skqe::assets::CheckLoadedPair(w.pluginDb, w.assetsDb, &err));
+    // missing files
+    CHECK(!skqe::assets::CheckLoadedPair(w.root + L"none.db", w.assetsDb, &err) && Has(err, "no such database"));
+    // the two the wrong way round
+    CHECK(!skqe::assets::CheckLoadedPair(w.assetsDb, w.pluginDb, &err) && Has(err, "is not a build-db database"));
+    CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, w.pluginDb, &err) && Has(err, "is not a build-assets database"));
+    // a schema from before
+    auto patched = [&](const std::wstring& src, const wchar_t* name, const char* sql) {
+        const std::wstring dst = w.root + name;
+        tfs::copy_file(src, dst, tfs::copy_options::overwrite_existing);
+        sqlite3* h = nullptr;
+        CHECK(skqe::SqliteOpen16(dst, &h) == SQLITE_OK);
+        CHECK(sqlite3_exec(h, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(h);
+        return dst;
+    };
+    CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"old19.db", "UPDATE skqe_meta SET value = '19' WHERE key = 'schema_version'"), w.assetsDb, &err) &&
+          Has(err, "schema version 19") && Has(err, "rebuild it with skqe build-db"));
+    CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, patched(w.assetsDb, L"old6.db", "UPDATE skqe_meta SET value = '6' WHERE key = 'schema_version'"), &err) &&
+          Has(err, "schema version 6") && Has(err, "rebuild it with skqe build-assets"));
+    // another Data folder, another load order, another number of plugins, an early database, asset_refs left out
+    CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, patched(w.assetsDb, L"otherdata.db", "UPDATE skqe_meta SET value = 'C:\\Elsewhere\\Data\\' WHERE key = 'data_dir'"), &err) && Has(err, "different Data folders"));
+    CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, patched(w.assetsDb, L"otherlo.db", "UPDATE skqe_meta SET value = 'C:\\Other\\plugins.txt' WHERE key = 'load_order_source'"), &err) && Has(err, "different load orders"));
+    CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, patched(w.assetsDb, L"count.db", "UPDATE skqe_meta SET value = '7' WHERE key = 'load_order_count'"), &err) && Has(err, "was built for 7"));
+    CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"early.db", "INSERT OR REPLACE INTO skqe_meta VALUES('build_state', 'early')"), w.assetsDb, &err) && Has(err, "early database"));
+    CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"noref.db", "UPDATE skqe_meta SET value = 'itm,asset_refs' WHERE key = 'modules_not_built'"), w.assetsDb, &err) && Has(err, "--skip asset_refs"));
+    CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, patched(w.assetsDb, L"notex.db", "UPDATE skqe_meta SET value = 'nif_textures' WHERE key = 'modules_not_built'"), &err) && Has(err, "--skip nif_textures"));
+}
+
+inline void RunCli(const World& w) {
+    const fs::path exe = fs::path(skqe::platform::ExePath()).parent_path() / (std::wstring(L"skqe-w") + skqe::platform::kExeSuffix);
+    if (!tfs::exists(exe)) {
+        SKIP_TEST("skqe-w is not built beside the tests");
+        return;
+    }
+    snaptest::ScopedEnv settings(L"SKQE_SETTINGS_DIR", (w.dir / "settings").wstring());
+    snaptest::ScopedEnv journal(L"SKQE_W_JOURNAL", (w.dir / "journal").wstring());
+    snaptest::ScopedEnv state(L"SKQE_DBQ_STATE", (w.dir / "dbq").wstring());
+    auto run = [&](const std::wstring& args, std::string* out, std::string* err) {
+        const fs::path o = w.dir / "run.out", e = w.dir / "run.err";
+        const int rc = skqe::platform::RunCommandLineIO(L"\"" + exe.wstring() + L"\" check-assets " + args, {}, o, e, 600000);
+        *out = snaptest::ReadAll(o);
+        *err = snaptest::ReadAll(e);
+        out->erase(std::remove(out->begin(), out->end(), '\r'), out->end());
+        return rc;
+    };
+    const std::wstring dataArg = (w.dir / "Data").wstring();  // (no trailing backslash: it would escape the closing quote)
+    const std::wstring pair = L"--plugin-db \"" + w.pluginDb + L"\" --assets-db \"" + w.assetsDb + L"\"";
+    std::string out, err;
+    // the default: proven findings of tiers 2-4, exit 1 (a proven tier 4 finding)
+    int rc = run(pair + L" --json", &out, &err);
+    CHECK(rc == 1);
+    skqe::Value v;
+    std::string why;
+    CHECK(skqe::ParseJson(out, &v, &why));
+    CHECK(v.Find("mode") && v.Find("mode")->AsString() == "database" && v.Find("loaded_filter")->AsString() == "proven" && v.Find("tiers")->AsString() == "2-4");
+    int n4 = 0, n3 = 0;
+    if (const skqe::Value* list = v.Find("findings"))
+        for (const skqe::Value& f : list->Items()) {
+            CHECK(f.Find("loaded")->AsString() == "proven" && !f.Find("via")->AsString().empty() && f.Find("records")->AsInt() >= 1);
+            CHECK(f.Find("tier")->AsInt() == f.Find("rule_tier")->AsInt());
+            n4 += f.Find("tier")->AsInt() == 4;
+            n3 += f.Find("tier")->AsInt() == 3;
+        }
+    CHECK(n4 >= 5 && n3 >= 6);
+    CHECK(v.Find("levels") && v.Find("levels")->Find("proven")->AsInt() > 0 && v.Find("graph")->Find("used_forms")->AsInt() > 0);
+    // tier 3 alone: only a tier 4 proven finding fails, so exit 0; with --strict it fails
+    rc = run(pair + L" --tier 3 --json", &out, &err);
+    CHECK(rc == 0);
+    rc = run(pair + L" --tier 3 --strict", &out, &err);
+    CHECK(rc == 1);
+    // --loaded possible: the possible-script finding shows with its tier and does not fail the run by itself
+    rc = run(pair + L" --loaded possible --tier 3", &out, &err);
+    CHECK(rc == 0 && Has(out, "loaded: possible-script (a script may fetch it)"));
+    // --loaded all with --tier 1-4: not-proven findings are tier 1, and fail nothing
+    rc = run(pair + L" --loaded all --tier 1 --json", &out, &err);
+    CHECK(rc == 0);
+    CHECK(skqe::ParseJson(out, &v, &why));
+    bool sawUnused = false;
+    if (const skqe::Value* list = v.Find("findings"))
+        for (const skqe::Value& f : list->Items()) {
+            CHECK(f.Find("tier")->AsInt() == 1 && f.Find("loaded")->AsString() != "proven" && f.Find("loaded")->AsString() != "possible-script");
+            sawUnused = sawUnused || f.Find("loaded")->AsString() == "unused-records";
+        }
+    CHECK(sawUnused);
+    // the text report says what it shows and what it hides
+    rc = run(pair, &out, &err);
+    CHECK(rc == 1 && Has(out, "tier 4 critical  AS-HKX-001") && Has(out, "loaded: proven, 1 record(s)") && Has(out, "via: IDLE Used.esp:000850"));
+    CHECK(Has(out, "loaded: proven") && Has(out, "not shown because the game does not provably load the file"));
+    // CSV: the new columns
+    const fs::path csv = w.dir / "report.csv";
+    rc = run(pair + L" --csv \"" + csv.wstring() + L"\"", &out, &err);
+    CHECK(rc == 1);
+    {
+        std::ifstream f(csv, std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const std::string t = ss.str();
+        CHECK(t.rfind("tier,id,file,entry,detail,what,loaded,via,records\n", 0) == 0 && Has(t, ",proven,\"IDLE Used.esp:000850") || Has(t, ",proven,IDLE Used.esp:000850"));
+    }
+    // arguments
+    for (const std::wstring& bad : {std::wstring(L"--plugin-db \"") + w.pluginDb + L"\"", std::wstring(L"--assets-db \"") + w.assetsDb + L"\"", pair + L" --loaded some",
+                                    pair + L" --loaded", pair + L" \"" + dataArg + L"\"", L"\"" + dataArg + L"\" --loaded all", pair + L" --data \"" + dataArg + L"\"",
+                                    L"--build --plugin-db \"" + w.pluginDb + L"\"", pair + L" --tier 7", L"--plugin-db \"" + w.root + L"missing.db\" --assets-db \"" + w.assetsDb + L"\"",
+                                    L"--assets-db \"" + w.pluginDb + L"\" --plugin-db \"" + w.assetsDb + L"\"", pair + L" --csv \"" + w.root + L"x.db\""}) {
+        rc = run(bad, &out, &err);
+        CHECK(rc == 2 && out.empty() && !err.empty());
+    }
+    // --build: the pair is made first, with the data folder and load order given
+    {
+        const fs::path outDir = w.dir / "built";
+        rc = run(L"--build --data \"" + dataArg + L"\" --load-order \"" + w.root + L"plugins.txt\" --out-dir \"" + outDir.wstring() + L"\" --json", &out, &err);
+        if (rc != 1) fprintf(stderr, "check-assets --build: rc %d\n%s\n%s\n", rc, out.substr(0, 400).c_str(), err.substr(0, 800).c_str());
+        CHECK(rc == 1);
+        int dbs = 0;
+        std::error_code ec;
+        for (fs::directory_iterator it(outDir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            dbs += name.size() > 11 && (name.find("_plugin.db") != std::string::npos || name.find("_assets.db") != std::string::npos);
+        }
+        CHECK(dbs == 2);
+        CHECK(skqe::ParseJson(out, &v, &why) && v.Find("mode") && v.Find("findings"));
+        rc = run(L"--build --data \"" + dataArg + L"\" --load-order \"" + w.root + L"plugins.txt\"", &out, &err);  // no output folder, none in the settings
+        CHECK(rc == 2 && Has(err, "--out-dir"));
+        rc = run(L"--build --load-order \"" + w.root + L"plugins.txt\" --out-dir \"" + outDir.wstring() + L"\"", &out, &err);  // no Data folder anywhere
+        CHECK(rc == 2 && Has(err, "--data"));
+    }
+    // file mode is unchanged, but says `loaded: unknown`
+    rc = run(L"\"" + w.data + L"textures\\ref\\used_d.dds\" --json", &out, &err);
+    CHECK(rc == 0);
+    CHECK(skqe::ParseJson(out, &v, &why) && v.Find("mode")->AsString() == "files");
+    if (const skqe::Value* list = v.Find("findings"))
+        for (const skqe::Value& f : list->Items()) CHECK(f.Find("loaded")->AsString() == "unknown");
+    CHECK(v.Find("findings") && v.Find("findings")->Items().size() == 1);
+}
+
+inline void Run() {
+    World w;
+    Build(&w, "main");
+    RunLevels(w);
+    RunDefaults(w);
+    RunRefusals(w);
+    RunCli(w);
+    std::error_code ec;
+    if (!getenv("SKQE_TEST_KEEP")) tfs::remove_all(w.dir, ec);
+    // asset_refs left out: the pair is refused (the plugin database holds no record -> file names)
+    World n;
+    Build(&n, "noref", true);
+    std::string err;
+    CHECK(!skqe::assets::CheckLoadedPair(n.pluginDb, n.assetsDb, &err) && Has(err, "--skip asset_refs"));
+    if (!getenv("SKQE_TEST_KEEP")) tfs::remove_all(n.dir, ec);
+}
+
+}  // namespace assetloaded

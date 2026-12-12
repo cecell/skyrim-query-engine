@@ -250,6 +250,111 @@ std::vector<AssetProblem> CheckAsset(const std::string& ext, const uint8_t* d, s
     return out;
 }
 
+// ---- Findings from facts ----
+
+namespace {
+
+struct FactFormat {
+    bool known = false;
+    uint32_t blockBytes = 0, bpp = 0;
+};
+
+// The size of a texel of a format as the dds row names it (asset::to_string(DdsFormat); an unlisted format is a FourCC or
+// "DXGI n" there).
+FactFormat FormatOfName(const std::string& f) {
+    auto is = [&](const char* name) { return f.rfind(name, 0) == 0; };
+    FactFormat r;
+    r.known = true;
+    if (is("BC1") || is("BC4")) r.blockBytes = 8;
+    else if (is("BC2") || is("BC3") || is("BC5") || is("BC6H") || is("BC7")) r.blockBytes = 16;
+    else if (is("R8G8B8A8") || is("B8G8R8A8") || is("B8G8R8X8")) r.bpp = 32;
+    else if (is("R8G8B8") || is("B8G8R8")) r.bpp = 24;
+    else if (f == "R8" || f == "A8" || f == "L8") r.bpp = 8;
+    else if (f == "R8G8" || is("B5G6R5") || is("B5G5R5A1") || is("B4G4R4A4")) r.bpp = 16;
+    else if (is("R16G16B16A16")) r.bpp = 64;
+    else if (is("R32G32B32A32")) r.bpp = 128;
+    else r.known = false;
+    return r;
+}
+
+}  // namespace
+
+FactVerdict CheckFromFacts(const AssetFacts& f) {
+    FactVerdict v;
+    std::vector<AssetProblem>* out = &v.problems;
+    if (f.ext == "nif") {
+        if (!f.haveRow) {
+            Add(out, kNifBad, "no readable header");
+            v.needsRead = true;
+        } else if (f.game == "le") {
+            Add(out, kNifLe, f.skinStrips ? "strips in a skin partition" : "LE geometry");
+            v.needsRead = true;
+        } else if (f.game == "unknown") {
+            Add(out, kNifOtherVersion, "not a Skyrim NIF version");
+            v.needsRead = true;
+        } else if (f.game == "both") {
+            v.mayHideMore = true;
+        }
+    } else if (f.ext == "hkx") {
+        if (!f.haveRow || !f.valid) {
+            Add(out, f.pointerSize == 4 ? kHkxLe : kHkxBad, f.pointerSize == 4 ? "pointer size 4" : "not a binary Havok packfile");
+            v.needsRead = true;
+        } else if (f.pointerSize == 4) {
+            Add(out, kHkxLe, "pointer size 4");
+            v.needsRead = true;
+        }
+    } else if (f.ext == "dds") {
+        if (f.size == 0) {
+            Add(out, kDdsBad, "empty file");
+            return v;
+        }
+        if (!f.haveRow) {
+            Add(out, kDdsBad, "no readable header");
+            v.needsRead = true;
+            return v;
+        }
+        const uint32_t w = f.width, h = f.height;
+        const std::string size = std::to_string(w) + "x" + std::to_string(h);
+        if (w == 0 || h == 0) {
+            Add(out, kDdsBad, "size " + size);
+            return v;
+        }
+        const FactFormat fmt = FormatOfName(f.format);
+        if (!fmt.known) v.needsRead = true;  // an unlisted format: the loadable test needs the header
+        if (fmt.bpp == 24 && !InTintMaskFolder(f.path)) Add(out, kDds24Bit, size + " " + f.format);
+        if (w > 16384 || h > 16384) Add(out, kDdsFormat, size + " is over 16384");
+        if (fmt.blockBytes && (w % 4 || h % 4)) Add(out, kDdsBlockSize, size + " " + f.format);
+        if ((w & (w - 1)) || (h & (h - 1))) Add(out, kDdsNotPow2, size + " " + f.format);
+        if (w != h) Add(out, kDdsNotSquare, size);
+        uint32_t most = 1;
+        for (uint32_t m = std::max(w, h); m > 1; m >>= 1) ++most;
+        if (f.mips > most) Add(out, kDdsTooManyMips, std::to_string(f.mips) + " mips, " + size + " has at most " + std::to_string(most));
+        if (fmt.known && w <= 65536 && h <= 65536) {
+            const uint64_t faces = f.cubemap ? 6 : 1;
+            const uint64_t slices = f.dx10 && f.arraySize > 1 ? std::min<uint64_t>(f.arraySize, 4096) : 1;
+            const uint32_t levels = std::min(f.mips, most);
+            uint64_t top = 0, all = 0;
+            for (uint32_t m = 0; m < levels; ++m) {
+                const uint64_t mw = std::max<uint32_t>(1, w >> m), mh = std::max<uint32_t>(1, h >> m);
+                const uint64_t bytes = fmt.blockBytes ? ((mw + 3) / 4) * ((mh + 3) / 4) * fmt.blockBytes : ((mw * fmt.bpp + 7) / 8) * mh;
+                if (m == 0) top = bytes;
+                all += bytes;
+            }
+            all *= faces * slices;
+            const uint64_t header = f.dx10 ? 148 : 128;
+            const uint64_t have = f.size > header ? f.size - header : 0;
+            if (have < top) {
+                Add(out, kDdsTopCut, size + " " + f.format + ": " + std::to_string(have) + " of " + std::to_string(top) + " bytes of the largest mip");
+                v.needsRead = true;
+            } else if (have < all) {
+                Add(out, kDdsTailCut, size + " " + f.format + ": " + std::to_string(have) + " of " + std::to_string(all) + " bytes");
+                v.needsRead = true;
+            }
+        }
+    }
+    return v;
+}
+
 // ---- The inputs ----
 
 namespace {

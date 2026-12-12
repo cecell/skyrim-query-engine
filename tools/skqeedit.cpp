@@ -38,6 +38,10 @@
 #include "bashed_patch.h"
 #include "bash_tags_run.h"
 #include "asset_check.h"
+#include "asset_build.h"
+#include "asset_loaded.h"
+#include "settings.h"
+#include "snapshot.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "edit/seq.h"
@@ -2669,14 +2673,33 @@ was not asked to change as it was.
       pieces, navmeshes lying on one another, and the counts of every navmesh rule.
   skqe-w check-assets <folder | file.nif|.hkx|.dds | archive.bsa | plugin>... [--data <Data folder>] [--tier 2-4]
       [--strict] [--json] [--csv <file>] [--summary] [--threads N]
+)" R"(  skqe-w check-assets --plugin-db <x_plugin.db> --assets-db <x_assets.db> [--loaded proven|possible|all] [--tier 2-4]
+      [--strict] [--json] [--csv <file>] [--summary] [--threads N]
+  skqe-w check-assets --build [--data <Data>] [--load-order <plugins.txt>] [--out-dir <folder>] [--loaded ..] [--tier ..]
 )" R"(      Read-only. Asset files Skyrim SE cannot use, or may not: meshes with Skyrim LE geometry, 32-bit (LE) or
-      unreadable Havok files, damaged or odd textures. A folder is read with every .bsa in it; a plugin means
-      <name>.bsa and <name> - Textures.bsa beside it and its own FaceGen folders (--data: where a bare plugin name is
-      looked for). Four tiers: 1 benign, 2 warning, 3 serious, 4 critical (might crash, will crash, or corrupts).
-      --tier takes one (3), a list (1,2,4), a range (2-4) or a mix (1,3-4); default 2-4. Exit 1 when a tier 4 finding
-      is reported (--strict: tier 3 too), 2 for usage or something that could not be read, else 0. --csv is the only
-      file written, never into a game folder or --data. `skqe-w check-assets --list-checks` lists every check with
-      its ID, tier and reason.
+      unreadable Havok files, damaged or odd textures. Four tiers: 1 benign, 2 warning, 3 serious, 4 critical (might
+      crash, will crash, or corrupts). --tier takes one (3), a list (1,2,4), a range (2-4) or a mix (1,3-4); default 2-4.
+      FILES MODE (a folder, files, archives or plugins; no load order): a folder is read with every .bsa in it; a plugin
+      means <name>.bsa and <name> - Textures.bsa beside it and its own FaceGen folders (--data: where a bare plugin name
+      is looked for). Nothing says whether the game loads a file, so every finding has `loaded: unknown`. Exit 1 when a
+      tier 4 finding is reported (--strict: tier 3 too).
+      DATABASE MODE (--plugin-db and --assets-db, a skqe build-db and a skqe build-assets database of the SAME snapshot,
+      same --stamp; --build makes the pair first with the settings' Data folder and load order, or --data /
+      --load-order, into --out-dir or the output.dir setting): a problem file only matters when the game loads it, so
+      each finding says how the game reaches the file: `loaded` (proven = a form the game uses names it, directly or
+      through a mesh, a Havok project chain or a folder convention (FaceGen, terrain LOD, interface, DAR/OAR animation
+      folders); possible-script = only forms a script may fetch with a computed id reach it; unused-records = only winning
+      records nothing used names; overridden-only = only record versions another plugin overrides; unreferenced = no
+      record names it; not-winner = another copy of the path wins), `via` (one shortest chain from a root) and `records`
+      (how many used records reach it). Used forms: placed objects and the cells and worlds, LSCR COBJ IDLE SMBN SMQN SMEN
+      EQUP MOVT DOBJ CLFM WOOP, quests that start with the game, playable races and head parts, the engine's forms and
+      Skyrim.esm's below 0x800, forms a script fetches by literal (GetFormFromFile and others), and everything they
+      reference. A finding in a file that is not proven loaded counts as tier 1. WHAT THE DEFAULT SHOWS: --loaded proven
+      and --tier 2-4, so only proven findings of tier 2-4; --loaded possible adds possible-script ones (flagged, their own
+      tier); --loaded all lists every level (the not-proven ones are tier 1: add --tier 1-4). Exit 1 only when a PROVEN
+      tier 4 finding is reported (--strict: tier 3 too). Counts of the levels you do not read are from the databases'
+      facts (nothing re-read). --csv is the only file written (besides --build's databases), never into a game folder
+      or --data. `skqe-w check-assets --list-checks` lists every check with its ID, tier and reason.
   skqe-w check <plugin|folder>... [--data <masters folder>] [--json] [--csv out.csv] [--summary]
       Scan and advise: reads each plugin, changes nothing, and lists every
       finding with a code, a severity (error: the game or the Creation Kit

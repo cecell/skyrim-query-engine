@@ -2202,6 +2202,7 @@ void TestSchema(const PatternCatalog& cat) {
 }
 
 #include "test_snapshots.inc"
+#include "test_asset_loaded.inc"
 
 int TestsMain(int argc, wchar_t** argv) {
     if (argc > 2 && std::wstring(argv[1]) == L"--seeds") return WriteSeeds(argv[2]);
@@ -2252,6 +2253,11 @@ int TestsMain(int argc, wchar_t** argv) {
     assetrefs::RunAssets();
     assetrefs::RunHkx();
     assetrefs::RunPex();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "assetloaded") {  // check-assets, database mode
+        assetloaded::Run();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
@@ -2328,6 +2334,8 @@ int TestsMain(int argc, wchar_t** argv) {
     assetrefs::RunAssets();
     assetrefs::RunHkx();
     assetrefs::RunPex();
+    if (trace) fprintf(stderr, "test: %s\n", "assetloaded::Run");
+    assetloaded::Run();
     if (trace) fprintf(stderr, "test: %s\n", "vortexskip::Run");
     vortexskip::Run();
     if (trace) fprintf(stderr, "test: %s\n", "invalidrefs::Run");

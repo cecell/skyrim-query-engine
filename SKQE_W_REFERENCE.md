@@ -1642,6 +1642,42 @@ Exit: 1 when a tier 4 finding is reported (with `--strict`, a tier 3 one too); a
 count. 2 for a usage error, an input that is not there, or something that could not be read (and nothing failed).
 Else 0. Uses up to 16 threads. Library: `src/asset_check.h`, the tier filter `src/check_tiers.h`.
 
+### Database mode: only the files the game provably loads
+
+`skqe-w check-assets --plugin-db <x_plugin.db> --assets-db <x_assets.db> [--loaded proven|possible|all] [--tier 2-4] [--strict] [--json] [--csv <file>] [--summary] [--threads N]`
+or `skqe-w check-assets --build [--data <Data>] [--load-order <plugins.txt>] [--out-dir <folder>] ...` (the settings' `build.data`,
+`build.load_order` and `output.dir` when not given; writes `<stamp>_plugin.db` and `<stamp>_assets.db`, one heavy run).
+
+A troubled file matters only when the game loads it. The pair must be one snapshot: same `--stamp`, same Data folder and load
+order, schema 20 (plugin) and 7 (assets), `asset_refs` and `nif_textures` built. Checked first; a mismatch is refused with the way out.
+
+Used forms (reachable from the roots over the form references of the winning records): placed objects (REFR ACHR PGRE PHZD PMIS
+PARW PBAR PBEA PCON PFLA; initially disabled ones count, deleted ones do not), CELL, WRLD, LAND, LSCR, COBJ, IDLE, SMBN, SMQN,
+SMEN, EQUP, MOVT, DOBJ, CLFM, WOOP, quests with Start Game Enabled (and the dialogue of used quests), playable RACE and HDPT, the
+engine's forms, every Skyrim.esm form below 0x800, and forms a script fetches by literal: `GetFormFromFile` with a literal id and
+plugin, `GetForm` / `GetFormEx` with a literal (the load order byte decides), `Quest.GetQuest` / `Keyword.GetKeyword` /
+`GetFormFromEditorID` with a literal. Every winning script counts (loose or in an archive).
+
+File graph: a winning record's `asset_refs` names (only its final values), a mesh's textures and extra data names, a Havok file's
+resolved names (project -> character -> behaviour -> clips, `..\` applied), conventions (FaceGen and voice files of their NPC_ /
+INFO, `meshes|textures\terrain\<worldspace>\`, `textures\interface\`, the `DynamicAnimationReplacer` and
+`OpenAnimationReplacer` folders under `meshes\actors\`, which count as loaded). The file must be the winning copy of its path.
+
+`loaded` levels: `proven`; `possible-script` (reached only through forms a script that computes the id or the plugin may fetch: the
+plugin it names, or the script's own mod, i.e. the plugin whose archive holds it); `unused-records` (named only by winning records
+nothing used reaches: harmless); `overridden-only`; `unreferenced`; `not-winner`. Tier: proven and possible-script keep the check's
+tier, every other level is tier 1. `--loaded proven` (default) shows proven findings, `possible` adds possible-script, `all` every
+level (add `--tier 1-4` to see the tier 1 ones). `via`: one shortest chain from a root (a script root says which call);
+`records`: how many used records reach the file (`>=` when the search stopped at its cap). Exit 1 only for a proven finding of tier 4
+(`--strict`: tier 3).
+
+The checks and their IDs are the file mode's. Findings come from the facts the assets database holds (nif game / skin strips, hkx
+pointer size and validity, dds header and size); a file the facts cannot settle (damaged or unlisted, or a mesh that may hold a
+skinned NiTriShape) is read again, only when its level and the tier filter make the answer visible. Counts of levels not shown
+come from the facts. Known limits: the plugin's own script lookups through JSON, INI distributors (SPID, KID, BOS) and
+MCM/JContainers data are not followed; a script whose mod is not known (a loose script) does not take a computed lookup against any
+plugin (a note counts them).
+
 ## Meshes: `nif inspect`
 
 `skqe-w nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <Data>]`

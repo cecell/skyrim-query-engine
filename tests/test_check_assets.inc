@@ -350,7 +350,7 @@ void TestCommand() {
     nif_tests::RunSkqeeditRc(L"check-assets " + Q(mod) + L" --csv " + Q(csv), &rc, &err);
     CHECK(rc == 1);
     const std::string table = eslify5::TextOf(csv);
-    CHECK(table.rfind("tier,id,file,entry,detail,what\n", 0) == 0 && std::count(table.begin(), table.end(), '\n') == 5);
+    CHECK(table.rfind("tier,id,file,entry,detail,what,loaded,via,records\n", 0) == 0 && std::count(table.begin(), table.end(), '\n') == 5);
     CHECK(table.find("4,AS-HKX-001,") != std::string::npos && table.find("meshes\\a\\le.hkx") != std::string::npos);
 
     // The report file never lands in a game folder, in --data, or on a name of a game file.
@@ -362,7 +362,7 @@ void TestCommand() {
     CHECK(rc == 2 && err.find("inside --data") != std::string::npos && !fs::exists(mod / L"sub"));
     const Bytes before = ReadBytes(mod / L"packed.bsa");
     out = nif_tests::RunSkqeeditRc(L"check-assets " + Q(mod) + L" --csv " + Q(mod / L"packed.bsa"), &rc, &err);
-    CHECK(rc == 2 && err.find("name of a game file") != std::string::npos && ReadBytes(mod / L"packed.bsa") == before);
+    CHECK(rc == 2 && err.find("name of a game") != std::string::npos && ReadBytes(mod / L"packed.bsa") == before);
 
     // Usage and inputs that cannot be checked: exit 2, nothing on stdout.
     for (const std::wstring& bad : {std::wstring(L""), Q(mod) + L" --tier 5", Q(mod) + L" --tier", Q(mod) + L" --nope", Q(dir / L"missing"),

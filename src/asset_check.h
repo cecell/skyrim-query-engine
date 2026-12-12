@@ -37,6 +37,38 @@ size_t AssetBytesNeeded(const std::string& ext);
 // AssetBytesNeeded(ext)) or more. `path` is the file's path (a 24-bit texture is expected in a tint mask folder).
 std::vector<AssetProblem> CheckAsset(const std::string& ext, const uint8_t* d, size_t n, uint64_t fileSize, const std::string& path = {});
 
+
+// ---- Findings from the facts an assets database already holds (build-assets: nif, hkx and dds rows), no file bytes ----
+
+struct AssetFacts {
+    std::string ext;     // "nif", "hkx" or "dds"
+    std::string path;    // the file's path (a tint mask folder is expected to hold 24-bit textures)
+    uint64_t size = 0;   // the file's size (unpacked)
+    bool haveRow = false;  // the type's row exists (the file was read)
+    // nif
+    std::string game;    // le | se | both | unknown
+    bool skinStrips = false;
+    // hkx
+    int pointerSize = 0;
+    bool valid = false;
+    // dds
+    uint32_t width = 0, height = 0, mips = 1, arraySize = 1;
+    int64_t dxgi = -1;   // -1 when the header is not DX10
+    std::string format;  // as the dds row holds it ("BC1 (DXT1)", "R8G8B8A8", a FourCC, "DXGI 87")
+    bool dx10 = false, cubemap = false;
+};
+
+struct FactVerdict {
+    std::vector<AssetProblem> problems;  // what the facts show (the same IDs and wording as CheckAsset)
+    // The facts cannot settle it: only reading the file gives CheckAsset's answer (a flagged file, a header the facts
+    // lack). `problems` is then a first guess.
+    bool needsRead = false;
+    // The facts show nothing, but a mesh the facts call "both" can still hold a skinned NiTriShape (AS-NIF-004): only
+    // reading the file says. Callers read it when that check matters.
+    bool mayHideMore = false;
+};
+FactVerdict CheckFromFacts(const AssetFacts& facts);
+
 struct AssetCheckOptions {
     // Folders (loose files and every .bsa under them), asset files, .bsa archives, plugins (their archives and their
     // FaceGen folders).
