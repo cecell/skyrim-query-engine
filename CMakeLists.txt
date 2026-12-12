@@ -24,18 +24,13 @@ FetchContent_Declare(bsa_reader
 FetchContent_MakeAvailable(bsa_reader)
 # beth-asset-metadata (GPL-3.0, github.com/cecell/beth-asset-metadata): DDS,
 # TGA, NIF (header and texture paths), WAV / XWM / FUZ header facts for
-# build-assets. Pinned to the commit of tag v0.4.0; changes go to that repo,
+# build-assets. Pinned to the commit of tag v0.5.0; changes go to that repo,
 # then bump this pin.
-# The repository and commit are cache variables, so a local branch can be tried without editing this file, e.g. the
-# linux branch (one commit on v0.4.0, not pushed yet: its POSIX read_prefix allocates as on Windows; skqe itself
-# doesn't call read_prefix): -DSKQE_ASSET_METADATA_REPO=C:/projects/beth-asset-metadata
-# -DSKQE_ASSET_METADATA_TAG=94684924fb4099b1bcd384a1e5eb2ccef49b0325
 set(SKQE_ASSET_METADATA_REPO "https://github.com/cecell/beth-asset-metadata.git" CACHE STRING "beth-asset-metadata: the git repository to fetch")
-# 372077c: v0.4.0 plus read_hkx's project / character / behaviour-reference / sequence names and read_nif_body's sky shader,
-# NiSourceTexture and extra data names, and a 32-bit hkx test (667eec8 + one test-only commit; local branch hkx-refs of the library,
-# NOT PUSHED yet: until it is, configure with -DSKQE_ASSET_METADATA_REPO=C:/projects/beth-asset-metadata-hkxrefs; then pin the tag of
-# its release here).
-set(SKQE_ASSET_METADATA_TAG 372077cd6481bfe636c866df2ded61e36bddc0e8 CACHE STRING "beth-asset-metadata: the commit")  # v0.4.0 + hkx-refs
+# v0.5.0 (f83147b): read_hkx project / character / behaviour-reference / sequence names, read_nif_body sky shader,
+# NiSourceTexture and extra data names, a 32-bit hkx test, and the POSIX read_prefix allocation fix. A local checkout can be
+# tried without editing this file: -DSKQE_ASSET_METADATA_REPO=C:/projects/beth-asset-metadata -DSKQE_ASSET_METADATA_TAG=<commit>
+set(SKQE_ASSET_METADATA_TAG f83147becad3c47bba2e79ec4bf6cbdace6781d2 CACHE STRING "beth-asset-metadata: the commit")  # v0.5.0
 FetchContent_Declare(asset_metadata
     GIT_REPOSITORY ${SKQE_ASSET_METADATA_REPO}
     GIT_TAG ${SKQE_ASSET_METADATA_TAG})
