@@ -202,6 +202,13 @@ add_library(skqe STATIC
     src/corpus_pg_common.cpp
     src/corpus_assets_common.cpp)
 target_include_directories(skqe PUBLIC src)
+# macOS: folder watching uses FSEvents (CoreServices); the Trash is NSFileManager's (Foundation, called through the Objective-C
+# runtime, libobjc); iconv is its own library there.
+if(APPLE)
+    # Foundation is reached only through objc_getClass (no symbol of it is referenced): -needed_framework keeps it linked even
+    # with -dead_strip_dylibs, else the Trash would fail at run time with "no NSFileManager".
+    target_link_libraries(skqe PUBLIC "-framework CoreServices" "-Wl,-needed_framework,Foundation" objc iconv)
+endif()
 # The reader pins name skqe corpus add-files' extractor version.
 set_source_files_properties(src/corpus_assets_common.cpp PROPERTIES COMPILE_DEFINITIONS
     "SKQE_BAM_COMMIT=\"${SKQE_ASSET_METADATA_TAG}\";SKQE_BSA_READER_COMMIT=\"${SKQE_BSA_READER_TAG}\"")
@@ -386,8 +393,8 @@ add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.
 if(NOT MSVC)
     add_compile_options(-Wformat)
 endif()
-# (on by default for Windows and Linux, the two systems the platform layer is written for)
-if(PROJECT_IS_TOP_LEVEL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+# (on by default for Windows, Linux and macOS, the systems the platform layer is written for)
+if(PROJECT_IS_TOP_LEVEL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
     set(SKQE_EDIT_DEFAULT ON)
 else()
     set(SKQE_EDIT_DEFAULT OFF)
@@ -428,7 +435,8 @@ if(SKQE_EDIT)
     #   git clone <SKQE_NIF_FFI_REPO> <SKQE_NIF_FFI_DIR> && git -C <SKQE_NIF_FFI_DIR> checkout <commit>
     # Default checkout: Windows C:/projects/nif-rs-<short>; elsewhere $HOME/build/nif-rs-<short>.
     # Windows: target x86_64-pc-windows-msvc built for the static CRT (like this project, /MT): the exe imports no
-    # CRT DLL (a test checks). Linux: target x86_64-unknown-linux-gnu without crt-static (glibc stays dynamic).
+    # CRT DLL (a test checks). Linux: target x86_64- or aarch64-unknown-linux-gnu without crt-static (glibc stays dynamic).
+    # macOS: aarch64-apple-darwin.
     set(SKQE_NIF_FFI_REPO "https://github.com/cecell/nif-rs" CACHE STRING "Repository holding the nif-ffi crate")
     set(SKQE_NIF_FFI_COMMIT 3581248c7fb994d00cfff0f1453f3a6db9336c4d)  # nif-rs v1.5.0 (nif-ffi 1.5.0): the one place the pin lives
     string(SUBSTRING ${SKQE_NIF_FFI_COMMIT} 0 7 SKQE_NIF_FFI_SHORT)
@@ -443,14 +451,44 @@ if(SKQE_EDIT)
         # only (kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib, and /defaultlib:libcmt, which the exe's
         # own static CRT already is).
         set(SKQE_NIF_NATIVE_LIBS kernel32 ntdll userenv ws2_32 dbghelp)
-    else()
+    elseif(APPLE)
+        # macOS: Apple silicon only (aarch64-apple-darwin); an Intel Mac build would need x86_64-apple-darwin here.
         set(SKQE_NIF_FFI_DIR_DEFAULT "$ENV{HOME}/build/nif-rs-${SKQE_NIF_FFI_SHORT}")
-        set(SKQE_NIF_TARGET x86_64-unknown-linux-gnu)
+        # The architecture built for: CMAKE_OSX_ARCHITECTURES when set (one only: a universal build would need both Rust targets
+        # and a lipo of the two libraries), else the host's processor.
+        set(SKQE_NIF_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+        if(CMAKE_OSX_ARCHITECTURES)
+            list(LENGTH CMAKE_OSX_ARCHITECTURES SKQE_NIF_NARCH)
+            if(SKQE_NIF_NARCH GREATER 1)
+                message(FATAL_ERROR "NIF: CMAKE_OSX_ARCHITECTURES names ${SKQE_NIF_NARCH} architectures; nif-ffi is built for one (a universal build is not supported)")
+            endif()
+            set(SKQE_NIF_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+        endif()
+        if(SKQE_NIF_ARCH MATCHES "^(arm64|aarch64)$")
+            set(SKQE_NIF_TARGET aarch64-apple-darwin)
+        elseif(SKQE_NIF_ARCH STREQUAL "x86_64")
+            set(SKQE_NIF_TARGET x86_64-apple-darwin)
+        else()
+            message(FATAL_ERROR "NIF: no Rust target for the macOS architecture '${SKQE_NIF_ARCH}'")
+        endif()
         set(SKQE_NIF_LIBNAME libnif_ffi.a)
         set(SKQE_NIF_RUSTFLAGS "")
-        # The same print on Linux: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc. They are listed here, not detected:
-        # the set only changes with the Rust version or the crate's dependencies, and the pin fixes both (a change
-        # that needs another library shows as an undefined symbol at link time). -lc is the compiler's own.
+        # The print on macOS (Rust 1.92.0): -lSystem -lc -lm, all three libSystem, which clang links into every
+        # program already: no framework and nothing else to add.
+        set(SKQE_NIF_NATIVE_LIBS "")
+    else()
+        set(SKQE_NIF_FFI_DIR_DEFAULT "$ENV{HOME}/build/nif-rs-${SKQE_NIF_FFI_SHORT}")
+        # Linux on x86-64 or ARM64 (aarch64): the target follows the processor the build is for.
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            set(SKQE_NIF_TARGET aarch64-unknown-linux-gnu)
+        else()
+            set(SKQE_NIF_TARGET x86_64-unknown-linux-gnu)
+        endif()
+        set(SKQE_NIF_LIBNAME libnif_ffi.a)
+        set(SKQE_NIF_RUSTFLAGS "")
+        # The same print on Linux (x86-64 and aarch64 alike): -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc. They are listed
+        # here, not detected: the set only changes with the Rust version or the crate's dependencies, and the pin fixes both
+        # (a change that needs another library shows as an undefined symbol at link time). -lc is the compiler's own.
         set(SKQE_NIF_NATIVE_LIBS gcc_s util rt pthread m dl)
     endif()
     set(SKQE_NIF_FFI_DIR "${SKQE_NIF_FFI_DIR_DEFAULT}" CACHE PATH
@@ -488,6 +526,10 @@ if(SKQE_EDIT)
         endif()
         set(SKQE_NIF_LIB ${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target/${SKQE_NIF_TARGET}/release/${SKQE_NIF_LIBNAME})
         set(SKQE_NIF_ENV CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target CARGO_PROFILE_RELEASE_DEBUG=0)
+        if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+            # The Rust library built for the same oldest macOS as the rest (Rust's own default is lower).
+            list(APPEND SKQE_NIF_ENV MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET})
+        endif()
         if(SKQE_NIF_RUSTFLAGS)
             list(APPEND SKQE_NIF_ENV "RUSTFLAGS=${SKQE_NIF_RUSTFLAGS}")
         endif()

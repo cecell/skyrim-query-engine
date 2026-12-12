@@ -3,7 +3,9 @@
 skqe (the library and the `skqe` command) builds on Linux with GCC 13+ or Clang. The
 plugin writer `skqe-w` and its tests build on Linux too, with NIF support (the query panel and the GUI are Windows-only for now).
 
-Tested on Ubuntu 24.04 (also under WSL 2): GCC 13.3, CMake 3.28, Ninja 1.11.
+Tested on Ubuntu 24.04 (also under WSL 2): GCC 13.3, CMake 3.28, Ninja 1.11, on x86-64 and on ARM64 (aarch64, natively and on
+GitHub's `ubuntu-24.04-arm` runner). Releases ship both:
+`skqe-<version>-linux-x86_64.*` and `skqe-<version>-linux-arm64.*`. For macOS see [BUILDING-MACOS.md](BUILDING-MACOS.md).
 
 ## Packages
 
@@ -45,7 +47,7 @@ under MSVC, and the Windows system libraries (bcrypt, shell32, ole32, advapi32) 
 
 ## Which systems the binary runs on
 
-A build on Ubuntu 24.04 (GCC 13, glibc 2.39) needs **glibc 2.38 or newer**: glibc 2.38 redirects `strtol`,
+A build on Ubuntu 24.04 (GCC 13, glibc 2.39), x86-64 or ARM64 alike, needs **glibc 2.38 or newer**: glibc 2.38 redirects `strtol`,
 `sscanf` and friends to their C23 versions (`__isoc23_*`). With `SKQE_STATIC_LIBSTDCXX=ON` that is all it needs;
 without it, also libstdc++ with `GLIBCXX_3.4.30` (GCC 12 or newer). So it runs on Ubuntu 24.04+, current Arch and
 SteamOS (stable ships glibc 2.39), but not on Ubuntu 22.04 (glibc 2.35); for that, build on 22.04.
@@ -103,8 +105,9 @@ the same check when pruning an interrupted build's leftovers. Folder watching us
 
 skqe-w reads and edits meshes through nif-ffi, a Rust static library from the public repository
 [cecell/nif-rs](https://github.com/cecell/nif-rs) (crate `crates/nif-ffi`), pinned by one commit in `CMakeLists.txt`
-(`SKQE_NIF_FFI_COMMIT`, tag v1.5.0). The same CMake code builds it on Windows (x86_64-pc-windows-msvc, static CRT) and Linux
-(x86_64-unknown-linux-gnu, no crt-static).
+(`SKQE_NIF_FFI_COMMIT`, tag v1.5.0). The same CMake code builds it on Windows (x86_64-pc-windows-msvc, static CRT), Linux
+(x86_64-unknown-linux-gnu, or aarch64-unknown-linux-gnu on ARM64, picked from `CMAKE_SYSTEM_PROCESSOR`; no crt-static) and macOS
+(aarch64-apple-darwin).
 
 1. Install Rust with rustup (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal`). The checkout's
    `rust-toolchain.toml` pins 1.92.0, which rustup installs by itself on the first cargo run there.
@@ -120,6 +123,6 @@ skqe-w reads and edits meshes through nif-ffi, a Rust static library from the pu
 
 CMake runs `cargo fetch --locked` once (the only step that uses the network; nothing when the crates are already in cargo's cache), then
 builds with `cargo build --release --locked --offline`. The native libraries a Rust static library needs are listed in CMake
-(`SKQE_NIF_NATIVE_LIBS`): on Linux `gcc_s util rt pthread m dl` (and libc), what
+(`SKQE_NIF_NATIVE_LIBS`): on Linux `gcc_s util rt pthread m dl` (and libc; the same on x86-64 and ARM64), what
 `cargo rustc -p nif-ffi --release -- --print native-static-libs` prints; on Windows `kernel32 ntdll userenv ws2_32 dbghelp`.
 `skqe-w --version` says `nif-ffi 1.5.0 (<commit>)` when it is built in.

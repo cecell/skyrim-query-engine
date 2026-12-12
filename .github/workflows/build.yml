@@ -82,10 +82,112 @@ jobs:
             build/ut_reference.sql
 
   # Linux: the library, skqe and skqe-w with GCC 13 on Ubuntu 24.04, and their tests (format strings are checked: a wrong one fails the build,
-  # -Werror=format).
+  # -Werror=format), on x86-64 and on ARM64 (GitHub's ubuntu-24.04-arm runner; nif-ffi is built for aarch64-unknown-linux-gnu there,
+  # CMake picks the Rust target from the processor).
   # Every dependency is vendored or fetched by CMake (no system libraries). NIF is built from cecell/nif-rs (pinned in CMakeLists.txt) with Rust 1.92.0.
   linux:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            artifact: skqe-linux
+            # no pex, no game data, no Windows-only cases
+            max_skipped: 28
+          - runner: ubuntu-24.04-arm
+            artifact: skqe-linux-arm64
+            max_skipped: 28
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # The nif-rs checkout NIF is built from: the repository and commit are read from CMakeLists.txt (the one place the pin lives).
+      - name: Read the NIF pin
+        id: nifpin
+        shell: bash
+        run: |
+          commit=$(sed -n 's/^ *set(SKQE_NIF_FFI_COMMIT \([0-9a-f]\{40\}\)).*/\1/p' CMakeLists.txt)
+          repo=$(sed -n 's|^ *set(SKQE_NIF_FFI_REPO "https://github.com/\([^"]*\)".*|\1|p' CMakeLists.txt)
+          if [ "${#commit}" -ne 40 ] || [ -z "$repo" ]; then echo "no NIF pin in CMakeLists.txt" && exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "nif-rs $repo at $commit" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ steps.nifpin.outputs.repo }}
+          ref: ${{ steps.nifpin.outputs.commit }}
+          path: nif-rs
+
+      # The ARM64 image may come without rustup: installed per user when it is missing.
+      - name: Rust 1.92.0
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup default 1.92.0
+          cargo --version
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build
+          uname -m
+          gcc --version | head -1
+          cmake --version | head -1
+
+      - name: Build and test
+        env:
+          NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
+          MAX_SKIPPED: ${{ matrix.max_skipped }}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_NIF=ON -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
+          cmake --build build
+          build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
+          build/skqe --help > /dev/null
+          # NIF must be built in: --version names nif-ffi at the pinned commit.
+          build/skqe-w --version | tee skqe-w-version.txt
+          grep -Eq "nif-ffi [0-9.]+ \(${NIF_COMMIT:0:12}\)" skqe-w-version.txt
+          # Every skipped test is counted and printed; more than this runner has (MAX_SKIPPED) means a test stopped running.
+          set -o pipefail
+          build/skqeedit_tests build | tee skqeedit_tests.log
+          skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
+          echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$skipped" ] || [ "$skipped" -gt "$MAX_SKIPPED" ]; then echo "too many skipped tests: $skipped" && exit 1; fi
+          # skqe-w with the data files it reads next to itself, alone in a folder (as it is packaged), must find them all.
+          mkdir pkgw
+          cp build/skqe-w build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json pkgw/
+          (cd pkgw && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            build/skqe
+            build/skqe-w
+            build/field_order.csv
+            build/catalog_open.csv
+            build/validation_rules.csv
+            build/persistence_reasons.csv
+            build/patterns.json
+            build/search_filters.txt
+            build/ut_reference.sql
+
+  # macOS on Apple silicon (arm64 only): Apple clang from the runner's Xcode, the same steps as Linux. nif-ffi is built for
+  # aarch64-apple-darwin. The deployment target is macOS 14, the oldest system the release promises.
+  # SKQE_TEST_TRASH=1: the test that moves a file of its own to the Finder's Trash runs (only here, never on a person's Mac).
+  # macos-14 (Sonoma) is the oldest system the release promises, so its tests run there too (libiconv, FSEvents and libc
+  # behaviour can differ by version); macos-15 is what the release is built on.
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-14]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
 
@@ -116,36 +218,37 @@ jobs:
 
       - name: Tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q ninja-build
-          gcc --version | head -1
+          brew install ninja || true
+          uname -m
+          clang --version | head -1
           cmake --version | head -1
 
       - name: Build and test
         env:
           NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
+          # no pex, no game data, no Windows-only cases (one more than Linux: see BUILDING-MACOS.md)
+          MAX_SKIPPED: 29
+          SKQE_TEST_TRASH: "1"
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_NIF=ON -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DSKQE_NIF=ON -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
           build/skqe --help > /dev/null
           # NIF must be built in: --version names nif-ffi at the pinned commit.
           build/skqe-w --version | tee skqe-w-version.txt
           grep -Eq "nif-ffi [0-9.]+ \(${NIF_COMMIT:0:12}\)" skqe-w-version.txt
-          # Every skipped test is counted and printed; more than the 28 this runner has (no pex, no game data, no Windows-only cases) means a test stopped running.
           set -o pipefail
           build/skqeedit_tests build | tee skqeedit_tests.log
           skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
           echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -z "$skipped" ] || [ "$skipped" -gt 28 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
-          # skqe-w with the data files it reads next to itself, alone in a folder (as it is packaged), must find them all.
+          if [ -z "$skipped" ] || [ "$skipped" -gt "$MAX_SKIPPED" ]; then echo "too many skipped tests: $skipped" && exit 1; fi
           mkdir pkgw
           cp build/skqe-w build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json pkgw/
           (cd pkgw && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
 
       - uses: actions/upload-artifact@v7
         with:
-          name: skqe-linux
+          name: skqe-${{ matrix.runner }}-arm64
           path: |
             build/skqe
             build/skqe-w
