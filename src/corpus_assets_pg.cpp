@@ -1107,7 +1107,11 @@ void Run::StartBsaMembers(const FileTask& t) {
     out->contentId = t.bsaContentId;
     out->content.kind = "bsa";
     out->claimKey = key;
-    if (CorpusKindOfName(t.fileName) == "ba2" || !t.memberPaths || t.memberPaths->empty()) return;  // (a BA2 lists no files)
+    if (CorpusKindOfName(t.fileName) == "ba2" || !t.memberPaths || t.memberPaths->empty()) {  // (a BA2 lists no files)
+        std::lock_guard<std::mutex> lk(claimM_);
+        bsaClaimed_.erase(key);
+        return;
+    }
     OpenBsa(t, std::move(out), t.memberPaths);
 }
 
@@ -1569,6 +1573,20 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
     std::vector<int64_t> all = withFacts;
     all.insert(all.end(), bsaIds.begin(), bsaIds.end());
     if (!write_.Exec("BEGIN", error)) return failed();
+    // The database still calls this version current, held so until the commit (FOR SHARE): a pg-schema recording another
+    // waits for this batch, and this run stops at its next one, so no old-version row is committed as current.
+    {
+        Result v;
+        if (!write_.Query("SELECT 1 FROM skyrim.data_version WHERE component = 'assets' AND version = $1 FOR SHARE", {version_}, &v, error))
+            return failed();
+        if (v.Rows() == 0) {
+            *error = "the database's current asset extractor is no longer " + version_ +
+                     " (pg-schema recorded another while this run went on): stopped, this batch not stored; run again with the build of the "
+                     "recorded version";
+            state->clear();  // not a data error: the run ends
+            return false;
+        }
+    }
     std::unordered_set<std::string> done;  // "content_id/extractor_id"
     std::unordered_set<int64_t> older;     // contents with rows of another version of their extractor
     Result r;
@@ -1745,14 +1763,15 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
     }
     if (fc.rows()) {
         if (!write_.Copy("COPY skqe_af_fc FROM STDIN", fc.data(), error) ||
-            !write_.Query("INSERT INTO skyrim.file_content AS fc (arch_out_id, content_id, data_path_id, option, size_bytes, mtime, crc) "
-                          "SELECT t.arch_out_id, t.content_id, t.data_path_id, t.option, t.size_bytes, o.mtime, t.crc "
+            !write_.Query("INSERT INTO skyrim.file_content AS fc (arch_out_id, content_id, data_path_id, option, size_bytes, mtime, crc, arch_id) "
+                          "SELECT t.arch_out_id, t.content_id, t.data_path_id, t.option, t.size_bytes, o.mtime, t.crc, o.fk_arch "
                           "FROM skqe_af_fc t JOIN public.arch_out o ON o.id = t.arch_out_id ORDER BY t.arch_out_id "
                           "ON CONFLICT (arch_out_id) DO UPDATE SET content_id = EXCLUDED.content_id, "
                           "data_path_id = EXCLUDED.data_path_id, option = EXCLUDED.option, size_bytes = EXCLUDED.size_bytes, "
-                          "mtime = EXCLUDED.mtime, crc = EXCLUDED.crc, hashed_at = now() "
-                          "WHERE (fc.content_id, fc.data_path_id, fc.option, fc.size_bytes, fc.mtime, fc.crc) IS DISTINCT FROM "
-                          "(EXCLUDED.content_id, EXCLUDED.data_path_id, EXCLUDED.option, EXCLUDED.size_bytes, EXCLUDED.mtime, EXCLUDED.crc)",
+                          "mtime = EXCLUDED.mtime, crc = EXCLUDED.crc, arch_id = EXCLUDED.arch_id, hashed_at = now() "
+                          "WHERE (fc.content_id, fc.data_path_id, fc.option, fc.size_bytes, fc.mtime, fc.crc, fc.arch_id) IS DISTINCT FROM "
+                          "(EXCLUDED.content_id, EXCLUDED.data_path_id, EXCLUDED.option, EXCLUDED.size_bytes, EXCLUDED.mtime, EXCLUDED.crc, "
+                          "EXCLUDED.arch_id)",
                           {}, &r, error))
             return failed();
         fcWritten_ += r.Affected();

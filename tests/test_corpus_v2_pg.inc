@@ -30,17 +30,21 @@ inline std::map<std::string, std::string> Files(const Db& db) {
     return out;
 }
 
-inline CorpusPgSchemaResult Schema(const Db& db, const std::wstring& patterns, int decoder = 0, int assets = 0) {
+// (`force`: --set-data-versions, these tests also go back; `strings`: the string reader version)
+inline CorpusPgSchemaResult Schema(const Db& db, const std::wstring& patterns, int decoder = 0, int assets = 0, bool force = true,
+                                   int strings = 0) {
     CorpusPgSchemaOptions o;
     o.decoderVersionForTest = decoder;
     o.assetVersionForTest = assets;
+    o.stringsVersionForTest = strings;
+    o.setDataVersions = force;
     CorpusPgSchemaResult r = CorpusPgSchema(db.conninfo, patterns, o);
     if (r.exitCode) fprintf(stderr, "pg-schema: %s\n", r.error.c_str());
     return r;
 }
 
 inline CorpusDeclareResult Declare(const Db& db, const std::wstring& patterns, std::vector<std::string> tables, bool exact = false,
-                                   int decoder = 0, int assets = 0) {
+                                   int decoder = 0, int assets = 0, int strings = 0) {
     CorpusDeclareOptions o;
     o.conninfo = db.conninfo;
     o.release = "testrelease";
@@ -49,6 +53,7 @@ inline CorpusDeclareResult Declare(const Db& db, const std::wstring& patterns, s
     o.patterns = patterns;
     o.decoderVersionForTest = decoder;
     o.assetVersionForTest = assets;
+    o.stringsVersionForTest = strings;
     return CorpusPgDeclareCurrent(o);
 }
 
@@ -96,12 +101,20 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
         "SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name IN ('asset-nif', 'asset-hkx', 'asset-pex')";
     const int64_t changed = db.N(changedSql);
     CHECK(plugins > 0 && extractions > changed && changed > 0);
+    // Pre-flight on the live layout: nothing stops it; it names the extractor versions the carry will trust.
+    {
+        const CorpusStatusResult pf = CorpusPgPreflight(db.conninfo);
+        CHECK(pf.exitCode == 0 && pf.text.find("nothing stops the upgrade") != std::string::npos &&
+              pf.text.find("extraction rows of asset-dds 'assets 1; readers ") != std::string::npos &&
+              pf.text.find("schema skyrim is core version 7, this skqe's is 8") != std::string::npos);
+        if (pf.exitCode) fprintf(stderr, "%s", pf.text.c_str());
+    }
 
     const CorpusPgSchemaResult up = Schema(db, patterns);
     CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 8") == 0);
     CHECK(up.message.find("plugin decoder none -> 'decoder 3; catalog ") != std::string::npos);
     CHECK(up.message.find(std::to_string(plugins) + " of " + std::to_string(plugins) + " plugins not current") != std::string::npos);
-    CHECK(up.message.find(std::to_string(extractions - changed) + " extractions kept as current") != std::string::npos);
+    CHECK(up.message.find(std::to_string(extractions - changed) + " extractions kept") != std::string::npos);
     CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "8");
     // Nothing rewritten: every table that was there keeps its file (the flags are columns with a constant default).
     const auto filesAfter = Files(db);
@@ -145,10 +158,31 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
     // takes the others.
     const Value st = Status(db);
     CHECK(st.Find("stale_total") && st.Find("stale_total")->AsInt() == plugins + changed);
+    CHECK(st.Find("orphans") && st.Find("orphans")->Find("plugins")->AsInt() == plugins);  // its plugins were added from outside the share
     CHECK(StaleOf(st, "form") == plugins && StaleOf(st, "t_weap") == plugins && StaleOf(st, "asset_dds") == 0 &&
           StaleOf(st, "asset_nif") + StaleOf(st, "asset_hkx") + StaleOf(st, "asset_pex") == changed && StaleOf(st, "nif_ref") == StaleOf(st, "asset_nif"));
     const CorpusDeclareResult all = Declare(db, patterns, {});
     CHECK(all.exitCode == 1 && all.error.find("refused") == 0 && db.N("SELECT count(*) FROM skyrim.table_status WHERE state = 'current'") == 0);
+    // Its plugins came from outside the share (no file_content): orphans, which block every declaration until removed.
+    const CorpusDeclareResult blocked = Declare(db, patterns, {"asset_dds"});
+    CHECK(blocked.exitCode == 1 && blocked.error.find(std::to_string(plugins) + " plugins and ") != std::string::npos &&
+          blocked.error.find("prune-orphans") != std::string::npos);
+    CorpusPruneOptions po;
+    po.conninfo = db.conninfo;
+    const CorpusPruneResult dry = CorpusPgPruneOrphans(po);
+    CHECK(dry.exitCode == 0 && dry.plugins == plugins && dry.contents >= plugins && dry.message.find("dry run") == 0);
+    CHECK(db.N("SELECT count(*) FROM skyrim.plugin") == plugins && db.N("SELECT count(*) FROM skyrim.removed") == 0);
+    po.apply = true;
+    po.reason = "test: plugins added from outside the share";
+    const CorpusPruneResult pr = CorpusPgPruneOrphans(po);
+    CHECK(pr.exitCode == 0 && pr.plugins == plugins && pr.contents == dry.contents && pr.rows > forms);
+    if (pr.exitCode) fprintf(stderr, "prune: %s\n", pr.error.c_str());
+    CHECK(db.N("SELECT count(*) FROM skyrim.plugin") == 0 && db.N("SELECT count(*) FROM skyrim.form") == 0 &&
+          db.N("SELECT count(*) FROM skyrim.t_refr") == 0 && db.N("SELECT count(*) FROM skyrim.text_use") == 0);
+    CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE reason = 'test: plugins added from outside the share'") == dry.contents &&
+          db.N("SELECT count(*) FROM skyrim.removed WHERE kind = 'plugin' AND what LIKE 'plugin %'") == plugins);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction") == extractions);  // the assets are held: untouched
+    CHECK(CorpusPgPruneOrphans(po).contents == 0);  // again: nothing left
     const CorpusDeclareResult some = Declare(db, patterns, {"asset_dds", "bsa", "bsa_file", "content", "path"}, true);
     CHECK(some.exitCode == 0 && some.declared == 5);
     CHECK(db.One("SELECT component || ' ' || component_version || ' ' || verified_release || ' ' || (row_count = (SELECT count(*) FROM "
@@ -205,7 +239,9 @@ inline void Run(const std::wstring& patterns) {
         const std::string fresh = db.One(shape);
         CHECK(CorpusPgQuery(db.conninfo,
                             "DROP VIEW skyrim.db_version; DROP TABLE skyrim.data_version, skyrim.table_status, skyrim.docs, skyrim.nif_ref, "
-                            "skyrim.hkx_ref, skyrim.pex_form_ref, skyrim.pex_lookup, skyrim.stat_mnam, skyrim.vmad_scripts; "
+                            "skyrim.hkx_ref, skyrim.pex_form_ref, skyrim.pex_lookup, skyrim.stat_mnam, skyrim.vmad_scripts, skyrim.removed, skyrim.file_content_gone; "
+                            "DROP TRIGGER file_content_gone_log ON skyrim.file_content; DROP FUNCTION skyrim.file_content_gone_log(); "
+                            "ALTER TABLE skyrim.file_content DROP COLUMN arch_id; "
                             "ALTER TABLE skyrim.plugin DROP COLUMN is_current; ALTER TABLE skyrim.extraction DROP COLUMN is_current; "
                             "ALTER TABLE skyrim.extractor DROP COLUMN note; UPDATE skyrim.schema_version SET version = 7 WHERE component = 'core'; "
                             // as on the live database: docs made by hand (its comment, its own 'docs' component row) before the upgrade
@@ -214,6 +250,25 @@ inline void Run(const std::wstring& patterns) {
                             "description) VALUES ('t', 'p', 'd'); UPDATE skyrim.schema_version SET note = 'by hand' WHERE component = 'docs'",
                             nullptr, &err));
         const auto before = Files(db);
+        // M1: a session holding skyrim.plugin (a long reader): pg-schema waits at most lock_timeout, rolls the step back whole,
+        // names the session, exits 1; nothing of 8 is there; the next run, once it is gone, upgrades.
+        {
+            std::thread holder([&] {
+                std::string e;
+                CorpusPgQuery(db.conninfo, "BEGIN; LOCK TABLE skyrim.plugin IN ACCESS SHARE MODE; SELECT pg_sleep(4); COMMIT", nullptr, &e);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            CorpusPgSchemaOptions lo;
+            lo.assetVersionForTest = 1;
+            lo.lockTimeoutMs = 500;
+            const CorpusPgSchemaResult blocked = CorpusPgSchema(db.conninfo, patterns, lo);
+            holder.join();
+            CHECK(blocked.exitCode == 1 && blocked.error.find("lock_timeout") != std::string::npos &&
+                  blocked.error.find("plugin AccessShareLock") != std::string::npos && blocked.error.find("held by:") != std::string::npos);
+            if (blocked.exitCode == 0 || blocked.error.find("held by:") == std::string::npos) fprintf(stderr, "  lock: %s\n", blocked.error.c_str());
+            CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "7" &&
+                  db.One("SELECT to_regclass('skyrim.data_version') IS NULL") == "t");
+        }
         const CorpusPgSchemaResult up = Schema(db, patterns, 0, 1);
         CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 8") == 0);
         CHECK(db.One(shape) == fresh);
@@ -251,10 +306,20 @@ inline void Run(const std::wstring& patterns) {
         tfs::create_directories(data);
         corpuspgtest::Put(data / "Refs.esm", plugin.b);
         WriteFile((dir / "plugins.txt").wstring(), "*Refs.esm\r\n");
+        // Its file in an archive (public.arch_out 900), so it is held (not an orphan).
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "INSERT INTO paths (id, path, kind) VALUES (1, 'mods', 'out') ON CONFLICT DO NOTHING;"
+                            "INSERT INTO archives (id, fk_path, name, type, file_name, mtime, size, fk_out_path, lang) VALUES (1, 1, 'ModV', '7z', "
+                            "'ModV.7z', now(), 1, 1, 'english') ON CONFLICT DO NOTHING;"
+                            "INSERT INTO arch_out (id, fk_arch, rel_path, filename, size) VALUES (900, 1, 'Data', 'Refs.esm', " +
+                                std::to_string(plugin.b.size()) + ")",
+                            nullptr, &err));
         CorpusAddOptions ao;
         ao.plugin = (data / "Refs.esm").wstring();
         ao.conninfo = db.conninfo;
         ao.patterns = patterns;
+        ao.hasArchOut = true;
+        ao.archOutId = 900;
         const CorpusAddResult r = CorpusAdd(ao);
         CHECK(r.exitCode == 0 && r.decoded);
         if (r.exitCode) fprintf(stderr, "corpus add: %s\n", r.error.c_str());
@@ -331,8 +396,9 @@ inline void Run(const std::wstring& patterns) {
                                   // a LOD mesh: a nif by its bytes, not by its name (--kinds nif must still find it)
                                   {"Data/meshes/terrain/tamriel/objects", "tamriel.4.0.0.bto", assetloaded::LoadedNif({"textures\\lod\\a.dds"}, false, true)}};
     std::string inserts =
-        "INSERT INTO paths (id, path, kind) VALUES (1, 'mods', 'out');"
-        "INSERT INTO archives (id, fk_path, name, type, file_name, mtime, size, fk_out_path, lang) VALUES (1, 1, 'ModV', '7z', 'ModV.7z', now(), 1, 1, 'english');";
+        "INSERT INTO paths (id, path, kind) VALUES (1, 'mods', 'out') ON CONFLICT DO NOTHING;"
+        "INSERT INTO archives (id, fk_path, name, type, file_name, mtime, size, fk_out_path, lang) VALUES (1, 1, 'ModV', '7z', 'ModV.7z', now(), 1, 1, "
+        "'english') ON CONFLICT DO NOTHING;";
     std::vector<std::string> input;
     for (size_t i = 0; i < files.size(); ++i) {
         corpusassetstest::PutBytes(share / "mods" / "ModV" / files[i].rel / files[i].name, files[i].bytes);
@@ -465,11 +531,171 @@ inline void Run(const std::wstring& patterns) {
         const CorpusDeclareResult refused = Declare(db, patterns, {"form", "path"}, false, kCorpusDecoderVersion + 1, 2);
         CHECK(refused.exitCode == 1 && refused.error.find("form: 1 stale feeders") != std::string::npos);
         CHECK(db.One("SELECT state FROM skyrim.table_status WHERE table_name = 'form'") == "upgrading");  // nothing changed
-        // status says what is stale; the text names the plugin count.
+        // status says what is stale; the text names the plugin count; no orphans.
         const CorpusStatusResult txt = CorpusPgStatus(db.conninfo);
-        CHECK(txt.exitCode == 0 && txt.text.find("plugins not current: 1 of 1") != std::string::npos && txt.staleTotal == 1);
-        CHECK(Schema(db, patterns, 0, 2).exitCode == 0);  // back: the plugin is at this version again
+        CHECK(txt.exitCode == 0 && txt.text.find("plugins not current: 1 of 1") != std::string::npos && txt.staleTotal == 1 &&
+              txt.orphanPlugins == 0 && txt.orphanContents == 0);
+        // S2: back to a lower decoder without --set-data-versions: refused, nothing recorded or marked.
+        const CorpusPgSchemaResult down = Schema(db, patterns, 0, 2, false);
+        CHECK(down.exitCode == 1 && down.error.find("(lower)") != std::string::npos && down.error.find("--set-data-versions") != std::string::npos);
+        CHECK(db.One("SELECT version FROM skyrim.data_version WHERE component = 'decoder'").rfind("decoder " + std::to_string(kCorpusDecoderVersion + 1), 0) == 0);
+        // ... and another catalog (--patterns of a development build) the same.
+        {
+            std::string pt, e;
+            CorpusExtractorVersion(patterns, 0, &pt, &e);
+            const fs::path otherCatalog = dir / "other_patterns.json";
+            std::ofstream(otherCatalog, std::ios::binary) << pt << "\n";  // a byte more: another catalog hash
+            CorpusPgSchemaOptions co;
+            co.decoderVersionForTest = kCorpusDecoderVersion + 2;
+            co.assetVersionForTest = 2;
+            const CorpusPgSchemaResult cat = CorpusPgSchema(db.conninfo, otherCatalog.wstring(), co);
+            CHECK(cat.exitCode == 1 && cat.error.find("(another catalog)") != std::string::npos);
+        }
+        CHECK(Schema(db, patterns, 0, 2).exitCode == 0);  // back, on purpose (forced)
+        // S5: a row is current only when a writer wrote it at that version: the plugin stays stale until it is added again.
+        CHECK(db.One("SELECT is_current FROM skyrim.plugin") == "f");
+        CorpusAddOptions ao;
+        ao.plugin = (dir / "Data" / "Refs.esm").wstring();
+        ao.conninfo = db.conninfo;
+        ao.patterns = patterns;
+        ao.hasArchOut = true;
+        ao.archOutId = 900;
+        CHECK(CorpusAdd(ao).decoded);
         CHECK(Declare(db, patterns, {"form"}).exitCode == 0 && db.One("SELECT state FROM skyrim.table_status WHERE table_name = 'form'") == "current");
+        // A hand-marked stale row survives another component's version change.
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.plugin SET is_current = false", nullptr, &err));
+        CHECK(Schema(db, patterns, 0, 3).exitCode == 0 && db.One("SELECT is_current FROM skyrim.plugin") == "f");
+        CHECK(Schema(db, patterns, 0, 2).exitCode == 0 && CorpusAdd(ao).decoded);
+        // S1: pg-schema records another decoder while an add holds its content lock (before it writes): the add refuses, stores
+        // nothing; the version row it reads FOR SHARE makes a later pg-schema wait for an add that is writing.
+        {
+            const int64_t forms = db.N("SELECT count(*) FROM skyrim.form");
+            CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.plugin SET is_current = false", nullptr, &err));  // so the add decodes
+            CorpusAddOptions race = ao;
+            race.afterLockForTest = [&] { CHECK(Schema(db, patterns, kCorpusDecoderVersion + 1, 2).exitCode == 0); };
+            const CorpusAddResult raced = CorpusAdd(race);
+            CHECK(raced.exitCode == 1 && raced.error.find("is no longer decoder " + std::to_string(kCorpusDecoderVersion)) != std::string::npos);
+            CHECK(db.N("SELECT count(*) FROM skyrim.form") == forms && db.N("SELECT count(*) FROM skyrim.plugin WHERE is_current") == 0);
+            CHECK(Schema(db, patterns, 0, 2).exitCode == 0 && CorpusAdd(ao).decoded);
+        }
+    }
+
+    // G (S4). A string reader version change: the string files read again replace their entries and their old extraction
+    // rows, so string_entry becomes current.
+    {
+        Bytes hedr;
+        hedr.f32(1.71f).u32(1).u32(0x801);
+        Bytes loc = Rec("TES4", 0, Sub("HEDR", hedr), 0x80);
+        loc.add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("LocSword2")).add(Sub("FULL", Bytes().u32(1))))));
+        corpuspgtest::Put(dir / "loc2" / "Loc2.esp", loc.b);
+        corpuspgtest::Put(dir / "loc2" / "Strings" / "Loc2_english.STRINGS", WriteStringFile(0, {{1, "Second Sword"}}));
+        CorpusAddOptions lo;
+        lo.plugin = (dir / "loc2" / "Loc2.esp").wstring();
+        lo.conninfo = db.conninfo;
+        lo.patterns = patterns;
+        CHECK(CorpusAdd(lo).exitCode == 0);
+        const std::string sx = "SELECT string_agg(e.version || ':' || x.is_current, ',' ORDER BY e.version) FROM skyrim.extraction x JOIN "
+                               "skyrim.extractor e USING (extractor_id) WHERE e.name = 'skqe-strings'";
+        CHECK(db.One(sx) == "strings 1:true");
+        CHECK(Schema(db, patterns, 0, 2, false, 2).exitCode == 0);  // forward: no flag needed
+        CHECK(db.One(sx) == "strings 1:false" && StaleOf(Status(db), "string_entry") == 1);
+        lo.stringsVersionForTest = 2;
+        const CorpusAddResult r = CorpusAdd(lo);
+        CHECK(r.exitCode == 0);
+        CHECK(db.One(sx) == "strings 2:true" && StaleOf(Status(db), "string_entry") == 0);
+        CHECK(db.One("SELECT t.body FROM skyrim.string_entry s JOIN skyrim.text t USING (text_id)") == "Second Sword");
+    }
+
+    // H. prune-orphans: an orphan plugin (no file left) sharing a text with a held one; Loc2 and its string file (added from
+    // outside the share above) are orphans too. Embeddings (as search_vector.sql: ON DELETE CASCADE from skyrim.text; a real[]
+    // here, pgvector is not on the test servers) go only with the texts removed.
+    {
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "CREATE TABLE skyrim.text_embedding (text_id bigint NOT NULL REFERENCES skyrim.text ON DELETE CASCADE, model_id "
+                            "smallint NOT NULL, embedding real[] NOT NULL, PRIMARY KEY (text_id, model_id))",
+                            nullptr, &err));
+        Bytes live = Header({});
+        live.add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("LiveSword")).add(Sub("FULL", Zstring("Shared Name"))))));
+        Bytes orph = Header({});
+        orph.add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("OrphSword")).add(Sub("FULL", Zstring("Shared Name"))))
+                                     .add(Rec("WEAP", 0x801, Sub("EDID", Zstring("OrphAxe")).add(Sub("FULL", Zstring("Only Orphan Text")))))));
+        // Gone.esp: held when added, then nas-corpus removes its file (the arch_out row; the link goes by the cascade and is
+        // logged in file_content_gone) and logs the archive in its own public.archive_deleted.
+        Bytes gone = Header({});
+        gone.add(Group("WEAP", 0, Rec("WEAP", 0x800, Sub("EDID", Zstring("GoneSword")).add(Sub("FULL", Zstring("Gone Text"))))));
+        corpuspgtest::Put(dir / "prune" / "Live.esp", live.b);
+        corpuspgtest::Put(dir / "prune" / "Orph.esp", orph.b);
+        corpuspgtest::Put(dir / "prune" / "Gone.esp", gone.b);
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "INSERT INTO arch_out (id, fk_arch, rel_path, filename, size) VALUES (901, 1, 'Data', 'Live.esp', " +
+                                std::to_string(live.b.size()) + "), (902, 1, 'Data', 'Gone.esp', " + std::to_string(gone.b.size()) + ")",
+                            nullptr, &err));
+        CorpusAddOptions a;
+        a.conninfo = db.conninfo;
+        a.patterns = patterns;
+        a.stringsVersionForTest = 2;  // (G recorded strings 2)
+        a.plugin = (dir / "prune" / "Gone.esp").wstring();
+        a.hasArchOut = true;
+        a.archOutId = 902;
+        CHECK(CorpusAdd(a).exitCode == 0 && db.One("SELECT arch_id FROM skyrim.file_content WHERE arch_out_id = 902") == "1");
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "DELETE FROM arch_out WHERE id = 902;"
+                            "CREATE TABLE archive_deleted (id bigserial PRIMARY KEY, kind text, arch_id bigint, path text, file_name text, sha256 bytea, "
+                            "size bigint, game text, mod_id int, file_id bigint, version text, files int, deleted_at timestamptz, reason text NOT NULL, "
+                            "deleted_by text, host text);"
+                            "INSERT INTO archive_deleted (kind, arch_id, path, file_name, mod_id, file_id, version, files, deleted_at, reason) VALUES "
+                            "('files', 1, 'mods', 'ModV.7z', 77, 88, '1.0', 1, '2026-12-12 10:00:00+00', 'test removal')",
+                            nullptr, &err));
+        CHECK(db.One("SELECT arch_out_id || ':' || arch_id FROM skyrim.file_content_gone") == "902:1");
+        a.plugin = (dir / "prune" / "Live.esp").wstring();
+        a.hasArchOut = true;
+        a.archOutId = 901;
+        const CorpusAddResult lr = CorpusAdd(a);
+        a.plugin = (dir / "prune" / "Orph.esp").wstring();
+        a.hasArchOut = false;
+        const CorpusAddResult orr = CorpusAdd(a);
+        CHECK(lr.exitCode == 0 && orr.exitCode == 0);
+        CHECK(CorpusPgQuery(db.conninfo, "INSERT INTO skyrim.text_embedding SELECT text_id, 1, ARRAY[1.0]::real[] FROM skyrim.text", nullptr, &err));
+        const Value st = Status(db);
+        CHECK(st.Find("orphans")->Find("plugins")->AsInt() == 3 && st.Find("orphans")->Find("contents")->AsInt() == 4);  // Orph, Gone, Loc2 + its strings
+        const CorpusDeclareResult blocked = Declare(db, patterns, {"path"}, false, 0, 2, 2);
+        CHECK(blocked.exitCode == 1 && blocked.error.find("3 plugins and 4 contents are orphans") != std::string::npos &&
+              blocked.error.find("prune-orphans --apply") != std::string::npos);
+        const std::string counts = "SELECT (SELECT count(*) FROM skyrim.plugin) || '/' || (SELECT count(*) FROM skyrim.content) || '/' || (SELECT "
+                                   "count(*) FROM skyrim.text) || '/' || (SELECT count(*) FROM skyrim.text_embedding) || '/' || (SELECT count(*) FROM "
+                                   "skyrim.form) || '/' || (SELECT count(*) FROM skyrim.removed)";
+        const std::string before = db.One(counts);
+        CorpusPruneOptions po;
+        po.conninfo = db.conninfo;
+        const CorpusPruneResult dry = CorpusPgPruneOrphans(po);
+        CHECK(dry.exitCode == 0 && dry.plugins == 3 && dry.contents == 4 && db.One(counts) == before);  // a dry run changes nothing
+        po.apply = true;
+        po.reason = "test prune";
+        const CorpusPruneResult pr = CorpusPgPruneOrphans(po);
+        CHECK(pr.exitCode == 0 && pr.plugins == 3 && pr.contents == 4 && pr.texts == 3);  // "Only Orphan Text", "Second Sword", "Gone Text"
+        if (pr.exitCode) fprintf(stderr, "prune: %s\n", pr.error.c_str());
+        // The shared text and its embedding stay (the held plugin uses it); the orphan-only texts and their embeddings go.
+        CHECK(db.N("SELECT count(*) FROM skyrim.text t JOIN skyrim.text_embedding e USING (text_id) WHERE t.body = 'Shared Name'") == 1);
+        CHECK(db.N("SELECT count(*) FROM skyrim.text WHERE body IN ('Only Orphan Text', 'Second Sword', 'Gone Text')") == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.text_embedding e WHERE NOT EXISTS (SELECT 1 FROM skyrim.text t WHERE t.text_id = e.text_id)") == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.text_embedding") == db.N("SELECT count(*) FROM skyrim.text"));
+        CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(lr.pluginId)) == 1 &&
+              db.N("SELECT count(*) FROM skyrim.plugin WHERE plugin_id IN (" + std::to_string(orr.pluginId) + ")") == 0 &&
+              db.N("SELECT count(*) FROM skyrim.t_weap WHERE plugin_id = " + std::to_string(orr.pluginId)) == 0 &&
+              db.N("SELECT count(*) FROM skyrim.text_use WHERE plugin_id = " + std::to_string(orr.pluginId)) == 0);
+        CHECK(db.N("SELECT count(*) FROM skyrim.string_entry") == 0 && db.N("SELECT count(*) FROM skyrim.string_table") == 0);
+        CHECK(db.One("SELECT string_agg(kind || ':' || coalesce(what, '-') || ':' || reason, ', ' ORDER BY removed_id) FROM skyrim.removed") ==
+              "plugin:plugin Loc2.esp:test prune, strings:-:test prune, plugin:plugin Gone.esp; files Gone.esp (arch_out 902):test prune, "
+              "plugin:plugin Orph.esp:test prune");
+        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE sha256 IS NOT NULL AND rows_removed > 0") == 4);
+        // Gone.esp's archive from nas-corpus's log; the others had none.
+        CHECK(db.One("SELECT source_archive || '|' || source_mod_id || '|' || source_file_id || '|' || source_version || '|' || source_reason || '|' || "
+                     "(source_deleted_at = '2026-12-12 10:00:00+00') FROM skyrim.removed WHERE what LIKE 'plugin Gone.esp%'") ==
+              "mods/ModV.7z|77|88|1.0|test removal|true");
+        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE source_reason IS NULL") == 3);
+        const std::string after = db.One(counts);
+        CHECK(CorpusPgPruneOrphans(po).contents == 0 && db.One(counts) == after);  // again: nothing left, nothing changed
+        CHECK(Status(db).Find("orphans")->Find("plugins")->AsInt() == 0 && Declare(db, patterns, {"path", "form"}, false, 0, 2, 2).exitCode == 0);
     }
 
     tfs::remove_all(dir, ec);

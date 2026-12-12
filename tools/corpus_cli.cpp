@@ -71,9 +71,10 @@ int CorpusUsage() {
             "  skqe corpus who <Owner:ID> --db <db> [--type T,..] [--with-reference] [--json|--csv] [--out file]\n"
             "  skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]\n"
             "  skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads N] [--kinds dds,nif,..] < list.tsv\n"
-            "  skqe corpus pg-schema [--db <conninfo>]\n"
-            "  skqe corpus status [--db <conninfo>] [--json]\n"
+            "  skqe corpus pg-schema [--db <conninfo>] [--set-data-versions] [--lock-timeout <seconds>]\n"
+            "  skqe corpus status [--db <conninfo>] [--json] [--preflight]\n"
             "  skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact-counts] [--db <conninfo>]\n"
+            "  skqe corpus prune-orphans [--apply] [--reason <text>] [--db <conninfo>]\n"
             "  skqe help corpus      (full explanation)\n");
     return 2;
 }
@@ -85,7 +86,9 @@ int CorpusCommand(int argc, wchar_t** argv) {
     const std::string sub = U8(argv[2]);
     std::wstring in, out, db, reference, outPath, patterns;
     std::string target, types, kinds, format = "text", release, tableList;
-    bool exactCounts = false;
+    bool exactCounts = false, preflight = false, setDataVersions = false, apply = false;
+    std::string reason;
+    int lockTimeoutS = 5;
     std::string shareRoot = "/volume1/Games";
     bool hasArchOut = false;
     int64_t archOut = 0;
@@ -112,6 +115,16 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--release") { if (!wnext(&tmp)) return CorpusUsage(); release = U8(tmp); }
         else if (a == "--tables") { if (!wnext(&tmp)) return CorpusUsage(); tableList = U8(tmp); }
         else if (a == "--exact-counts") exactCounts = true;
+        else if (a == "--preflight") preflight = true;
+        else if (a == "--set-data-versions") setDataVersions = true;
+        else if (a == "--apply") apply = true;
+        else if (a == "--dry-run") apply = false;
+        else if (a == "--reason") { if (!wnext(&tmp)) return CorpusUsage(); reason = U8(tmp); }
+        else if (a == "--lock-timeout") {
+            if (!wnext(&tmp)) return CorpusUsage();
+            lockTimeoutS = skqe::platform::WToI(tmp.c_str());
+            if (lockTimeoutS < 0) return CorpusUsage();
+        }
         else if (a == "--arch-out") {
             if (!wnext(&tmp)) return CorpusUsage();
             const std::string v = U8(tmp);
@@ -176,12 +189,35 @@ int CorpusCommand(int argc, wchar_t** argv) {
         if (!r.error.empty()) fprintf(stderr, "corpus add-files: %s\n", r.error.c_str());
         return r.exitCode;
     }
-    if (sub == "status" || sub == "declare-current") {
+    if (sub == "status" || sub == "declare-current" || sub == "prune-orphans") {
         if (!target.empty()) return CorpusUsage();
         std::string conninfo, err;
         if (!CorpusPgConninfo(U8(db), &conninfo, &err)) {
             fprintf(stderr, "corpus %s: %s\n", sub.c_str(), err.c_str());
             return 1;
+        }
+        if (sub == "prune-orphans") {
+            CorpusPruneOptions po;
+            po.conninfo = conninfo;
+            po.apply = apply;
+            po.reason = reason;
+            const CorpusPruneResult r = CorpusPgPruneOrphans(po);
+            if (r.exitCode) {
+                fprintf(stderr, "corpus prune-orphans: %s\n", r.error.c_str());
+                return r.exitCode;
+            }
+            printf("%s\n", r.message.c_str());
+            return 0;
+        }
+        if (sub == "status" && preflight) {
+            const CorpusStatusResult r = CorpusPgPreflight(conninfo);
+            if (!r.error.empty()) {
+                fprintf(stderr, "corpus status --preflight: %s\n", r.error.c_str());
+                return 1;
+            }
+            platform::SetBinaryStdout();
+            fwrite(r.text.data(), 1, r.text.size(), stdout);
+            return r.exitCode;
         }
         if (sub == "status") {
             const CorpusStatusResult r = CorpusPgStatus(conninfo);
@@ -225,7 +261,10 @@ int CorpusCommand(int argc, wchar_t** argv) {
             return 1;
         }
         if (sub == "pg-schema") {
-            const CorpusPgSchemaResult r = CorpusPgSchema(conninfo, patterns);
+            CorpusPgSchemaOptions so;
+            so.setDataVersions = setDataVersions;
+            so.lockTimeoutMs = lockTimeoutS * 1000;
+            const CorpusPgSchemaResult r = CorpusPgSchema(conninfo, patterns, so);
             if (r.exitCode) {
                 fprintf(stderr, "corpus pg-schema: %s\n", r.error.c_str());
                 return r.exitCode;
@@ -410,7 +449,7 @@ skqe corpus who <Owner:ID> --db <db> [--type T,..] [--json|--csv]
 
 PostgreSQL (the NAS corpus database, schema skyrim; builds with SKQE_PG only):
 
-skqe corpus pg-schema [--db <conninfo>]
+skqe corpus pg-schema [--db <conninfo>] [--set-data-versions] [--lock-timeout <seconds>]
   Creates schema skyrim from the schema.sql built into skqe
   (corpus_pg_schema.sql), or upgrades it in place, or says it is up to date;
   then creates skqe's per-type tables (t_<type>..., from the catalog: about
@@ -425,18 +464,33 @@ skqe corpus pg-schema [--db <conninfo>]
   new version keeps are carried over as current) and the table_status lines
   of the tables they feed go from 'current' to 'upgrading'; a table without
   a table_status line gets one ('unknown'). It never marks a table current.
+  A version only moves forward: a lower one, or a plugin decoder of another
+  catalog (a development build, --patterns, SKQE_DATA), is refused and
+  nothing is recorded, unless --set-data-versions. A row marked stale stays
+  stale until a writer rewrites it.
+  --lock-timeout (default 5 s, 0 = wait): no statement waits longer for a
+  lock; then the step rolls back whole, the sessions holding locks in schema
+  skyrim are named, and pg-schema exits 1 (run it again when they are gone).
   Safe to stop and run again. The 5 -> 6 upgrade holds locks on
   skyrim.plugin and skyrim.content while it reads text_use once (corpus add
   waits): stop the workers and the watcher first. The canonical procedure:
   shared-skyrim-assets\docs\corpus-pg\SCHEMA_UPGRADE.md.
 
-skqe corpus status [--db <conninfo>] [--json]
+skqe corpus status [--db <conninfo>] [--json] [--preflight]
   Read only (SCHEMA_UPGRADE.md steps 8 and 10): the versions
   (skyrim.db_version), how many plugins and extraction rows (per extractor)
   are not current, and per table its table_status state and stale feeders
   (the plugins with is_current false for the plugin tables, the extraction
   rows with is_current false of the extractors that write an asset table).
+  Orphans: plugins / contents no file of the corpus holds any more (no
+  file_content row, not in a BSA that has one, not a string file a held
+  plugin reads): no run can read them again; prune-orphans removes them.
   --json: one object with every table.
+  --preflight: before an upgrade (exit 1 when something must be dealt with
+  first): the core version, objects of the next upgrade already there,
+  skyrim.docs's definition and owner, the extractor versions the extraction
+  rows name, transactions open for more than a minute, sessions holding
+  locks in schema skyrim, the database's size.
 
 skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact-counts] [--db <conninfo>]
   SCHEMA_UPGRADE.md step 11. Refuses (exit 1, nothing changed) unless this
@@ -446,7 +500,23 @@ skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact
   verified_release, verified_at, row_count and state 'current'. row_count is
   the planner's estimate (pg_class.reltuples; run VACUUM ANALYZE first for a
   fresh one) unless --exact-counts (count(*) of every table: slow on the
-  record tables).
+  record tables). It also refuses while there are orphans (run
+  prune-orphans first). Tables with no feeders (dictionaries, bookkeeping)
+  are declared for their structure only.
+
+skqe corpus prune-orphans [--apply] [--reason <text>] [--db <conninfo>]
+  Without --apply (the default; --dry-run says so too) it only counts the
+  orphans: plugins and contents no file of the corpus holds any more (their
+  public.arch_out rows are gone). With --apply it removes each, one
+  transaction per content under the writers' locks, checked again first:
+  its plugins and every row they have (form, form_ref, asset_ref, text_use,
+  stat_mnam, vmad_scripts, the per-type tables, masters, problems, string
+  links), its extraction rows, asset facts, BSA listing, string file rows,
+  and the texts nothing else refers to (their text_embedding rows go with
+  them; a text another plugin or string file uses stays). Each removal is
+  logged in skyrim.removed (sha256, kind, plugin names / paths it had in
+  BSAs, rows and texts removed, --reason, removed_at). Stop the writers
+  first (SCHEMA_UPGRADE.md step 10).
 
 skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads N] [--kinds dds,nif,..] < list.tsv
   Stores the non-plugin files of the corpus, many per call. stdin: one line

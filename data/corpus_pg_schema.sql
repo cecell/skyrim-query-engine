@@ -93,6 +93,31 @@ CREATE TABLE skyrim.table_status (
     state             text CHECK (state IN ('current', 'upgrading', 'unknown'))
 );
 
+-- What was removed and why (user, 2026-12-12: "Orphaned rows should be removed", with a record of the reason): one row
+-- per content `skqe corpus prune-orphans --apply` removed (a content no file of the corpus holds any more, with its plugins
+-- and every row they had), written in the transaction that removes it. what: its plugin names and the paths it had inside
+-- BSAs (its own public.arch_out paths were gone before it was found). source_*: from nas-corpus's log of deleted archives
+-- when it has one (else NULL).
+CREATE TABLE IF NOT EXISTS skyrim.removed (
+    removed_id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    content_id    bigint NOT NULL,                  -- the id it had (no content row any more)
+    sha256        bytea NOT NULL,
+    kind          text NOT NULL,
+    size_bytes    bigint,
+    what          text,
+    rows_removed  bigint NOT NULL,
+    texts_removed integer NOT NULL,
+    removed_at    timestamptz NOT NULL DEFAULT now(),
+    reason        text NOT NULL,
+    source_archive text,                            -- public.archive_deleted (matched through file_content_gone.arch_id):
+    source_mod_id integer,                          --   path / file_name, mod_id, file_id, version, deleted_at, reason
+    source_file_id bigint,
+    source_version text,
+    source_deleted_at timestamptz,
+    source_reason text
+);
+CREATE INDEX IF NOT EXISTS removed_sha256 ON skyrim.removed (sha256);
+
 -- Task -> doc index (made by hand first, component 'docs' version 1; here so a fresh schema has it, the same definition).
 CREATE TABLE IF NOT EXISTS skyrim.docs (
     task        text PRIMARY KEY,
@@ -157,12 +182,37 @@ CREATE TABLE skyrim.file_content (
     hashed_at   timestamptz NOT NULL DEFAULT now(),
     size_bytes  bigint NOT NULL,                  -- the size hashed; differs from arch_out.size if the file changed
     mtime       timestamptz,                      -- arch_out.mtime when hashed (a later change means re-hash)
-    crc         integer                           -- arch_out.crc when hashed: nas-corpus keeps an arch_out id when an
+    crc         integer,                          -- arch_out.crc when hashed: nas-corpus keeps an arch_out id when an
                                                   -- archive is replaced under its name, so a changed crc or size
                                                   -- means the bytes changed (corpus add hashes and links it again)
+    arch_id     bigint                            -- arch_out.fk_arch when linked (public.archives.id): kept so a link that
+                                                  -- goes (file_content_gone) still names its archive (public.archive_deleted)
 );
 CREATE INDEX ON skyrim.file_content (content_id);
 CREATE INDEX ON skyrim.file_content (data_path_id);
+
+-- Links that went: a file_content row deleted (its public.arch_out row removed by nas-corpus: the cascade) or moved to
+-- other bytes, logged by a trigger, so `prune-orphans` can say which files a removed content had and match its archive in
+-- nas-corpus's log of deleted archives (public.archive_deleted, by arch_id).
+CREATE TABLE IF NOT EXISTS skyrim.file_content_gone (
+    arch_out_id  bigint NOT NULL,
+    content_id   bigint NOT NULL,
+    arch_id      bigint,
+    data_path_id bigint,
+    option       text,
+    gone_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS file_content_gone_content ON skyrim.file_content_gone (content_id);
+CREATE OR REPLACE FUNCTION skyrim.file_content_gone_log() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = skyrim, pg_temp AS $f$
+BEGIN
+  IF TG_OP = 'DELETE' OR OLD.content_id IS DISTINCT FROM NEW.content_id THEN
+    INSERT INTO skyrim.file_content_gone (arch_out_id, content_id, arch_id, data_path_id, option)
+    VALUES (OLD.arch_out_id, OLD.content_id, OLD.arch_id, OLD.data_path_id, OLD.option);
+  END IF;
+  RETURN NULL;
+END $f$;
+CREATE OR REPLACE TRIGGER file_content_gone_log AFTER DELETE OR UPDATE OF content_id ON skyrim.file_content
+    FOR EACH ROW EXECUTE FUNCTION skyrim.file_content_gone_log();
 
 -- A BSA or BA2 (a content of kind 'bsa' / 'ba2') and its own facts.
 CREATE TABLE skyrim.bsa (

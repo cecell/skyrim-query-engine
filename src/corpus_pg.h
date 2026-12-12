@@ -28,6 +28,7 @@ struct CorpusAddOptions {
     std::wstring patterns;                      // the catalog; empty = data files (src/data_files.h)
     std::string skqeBuild;                      // skqe's version + commit: information only (extractor description, JSON)
     int decoderVersionForTest = 0;              // TEST ONLY: > 0 replaces kCorpusDecoderVersion
+    int stringsVersionForTest = 0;              // TEST ONLY: > 0 replaces kCorpusStringsVersion
     size_t spillBytesForTest = 0;               // TEST ONLY: > 0 replaces the 32 MB a table's rows spill to a file past
     // TEST ONLY: called on the connection's thread once the content's advisory lock is held, before anything is
     // checked or decoded (two parallel adds of one file).
@@ -55,8 +56,15 @@ struct CorpusPgSchemaResult {
 };
 
 struct CorpusPgSchemaOptions {
+    // Record this build's data versions even when one goes backwards (a lower N, a decoder of another catalog), which marks
+    // the rows of the recorded version stale (--set-data-versions). Without it such a run records nothing and fails.
+    bool setDataVersions = false;
+    // How long a statement may wait for a lock (lock_timeout) before the step is rolled back and the sessions holding locks
+    // in schema skyrim are named. 0 = wait for ever.
+    int lockTimeoutMs = 5000;
     int decoderVersionForTest = 0;  // TEST ONLY: > 0 records this plugin decoder version instead of kCorpusDecoderVersion
     int assetVersionForTest = 0;    // TEST ONLY: > 0 records this asset extractor version instead of kAssetDecoderVersion
+    int stringsVersionForTest = 0;  // TEST ONLY: > 0 records this string reader version instead of kCorpusStringsVersion
 };
 
 // Creates schema skyrim from the built-in schema.sql, or checks / upgrades an existing one (refusing a newer one).
@@ -77,9 +85,18 @@ struct CorpusStatusResult {
     std::string error;
     std::string text;   // for a terminal
     std::string json;   // one JSON object
-    int64_t staleTotal = 0;  // stale feeders over every table (plugins + extraction rows, each counted once)
+    int64_t staleTotal = 0;   // stale feeders over every table (plugins + extraction rows, each counted once)
+    // Orphans: plugins / contents no file of the corpus holds any more (their public.arch_out rows are gone): no run can
+    // read them again; skqe corpus prune-orphans removes them.
+    int64_t orphanPlugins = 0, orphanContents = 0;
 };
 CorpusStatusResult CorpusPgStatus(const std::string& conninfo);
+
+// skqe corpus status --preflight: read only, before an upgrade (SCHEMA_UPGRADE.md steps 4-7): the core version and which
+// of the objects the next upgrade creates are there already (made by hand?), the owner of skyrim.docs against this role,
+// the extractor versions the extraction rows name (and whether only the expected ones), long-open transactions and
+// sessions holding locks in schema skyrim, the database's size. exitCode 1 when something must be dealt with first.
+CorpusStatusResult CorpusPgPreflight(const std::string& conninfo);
 
 // skqe corpus declare-current: SCHEMA_UPGRADE.md step 11. For the tables given (all of schema skyrim when none):
 // refuses (exit 1, nothing changed) unless this build's data versions are the database's and every table's feeders
@@ -92,7 +109,7 @@ struct CorpusDeclareOptions {
     std::vector<std::string> tables;  // empty = every table
     bool exactCounts = false;         // count(*) every table (slow on the big ones) instead of pg_class.reltuples
     std::wstring patterns;            // the catalog (the decoder version's hash); empty = data files
-    int decoderVersionForTest = 0, assetVersionForTest = 0;
+    int decoderVersionForTest = 0, assetVersionForTest = 0, stringsVersionForTest = 0;
 };
 struct CorpusDeclareResult {
     int exitCode = 0;
@@ -101,6 +118,26 @@ struct CorpusDeclareResult {
     int64_t declared = 0;
 };
 CorpusDeclareResult CorpusPgDeclareCurrent(const CorpusDeclareOptions& opt);
+
+// skqe corpus prune-orphans: removes the plugins and contents no file of the corpus holds any more (no file_content row,
+// not in a BSA that has one, not a string file a held plugin reads), with every row that depends on them: the plugin
+// tables (form, form_ref, asset_ref, text_use, stat_mnam, vmad_scripts, t_..., plugin_master, plugin_problem,
+// plugin_strings), extraction rows, asset facts, BSA listings, string files (string_table, string_entry), and the texts
+// that nothing refers to any more (their text_embedding rows go with them, by its foreign key; no other text is
+// touched). One transaction per content, under the writers' locks, re-checking that it is still an orphan; each removal is
+// logged in skyrim.removed in that transaction. Without `apply` it only counts (a dry run, nothing written).
+struct CorpusPruneOptions {
+    std::string conninfo;
+    bool apply = false;      // --apply: remove (default: count only)
+    std::string reason;      // skyrim.removed.reason ('' = "orphan: its files are gone from public.arch_out")
+};
+struct CorpusPruneResult {
+    int exitCode = 0;
+    std::string error;
+    std::string message;
+    int64_t plugins = 0, contents = 0, texts = 0, rows = 0, skipped = 0;  // removed (or, dry run, found); skipped = held again meanwhile
+};
+CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt);
 
 // Runs SQL on a connection of its own (for tests and tools): every row of the last statement's result as text
 // (NULL as "\N") in *rows when given. Several statements are allowed when no rows are wanted.

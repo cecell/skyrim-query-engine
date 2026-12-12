@@ -225,6 +225,8 @@ private:
         PGresult* raw = r.get();
         const ExecStatusType st = raw ? PQresultStatus(raw) : PGRES_FATAL_ERROR;
         if (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK) return true;
+        const char* code = raw ? PQresultErrorField(raw, PG_DIAG_SQLSTATE) : nullptr;
+        state_ = code ? code : "";
         std::string m = raw ? PQresultErrorMessage(raw) : Message();
         while (!m.empty() && (m.back() == '\n' || m.back() == ' ')) m.pop_back();
         std::string shown = sql.size() > 200 ? sql.substr(0, 200) + "..." : sql;
@@ -232,6 +234,11 @@ private:
         return false;
     }
     PGconn* c_ = nullptr;
+    std::string state_;
+
+public:
+    // The SQLSTATE of the last statement that failed ('' when none came).
+    const std::string& LastState() const { return state_; }
 };
 
 // ---------------------------------------------------------------- text
@@ -877,6 +884,45 @@ CREATE TABLE IF NOT EXISTS skyrim.table_status (
     row_count         bigint,
     state             text CHECK (state IN ('current', 'upgrading', 'unknown'))
 );
+CREATE TABLE IF NOT EXISTS skyrim.removed (
+    removed_id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    content_id    bigint NOT NULL,
+    sha256        bytea NOT NULL,
+    kind          text NOT NULL,
+    size_bytes    bigint,
+    what          text,
+    rows_removed  bigint NOT NULL,
+    texts_removed integer NOT NULL,
+    removed_at    timestamptz NOT NULL DEFAULT now(),
+    reason        text NOT NULL,
+    source_archive text,
+    source_mod_id integer,
+    source_file_id bigint,
+    source_version text,
+    source_deleted_at timestamptz,
+    source_reason text
+);
+ALTER TABLE skyrim.file_content ADD COLUMN IF NOT EXISTS arch_id bigint;
+CREATE TABLE IF NOT EXISTS skyrim.file_content_gone (
+    arch_out_id  bigint NOT NULL,
+    content_id   bigint NOT NULL,
+    arch_id      bigint,
+    data_path_id bigint,
+    option       text,
+    gone_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS file_content_gone_content ON skyrim.file_content_gone (content_id);
+CREATE OR REPLACE FUNCTION skyrim.file_content_gone_log() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = skyrim, pg_temp AS $f$
+BEGIN
+  IF TG_OP = 'DELETE' OR OLD.content_id IS DISTINCT FROM NEW.content_id THEN
+    INSERT INTO skyrim.file_content_gone (arch_out_id, content_id, arch_id, data_path_id, option)
+    VALUES (OLD.arch_out_id, OLD.content_id, OLD.arch_id, OLD.data_path_id, OLD.option);
+  END IF;
+  RETURN NULL;
+END $f$;
+CREATE OR REPLACE TRIGGER file_content_gone_log AFTER DELETE OR UPDATE OF content_id ON skyrim.file_content
+    FOR EACH ROW EXECUTE FUNCTION skyrim.file_content_gone_log();
+CREATE INDEX IF NOT EXISTS removed_sha256 ON skyrim.removed (sha256);
 CREATE TABLE IF NOT EXISTS skyrim.docs (
     task        text PRIMARY KEY,
     path        text NOT NULL,
@@ -1021,10 +1067,18 @@ bool PgSchemaData(Pg& db, const std::wstring& patterns, const CorpusPgSchemaOpti
     DataVersions versions;
     int64_t lines = 0;
     if (!PgSchemaRec(db, patterns, &recMessage, error) ||
-        !BuildDataVersions(patterns, options.decoderVersionForTest, options.assetVersionForTest, &versions, error) ||
-        !RegisterVersions(db, versions, &verMessage, error) || !FillTableStatus(db, &lines, error))
+        !BuildDataVersions(patterns, options.decoderVersionForTest, options.assetVersionForTest, options.stringsVersionForTest, &versions,
+                           error) ||
+        !RegisterVersions(db, versions, options.setDataVersions, &verMessage, error) || !FillTableStatus(db, &lines, error))
         return false;
     *message = recMessage + "\n" + verMessage;
+    // file_content.arch_id (core 8) for links made before it: the archive of each link, so a link that goes later still
+    // names it. One statement of its own (no other lock held); after the first run only links nas-corpus cannot place.
+    PgResult r;
+    if (!db.Query("UPDATE skyrim.file_content fc SET arch_id = o.fk_arch FROM public.arch_out o WHERE o.id = fc.arch_out_id AND fc.arch_id IS NULL",
+                  {}, &r, error))
+        return false;
+    if (r.Affected()) *message += "\n" + std::to_string(r.Affected()) + " file_content rows got their archive (arch_id)";
     if (lines) *message += "\n" + std::to_string(lines) + " table_status lines added (state 'unknown')";
     return true;
 }
@@ -1043,6 +1097,30 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
     Pg db;
     std::string error;
     if (!db.Connect(conninfo, &error)) return fail(error);
+    // No statement waits long for a lock (a long reader of skyrim.plugin would otherwise queue every other query behind an
+    // ALTER): past lock_timeout the step rolls back whole and the sessions holding locks in schema skyrim are named.
+    if (options.lockTimeoutMs > 0 && !db.Exec("SET lock_timeout = " + std::to_string(options.lockTimeoutMs), &error)) return fail(error);
+    auto failLocked = [&](const std::string& e) {
+        if (db.LastState() != "55P03") return fail(e);
+        std::string holders;
+        std::vector<std::vector<std::string>> rows;
+        std::string qerr;
+        if (CorpusPgQuery(conninfo,
+                          "SELECT a.pid::text, coalesce(a.usename, ''), coalesce(a.application_name, ''), coalesce(a.state, ''), "
+                          "coalesce(a.xact_start::text, '-'), string_agg(DISTINCT c.relname || ' ' || l.mode, ', '), "
+                          "left(regexp_replace(coalesce(a.query, ''), '\s+', ' ', 'g'), 120) FROM pg_locks l JOIN pg_class c ON c.oid = "
+                          "l.relation JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'skyrim' JOIN pg_stat_activity a ON a.pid = "
+                          "l.pid WHERE l.granted AND l.pid <> pg_backend_pid() GROUP BY 1, 2, 3, 4, 5, 7 "
+                          "ORDER BY 5 LIMIT 20",
+                          &rows, &qerr))
+            for (const auto& h : rows)
+                holders += "\n  pid " + h[0] + " (" + h[1] + (h[2].empty() ? "" : ", " + h[2]) + ", " + h[3] + ", transaction since " + h[4] +
+                           ") holds " + h[5] + (h[6].empty() ? "" : ": " + h[6]);
+        return fail("a lock in schema skyrim was not granted within " + std::to_string(options.lockTimeoutMs) +
+                    " ms (lock_timeout); nothing of the step that waited was kept: " + e +
+                    (holders.empty() ? std::string("\n(the session holding it is gone now)") : "\nheld by:" + holders) +
+                    "\nEnd those transactions (pg_stat_activity, pg_terminate_backend) or wait for them, then run pg-schema again.");
+    };
     PgResult r;
     if (!db.Query("SELECT to_regclass('skyrim.schema_version') IS NOT NULL", {}, &r, &error)) return fail(error);
     if (r.Text(0, 0) == "t") {
@@ -1050,7 +1128,7 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
         const int have = r.Rows() ? static_cast<int>(r.Int(0, 0)) : 0;
         std::string recMessage;
         if (have == version) {
-            if (!PgSchemaData(db, patterns, options, &recMessage, &error)) return fail(error);
+            if (!PgSchemaData(db, patterns, options, &recMessage, &error)) return failLocked(error);
             res.message = "schema skyrim is up to date (core version " + std::to_string(have) + ")\n" + recMessage;
             return res;
         }
@@ -1069,10 +1147,10 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
             if (!db.Exec(up, &error)) {
                 std::string ignored;
                 db.Exec("ROLLBACK", &ignored);
-                return fail(error);
+                return failLocked(error);
             }
         }
-        if (!PgSchemaData(db, patterns, options, &recMessage, &error)) return fail(error);
+        if (!PgSchemaData(db, patterns, options, &recMessage, &error)) return failLocked(error);
         res.message = "upgraded schema skyrim from core version " + std::to_string(have) + " to " + std::to_string(version) + "\n" +
                       recMessage;
         if (have <= 5)
@@ -1184,7 +1262,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     std::string patternsText;
     const std::string extractorVersion = CorpusExtractorVersion(opt.patterns, opt.decoderVersionForTest, &patternsText, &error);
     if (extractorVersion.empty()) return fail(error);
-    const std::string stringsVersion = "strings " + std::to_string(kCorpusStringsVersion);
+    const std::string stringsVersion = "strings " + std::to_string(opt.stringsVersionForTest > 0 ? opt.stringsVersionForTest : kCorpusStringsVersion);
 
     if (!db.Connect(opt.conninfo, &error)) return fail(error);
     PgResult r;
@@ -1211,6 +1289,21 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
             return fail("the database's current plugin decoder is " + dbDecoder + " and string file reader " + dbStrings + ", this skqe's are " +
                         extractorVersion + " and " + stringsVersion + " (skqe corpus pg-schema with this build records them)");
     }
+    // Inside each write transaction: the database still calls this build's version current. FOR SHARE holds it so until
+    // the commit: a pg-schema recording another version waits for this transaction (and a run started before it stops at
+    // its next transaction), so no row of an old version is committed as current.
+    auto stillCurrent = [&](const char* component, const std::string& version) -> bool {
+        PgResult q;
+        if (!db.Query("SELECT 1 FROM skyrim.data_version WHERE component = $1 AND version = $2 FOR SHARE", {component, version}, &q, &error))
+            return false;
+        if (q.Rows() == 0) {
+            error = std::string("the database's current ") + (std::string(component) == "decoder" ? "plugin decoder" : "string file reader") +
+                    " is no longer " + version + " (pg-schema recorded another while this add ran): nothing of it stored; add it again "
+                    "with the build of the recorded version";
+            return false;
+        }
+        return true;
+    };
     auto newRun = [&]() -> bool {
         if (runId) return true;
         PgResult rr;
@@ -1270,13 +1363,14 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     auto fileContent = [&](int64_t archOut, int64_t contentId, int64_t dataPath, const std::string& option, int64_t bytes,
                            const Param& mtime, uint32_t fileCrc, std::string* what) -> bool {
         PgResult q;
-        if (!db.Query("INSERT INTO skyrim.file_content AS fc (arch_out_id, content_id, data_path_id, option, size_bytes, mtime, crc) "
-                      "VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (arch_out_id) DO UPDATE SET content_id = EXCLUDED.content_id, "
+        if (!db.Query("INSERT INTO skyrim.file_content AS fc (arch_out_id, content_id, data_path_id, option, size_bytes, mtime, crc, arch_id) "
+                      "VALUES ($1, $2, $3, $4, $5, $6, $7, (SELECT fk_arch FROM public.arch_out WHERE id = $1)) ON CONFLICT (arch_out_id) DO "
+                      "UPDATE SET content_id = EXCLUDED.content_id, "
                       "data_path_id = EXCLUDED.data_path_id, option = EXCLUDED.option, size_bytes = EXCLUDED.size_bytes, "
-                      "mtime = EXCLUDED.mtime, crc = EXCLUDED.crc, hashed_at = now() "
-                      "WHERE (fc.content_id, fc.data_path_id, fc.option, fc.size_bytes, fc.mtime, fc.crc) IS DISTINCT FROM "
-                      "(EXCLUDED.content_id, EXCLUDED.data_path_id, EXCLUDED.option, EXCLUDED.size_bytes, EXCLUDED.mtime, EXCLUDED.crc) "
-                      "RETURNING (xmax = 0)",
+                      "mtime = EXCLUDED.mtime, crc = EXCLUDED.crc, arch_id = EXCLUDED.arch_id, hashed_at = now() "
+                      "WHERE (fc.content_id, fc.data_path_id, fc.option, fc.size_bytes, fc.mtime, fc.crc, fc.arch_id) IS DISTINCT FROM "
+                      "(EXCLUDED.content_id, EXCLUDED.data_path_id, EXCLUDED.option, EXCLUDED.size_bytes, EXCLUDED.mtime, EXCLUDED.crc, "
+                      "EXCLUDED.arch_id) RETURNING (xmax = 0)",
                       {Param::Int(archOut), Param::Int(contentId), Param::Int(dataPath), option.empty() ? Param::Null() : Param(option),
                        Param::Int(bytes), mtime, Param::Int(static_cast<int32_t>(fileCrc))},
                       &q, &error))
@@ -1534,7 +1628,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                     if (!newRun() || !db.Exec("BEGIN", &error)) return fail(error);
                     inTx = true;
                     PgResult e;
-                    if (!LockContent(db, sid, &error) ||
+                    if (!stillCurrent("strings", stringsVersion) || !LockContent(db, sid, &error) ||
                         !db.Query("SELECT e.id, e.text_id, t.body, t.language FROM skyrim.string_entry e JOIN skyrim.text t "
                                   "USING (text_id) WHERE e.content_id = $1 ORDER BY e.id",
                                   {Param::Int(sid)}, &e, &error))
@@ -1589,7 +1683,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                 }
                 if (!newRun() || !db.Exec("BEGIN", &error)) return fail(error);
                 inTx = true;
-                if (!LockContent(db, sid, &error) ||
+                if (!stillCurrent("strings", stringsVersion) || !LockContent(db, sid, &error) ||
                     !db.Query(haveEntries, {Param::Int(sid), Param::Int(stringsExtractor)}, &q, &error))
                     return fail(error);
                 if (q.Rows() == 0) {
@@ -1612,7 +1706,12 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                     if (!f.conflicts.empty())
                         message += (message.empty() ? "" : "; ") + std::to_string(f.conflicts.size()) +
                                    " IDs with two different texts (left out)";
+                    // Read again (a new string reader version, or marked stale): its entries and the extraction rows of other
+                    // versions are replaced, so string_entry holds one version's rows.
                     if (!db.Query("DELETE FROM skyrim.string_entry WHERE content_id = $1", {Param::Int(sid)}, nullptr, &error) ||
+                        !db.Query("DELETE FROM skyrim.extraction x USING skyrim.extractor e WHERE x.content_id = $1 AND e.extractor_id = "
+                                  "x.extractor_id AND e.name = $2 AND x.extractor_id <> $3",
+                                  {Param::Int(sid), kStringsExtractor, Param::Int(stringsExtractor)}, nullptr, &error) ||
                         (e.rows() && !db.Copy("COPY skyrim.string_entry (content_id, id, text_id) FROM STDIN", e.data(), &error)) ||
                         !db.Query("INSERT INTO skyrim.extraction (content_id, extractor_id, run_id, status, message, is_current) VALUES "
                                   "($1, $2, $3, $4, $5, true) ON CONFLICT (content_id, extractor_id) DO UPDATE SET run_id = EXCLUDED.run_id, "
@@ -1768,7 +1867,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
         }
         if (!newRun() || !db.Exec("BEGIN", &error)) return false;
         inTx = true;
-        if (!LockContent(db, contentId, &error) || !check()) return false;
+        if (!LockContent(db, contentId, &error) || !check() || !stillCurrent("decoder", extractorVersion)) return false;
         if (!current || havePlugin != res.pluginId) {
             error = "the plugin was decoded again meanwhile; add it again";
             return false;
@@ -1810,7 +1909,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     inTx = true;
     if (!LockContent(db, contentId, &error)) return fail(error);
     if (opt.afterLockForTest) opt.afterLockForTest();
-    if (!check()) return fail(error);
+    if (!check() || !stillCurrent("decoder", extractorVersion)) return fail(error);
     if (current) {  // another call did it while this one waited for the lock
         if (!db.Exec("COMMIT", &error)) return fail(error);
         inTx = false;

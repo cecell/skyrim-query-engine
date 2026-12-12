@@ -240,6 +240,7 @@ inline void Run(const std::wstring& patterns) {
     auto reg = [&](int decoder) {
         CorpusPgSchemaOptions so;
         so.decoderVersionForTest = decoder;
+        so.setDataVersions = true;  // (back to the first version too)
         const CorpusPgSchemaResult r = CorpusPgSchema(db.conninfo, patterns, so);
         CHECK(r.exitCode == 0);
         if (r.exitCode) fprintf(stderr, "pg-schema: %s\n", r.error.c_str());
@@ -545,13 +546,13 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 C
         CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.plugin SET rec_tables = NULL WHERE plugin_id = " + std::to_string(bumped.pluginId),
                             nullptr, &err));
         reg(0);
-        // Back at the first version: the plugins still at it are current again, the one decoded by the other is not.
-        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE NOT is_current") == 1 &&
-              db.N("SELECT count(*) FROM skyrim.plugin WHERE NOT is_current AND plugin_id = " + std::to_string(bumped.pluginId)) == 1);
+        // Back at the first version: nothing becomes current again by itself (only a writer makes a row current): the
+        // plugins left at it are decoded again too.
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE is_current") == 0);
         const CorpusAddResult back = addV(f, 0);
         CHECK(back.exitCode == 0 && back.decoded);
         CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + std::to_string(back.pluginId)) == v1);
-        CHECK(!addV(f, 0).decoded && !addV(loose / "other" / "Renamed.esp", 0).decoded);
+        CHECK(!addV(f, 0).decoded && addV(loose / "other" / "Renamed.esp", 0).decoded && !addV(loose / "other" / "Renamed.esp", 0).decoded);
         CHECK(orphans() == 0 && db.N("SELECT count(*) FROM skyrim.t_weap WHERE plugin_id = " + std::to_string(bumped.pluginId)) == 0);
     }
 

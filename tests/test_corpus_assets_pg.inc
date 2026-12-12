@@ -165,6 +165,7 @@ struct Out {
 inline void UseVersion(const Db& db, int version) {
     CorpusPgSchemaOptions so;
     so.assetVersionForTest = version;
+    so.setDataVersions = true;  // (these tests also go back: 2 -> 1)
     const CorpusPgSchemaResult r = CorpusPgSchema(db.conninfo, std::wstring(), so);
     CHECK(r.exitCode == 0);
     if (r.exitCode) fprintf(stderr, "pg-schema: %s\n", r.error.c_str());

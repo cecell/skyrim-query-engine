@@ -42,6 +42,20 @@ CorpusStatusResult CorpusPgStatus(const std::string&) {
     return r;
 }
 
+CorpusStatusResult CorpusPgPreflight(const std::string&) {
+    CorpusStatusResult r;
+    r.exitCode = 1;
+    r.error = kNotBuilt;
+    return r;
+}
+
+CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions&) {
+    CorpusPruneResult r;
+    r.exitCode = 1;
+    r.error = kNotBuilt;
+    return r;
+}
+
 CorpusDeclareResult CorpusPgDeclareCurrent(const CorpusDeclareOptions&) {
     CorpusDeclareResult r;
     r.exitCode = 1;
