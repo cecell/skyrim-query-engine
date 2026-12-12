@@ -127,6 +127,8 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
                                                                          "WHERE component = 'rec'") +
               "|assets 2|strings 1|8|8|1");
     CHECK(db.One("SELECT note FROM skyrim.data_version WHERE component = 'assets'") == CorpusAssetReadersNote());
+    CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'docs'") == "1" &&
+          db.N("SELECT count(*) FROM pg_constraint WHERE conname IN ('stat_mnam_plugin_fk', 'vmad_scripts_plugin_fk') AND convalidated") >= 2);
     CHECK(db.N("SELECT count(*) FROM skyrim.table_status") == db.N("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = "
                                                                     "c.relnamespace AND n.nspname = 'skyrim' WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition") &&
           db.N("SELECT count(*) FROM skyrim.table_status WHERE state <> 'unknown'") == 0);
@@ -190,18 +192,34 @@ inline void Run(const std::wstring& patterns) {
             "SELECT (SELECT string_agg(table_name || '.' || column_name || ' ' || data_type || ' ' || is_nullable || ' ' || "
             "coalesce(column_default, ''), '; ' ORDER BY table_name, column_name) FROM information_schema.columns WHERE table_schema = "
             "'skyrim') || ' | ' || (SELECT string_agg(indexdef, '; ' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'skyrim') || "
-            "' | ' || (SELECT string_agg(viewname || ':' || definition, '; ' ORDER BY viewname) FROM pg_views WHERE schemaname = 'skyrim')";
+            "' | ' || (SELECT string_agg(viewname || ':' || definition, '; ' ORDER BY viewname) FROM pg_views WHERE schemaname = 'skyrim') || "
+            "' | ' || (SELECT string_agg(conrelid::regclass::text || '.' || conname || ':' || pg_get_constraintdef(oid), '; ' ORDER BY conrelid::regclass::text, conname) FROM "
+            "pg_constraint WHERE connamespace = 'skyrim'::regnamespace AND conrelid IN (SELECT oid FROM pg_class WHERE NOT relispartition))";
+        // The fresh schema: docs as made by hand on the live database, its component row, the plugin FKs of the name tables.
+        CHECK(db.One("SELECT obj_description('skyrim.docs'::regclass, 'pg_class')").rfind("Where the instructions for a task are:", 0) == 0);
+        CHECK(db.One("SELECT is_nullable FROM information_schema.columns WHERE table_schema = 'skyrim' AND table_name = 'docs' AND "
+                     "column_name = 'description'") == "NO");
+        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'docs'") == "1");
+        CHECK(db.N("SELECT count(*) FROM pg_constraint WHERE conname IN ('stat_mnam_plugin_fk', 'vmad_scripts_plugin_fk') AND "
+                   "conrelid IN ('skyrim.stat_mnam'::regclass, 'skyrim.vmad_scripts'::regclass) AND convalidated") == 2);
         const std::string fresh = db.One(shape);
         CHECK(CorpusPgQuery(db.conninfo,
                             "DROP VIEW skyrim.db_version; DROP TABLE skyrim.data_version, skyrim.table_status, skyrim.docs, skyrim.nif_ref, "
                             "skyrim.hkx_ref, skyrim.pex_form_ref, skyrim.pex_lookup, skyrim.stat_mnam, skyrim.vmad_scripts; "
                             "ALTER TABLE skyrim.plugin DROP COLUMN is_current; ALTER TABLE skyrim.extraction DROP COLUMN is_current; "
-                            "ALTER TABLE skyrim.extractor DROP COLUMN note; UPDATE skyrim.schema_version SET version = 7 WHERE component = 'core'",
+                            "ALTER TABLE skyrim.extractor DROP COLUMN note; UPDATE skyrim.schema_version SET version = 7 WHERE component = 'core'; "
+                            // as on the live database: docs made by hand (its comment, its own 'docs' component row) before the upgrade
+                            "CREATE TABLE skyrim.docs (task text PRIMARY KEY, path text NOT NULL, description text NOT NULL, updated_at "
+                            "timestamptz NOT NULL DEFAULT now()); COMMENT ON TABLE skyrim.docs IS 'by hand'; INSERT INTO skyrim.docs (task, path, "
+                            "description) VALUES ('t', 'p', 'd'); UPDATE skyrim.schema_version SET note = 'by hand' WHERE component = 'docs'",
                             nullptr, &err));
         const auto before = Files(db);
         const CorpusPgSchemaResult up = Schema(db, patterns, 0, 1);
         CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 8") == 0);
         CHECK(db.One(shape) == fresh);
+        if (db.One(shape) != fresh) fprintf(stderr, "  fresh:    %s\n  upgraded: %s\n", fresh.c_str(), db.One(shape).c_str());
+        CHECK(db.One("SELECT obj_description('skyrim.docs'::regclass, 'pg_class') || '|' || (SELECT note FROM skyrim.schema_version WHERE "
+                     "component = 'docs') || '|' || (SELECT count(*) FROM skyrim.docs)") == "by hand|by hand|1");  // left as they were
         const auto after = Files(db);
         for (const auto& [t, f] : before) CHECK(after.count(t) && after.at(t) == f);
         const CorpusPgSchemaResult again = Schema(db, patterns, 0, 1);

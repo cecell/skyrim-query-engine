@@ -880,9 +880,17 @@ CREATE TABLE IF NOT EXISTS skyrim.table_status (
 CREATE TABLE IF NOT EXISTS skyrim.docs (
     task        text PRIMARY KEY,
     path        text NOT NULL,
-    description text,
+    description text NOT NULL,
     updated_at  timestamptz NOT NULL DEFAULT now()
 );
+-- The live table was made by hand (perhaps by another role): its comment is set only when it has none.
+DO $$
+BEGIN
+  IF obj_description('skyrim.docs'::regclass, 'pg_class') IS NULL THEN
+    COMMENT ON TABLE skyrim.docs IS 'Where the instructions for a task are: look up the task here, then read that one doc. Start here instead of long memory notes.';
+  END IF;
+END $$;
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('docs', 1, 'skyrim.docs: task -> doc index') ON CONFLICT (component) DO NOTHING;
 CREATE TABLE IF NOT EXISTS skyrim.nif_ref (
     content_id  bigint NOT NULL REFERENCES skyrim.asset_nif,
     idx         integer NOT NULL,
@@ -966,6 +974,17 @@ CREATE INDEX IF NOT EXISTS stat_mnam_mnam ON skyrim.stat_mnam USING hash (lower(
 CREATE INDEX IF NOT EXISTS vmad_scripts_form ON skyrim.vmad_scripts (plugin_id, form_key);
 CREATE INDEX IF NOT EXISTS vmad_scripts_path ON skyrim.vmad_scripts (path_id);
 CREATE INDEX IF NOT EXISTS vmad_scripts_name ON skyrim.vmad_scripts USING hash (lower(name));
+-- Their plugin FKs: the tables are new and empty here, so the constraint is added valid at no cost (nothing to VALIDATE
+-- later; PostgreSQL before 18 cannot add NOT VALID foreign keys to a partitioned table anyway).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'stat_mnam_plugin_fk' AND conrelid = 'skyrim.stat_mnam'::regclass) THEN
+    ALTER TABLE skyrim.stat_mnam ADD CONSTRAINT stat_mnam_plugin_fk FOREIGN KEY (plugin_id) REFERENCES skyrim.plugin;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'vmad_scripts_plugin_fk' AND conrelid = 'skyrim.vmad_scripts'::regclass) THEN
+    ALTER TABLE skyrim.vmad_scripts ADD CONSTRAINT vmad_scripts_plugin_fk FOREIGN KEY (plugin_id) REFERENCES skyrim.plugin;
+  END IF;
+END $$;
 CREATE OR REPLACE VIEW skyrim.db_version AS
     SELECT (SELECT jsonb_object_agg(component, version) FROM skyrim.schema_version) AS schema,
            (SELECT version FROM skyrim.schema_version WHERE component = 'core') AS core,

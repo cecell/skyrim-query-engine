@@ -93,13 +93,14 @@ CREATE TABLE skyrim.table_status (
     state             text CHECK (state IN ('current', 'upgrading', 'unknown'))
 );
 
--- Task -> doc index (made by hand first; here so a fresh schema has it).
+-- Task -> doc index (made by hand first, component 'docs' version 1; here so a fresh schema has it, the same definition).
 CREATE TABLE IF NOT EXISTS skyrim.docs (
     task        text PRIMARY KEY,
     path        text NOT NULL,
-    description text,
+    description text NOT NULL,
     updated_at  timestamptz NOT NULL DEFAULT now()
 );
+COMMENT ON TABLE skyrim.docs IS 'Where the instructions for a task are: look up the task here, then read that one doc. Start here instead of long memory notes.';
 
 -- One run of a loader (a batch, or one `skqe corpus add` call). public.runs belongs to nas-corpus.
 CREATE TABLE skyrim.run (
@@ -505,6 +506,9 @@ CREATE INDEX IF NOT EXISTS stat_mnam_mnam ON skyrim.stat_mnam USING hash (lower(
 CREATE INDEX IF NOT EXISTS vmad_scripts_form ON skyrim.vmad_scripts (plugin_id, form_key);
 CREATE INDEX IF NOT EXISTS vmad_scripts_path ON skyrim.vmad_scripts (path_id);
 CREATE INDEX IF NOT EXISTS vmad_scripts_name ON skyrim.vmad_scripts USING hash (lower(name));
+-- Their plugin, like the other big tables' (a re-decode deletes them before the plugin row).
+ALTER TABLE skyrim.stat_mnam ADD CONSTRAINT stat_mnam_plugin_fk FOREIGN KEY (plugin_id) REFERENCES skyrim.plugin;
+ALTER TABLE skyrim.vmad_scripts ADD CONSTRAINT vmad_scripts_plugin_fk FOREIGN KEY (plugin_id) REFERENCES skyrim.plugin;
 
 -- What build-db keeps of a record besides its type and child tables (skqe's subrecord_overflow / subrecord_raw):
 -- further occurrences of a subrecord the catalog says occurs once (as JSON), and subrecords with no pattern or whose
@@ -699,4 +703,5 @@ CREATE OR REPLACE VIEW skyrim.db_version AS
            (SELECT version FROM skyrim.data_version WHERE component = 'strings') AS strings_reader,
            (SELECT max(applied_at) FROM skyrim.schema_version) AS schema_changed_at;
 
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('docs', 1, 'skyrim.docs: task -> doc index') ON CONFLICT (component) DO NOTHING;
 INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 8, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec); 7: plugin.rec_tables; 8: plugin.is_current, extraction.is_current, extractor.note, data_version, table_status, docs, db_version, stat_mnam, vmad_scripts, nif_ref, hkx_ref, pex_form_ref, pex_lookup');
