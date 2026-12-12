@@ -374,8 +374,8 @@ inline void RunLevels(const World& w) {
     {
         const std::string path = "meshes\\ref\\truncbody.nif";
         CHECK(level(path.c_str(), "AS-NIF-002") == "unreferenced");
-        std::ifstream in(std::filesystem::path(w.data + skqe::platform::FromUtf8(path)), std::ios::binary);
-        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string bytes = LoadedNif({}, false, true);  // (the fixture's bytes: the same recipe as in Build)
+        bytes.resize(bytes.size() - 3);
         const auto probs = skqe::assets::CheckAsset("nif", reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), bytes.size(), path);
         CHECK(probs.size() == 1 && std::string(probs[0].rule->id) == "AS-NIF-002" && Has(probs[0].detail, "blocks: truncated"));
         auto it = m.find(path + " AS-NIF-002");
