@@ -2,13 +2,16 @@
 """Uploads a release to the Nexus Mods page, as the last step of .github/workflows/release.yml.
 
     python tools/nexus_release.py --tag v0.90 --zip dist/skqe-0.90.zip [--linux dist-linux/skqe-0.90-linux-x86_64.zip]
-                                  --notes notes.md [--dry-run]
+                                  [--linux-arm64 dist-linux-arm64/skqe-0.90-linux-arm64.zip]
+                                  [--mac dist-macos/skqe-0.90-macos-arm64.zip] --notes notes.md [--dry-run]
 
 The first upload creates the file on the page; later ones add a version of it, and the old version
 moves to Old files. The page's version number follows the Windows file. The Linux zip, when given (Nexus takes no .tar.gz),
 is a file of its own ("Skyrim Query Engine (Linux)", main files, manual download only: a mod manager
-has nothing to install from it). Every file's note is FILE_NOTE, one fixed text (user, 2026-12-04); the Linux
-file's adds its glibc requirement (LINUX_NOTE). The SHA-256s are in the GitHub release notes.
+has nothing to install from it). The Linux ARM64 zip ("Skyrim Query Engine (Linux ARM64)") and the macOS zip
+("Skyrim Query Engine (macOS)") are files of their own the same way. Every file's note is FILE_NOTE, one fixed text
+(user, 2026-12-04); the Linux files' add their glibc requirement (LINUX_NOTE, LINUX_ARM64_NOTE), the macOS file's its
+system and that it is unsigned (MAC_NOTE). The SHA-256s are in the GitHub release notes.
 The changelog comes from the
 release notes: the first line, then each section heading and bullet, with Markdown stripped, except
 the "Upgrading..." and "Verification" sections. The page's own text is never touched. Re-running is
@@ -39,6 +42,10 @@ FILE_NAME = "Skyrim Query Engine"
 LINUX_FILE_NAME = "Skyrim Query Engine (Linux)"
 FILE_NOTE = "New release! Check the changelog here and updated Github wiki pages"
 LINUX_NOTE = FILE_NOTE + ". Linux: 64-bit, glibc 2.38 or newer (Ubuntu 24.04+, current SteamOS and Arch)."
+LINUX_ARM64_FILE_NAME = "Skyrim Query Engine (Linux ARM64)"
+LINUX_ARM64_NOTE = FILE_NOTE + ". Linux on ARM64 (aarch64): glibc 2.38 or newer (Ubuntu 24.04+)."
+MAC_FILE_NAME = "Skyrim Query Engine (macOS)"
+MAC_NOTE = FILE_NOTE + ". macOS 14 or newer on Apple silicon; unsigned: see the release notes to allow it."
 UA = "skyrim-query-engine-release/1.0"
 SKIP_SECTIONS = ("upgrading", "verification")
 
@@ -114,6 +121,8 @@ def main() -> int:
     ap.add_argument("--tag", required=True, help="release tag, e.g. v0.90")
     ap.add_argument("--zip", required=True, type=Path, help="the release zip, uploaded unchanged")
     ap.add_argument("--linux", type=Path, help="the Linux zip, uploaded unchanged as a file of its own (Nexus refuses .tar.gz)")
+    ap.add_argument("--linux-arm64", type=Path, help="the Linux ARM64 zip, uploaded unchanged as a file of its own")
+    ap.add_argument("--mac", type=Path, help="the macOS zip, uploaded unchanged as a file of its own")
     ap.add_argument("--notes", required=True, type=Path, help="the release notes (Markdown)")
     ap.add_argument("--dry-run", action="store_true", help="read only: show what would be uploaded")
     a = ap.parse_args()
@@ -123,7 +132,7 @@ def main() -> int:
 
     def note_for(kind: str, sha: str) -> str:
         # The same note on every file (user, 2026-12-04); the hashes are in the GitHub release notes.
-        return LINUX_NOTE if kind == "archive" else FILE_NOTE
+        return {"archive": LINUX_NOTE, "linux-arm64": LINUX_ARM64_NOTE, "mac": MAC_NOTE}.get(kind, FILE_NOTE)
 
     mod_id = call("GET", f"{V3}/games/{GAME}/mods/{MOD}")["data"]["id"]
     groups = call("GET", f"{V3}/mods/{mod_id}/files")["data"]["mod_files"]
@@ -144,6 +153,12 @@ def main() -> int:
     if a.linux:
         uploads.append(dict(path=a.linux, name=LINUX_FILE_NAME, kind="archive",
                             group=group_named(LINUX_FILE_NAME, False), mm=False, page_version=False))
+    if a.linux_arm64:
+        uploads.append(dict(path=a.linux_arm64, name=LINUX_ARM64_FILE_NAME, kind="linux-arm64",
+                            group=group_named(LINUX_ARM64_FILE_NAME, False), mm=False, page_version=False))
+    if a.mac:
+        uploads.append(dict(path=a.mac, name=MAC_FILE_NAME, kind="mac",
+                            group=group_named(MAC_FILE_NAME, False), mm=False, page_version=False))
     for u in uploads:
         u["data"] = u["path"].read_bytes()
         u["note"] = note_for(u["kind"], hashlib.sha256(u["data"]).hexdigest())

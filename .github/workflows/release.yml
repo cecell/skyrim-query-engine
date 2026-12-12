@@ -2,8 +2,9 @@
 #
 #   git tag v0.91 && git push origin v0.91   build, test, package, hash, scan, publish the GitHub
 #                                            release, upload to Nexus Mods (mod 198184): the Windows
-#                                            zip and the Linux zip, each a main file of its own;
-#                                            both hold skqe and skqe-w (with the data files skqe-w reads)
+#                                            zip, the Linux x86-64 and ARM64 zips and the macOS zip,
+#                                            each a main file of its own; all
+#                                            hold skqe and skqe-w (with the data files skqe-w reads)
 #   Actions > Release > Run workflow         the same, stopping before anything is published
 #
 # The tag must match the version in CMakeLists.txt, and release_notes/<version>.md must exist. Its
@@ -214,9 +215,128 @@ jobs:
   # (Ubuntu 24.04, current SteamOS and Arch; not Ubuntu 22.04). A tar.gz and a zip of the same folder, with their
   # SHA-256, both released on GitHub; the zip goes to Nexus Mods as "Skyrim Query Engine (Linux)", because Nexus
   # takes no .tar.gz (.zip, .7z, .rar, .exe, .omod only). zip keeps the Unix permissions, so unzip restores +x.
+  # Two builds: x86-64 (skqe-<version>-linux-x86_64.*, the names earlier releases used, unchanged) and ARM64 on GitHub's
+  # ubuntu-24.04-arm runner (skqe-<version>-linux-arm64.*; on Nexus "Skyrim Query Engine (Linux ARM64)").
   build-linux:
     needs: build
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            dist: dist-linux
+            sums: SHA256SUMS-linux.txt
+            artifact: release-linux
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            dist: dist-linux-arm64
+            sums: SHA256SUMS-linux-arm64.txt
+            artifact: release-linux-arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+      DIST: ${{ matrix.dist }}
+      SUMS: ${{ matrix.sums }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # The nif-rs checkout NIF is built from: the repository and commit are read from CMakeLists.txt (the one place the pin lives).
+      - name: Read the NIF pin
+        id: nifpin
+        shell: bash
+        run: |
+          commit=$(sed -n 's/^ *set(SKQE_NIF_FFI_COMMIT \([0-9a-f]\{40\}\)).*/\1/p' CMakeLists.txt)
+          repo=$(sed -n 's|^ *set(SKQE_NIF_FFI_REPO "https://github.com/\([^"]*\)".*|\1|p' CMakeLists.txt)
+          if [ "${#commit}" -ne 40 ] || [ -z "$repo" ]; then echo "no NIF pin in CMakeLists.txt" && exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "nif-rs $repo at $commit" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ steps.nifpin.outputs.repo }}
+          ref: ${{ steps.nifpin.outputs.commit }}
+          path: nif-rs
+
+      # The ARM64 image may come without rustup: installed per user when it is missing.
+      - name: Rust 1.92.0
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup default 1.92.0
+          cargo --version
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build zip
+          uname -m
+          gcc --version | head -1
+
+      - name: Build and test
+        env:
+          NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=ON -DSKQE_PG=OFF -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
+          cmake --build build
+          build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
+          # Every skipped test is counted and printed; more than the 28 these runners have (no pex, no game data, no Windows-only cases) means a test stopped running.
+          set -o pipefail
+          build/skqeedit_tests build | tee skqeedit_tests.log
+          skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
+          echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$skipped" ] || [ "$skipped" -gt 28 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
+          # The exe alone in a folder must find every data file built in.
+          mkdir alone && cp build/skqe alone/
+          alone/skqe --version | tee alone/version.txt
+          if grep -q "NOT FOUND" alone/version.txt; then exit 1; fi
+          build/skqe-w --version
+          grep -Eq "nif-ffi [0-9.]+ \(${NIF_COMMIT:0:12}\)" <<< "$(build/skqe-w --version)"
+          # What the binary needs from the system: glibc only, and no newer than the 2.38 the release notes promise.
+          for exe in skqe skqe-w; do
+            need=$(objdump -T build/$exe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            echo "$exe needs $need" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ -z "$need" ]; then echo "no glibc version found in $exe" && exit 1; fi
+            if [ "$(printf '%s\n' "${need#GLIBC_}" 2.38 | sort -V | tail -1)" != "2.38" ]; then echo "$exe needs $need, newer than glibc 2.38" && exit 1; fi
+            # (grep reads a here-string: `objdump | grep -q` under pipefail fails when grep stops early, and the check would pass unseen)
+            if grep -q GLIBCXX <<< "$(objdump -T build/$exe)"; then echo "libstdc++ is not linked in ($exe)" && exit 1; fi
+          done
+
+      - name: Package and hash
+        run: |
+          name="skqe-$VERSION-linux-$ARCH"
+          stage="stage/$name"
+          mkdir -p "$stage" "$DIST"
+          cp build/skqe build/skqe-w README.md SKQE_W_REFERENCE.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          # skqe-w reads these next to itself (skqe has its own built in).
+          cp build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json "$stage/"
+          cp -r LICENSES "$stage/"
+          # The packaged skqe-w, run from its package folder, must find every data file.
+          (cd "$stage" && ./skqe-w --version && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
+          tar -C stage -czf "$DIST/$name.tar.gz" "$name"
+          (cd stage && zip -qr -X "../$DIST/$name.zip" "$name")
+          (cd "$DIST" && sha256sum *.tar.gz *.zip > "$SUMS" && cat "$SUMS") | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: ${{ matrix.dist }}/
+
+  # macOS on Apple silicon (arm64 only; Intel Macs are not built for): the data files built in, deployment target macOS 14
+  # (Sonoma), only system libraries linked. Unsigned and not notarized: the release notes say how to allow it
+  # (xattr -d com.apple.quarantine, or System Settings > Privacy & Security > Open Anyway). A zip (Nexus takes .zip; zip
+  # keeps the permissions) and a tar.gz of the same folder.
+  build-macos:
+    needs: build
+    runs-on: macos-15
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
@@ -249,60 +369,62 @@ jobs:
 
       - name: Tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q ninja-build
-          gcc --version | head -1
+          brew install ninja || true
+          uname -m
+          clang --version | head -1
 
       - name: Build and test
         env:
           NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON -DSKQE_NIF=ON -DSKQE_PG=OFF -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DSKQE_EMBED_DATA=ON -DSKQE_NIF=ON -DSKQE_PG=OFF -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
           build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
-          # Every skipped test is counted and printed; more than the 28 this runner has (no pex, no game data, no Windows-only cases) means a test stopped running.
+          # Every skipped test is counted and printed; more than the 29 this runner has (no pex, no game data, no Windows-only cases) means a test stopped running.
           set -o pipefail
           build/skqeedit_tests build | tee skqeedit_tests.log
           skipped=$(grep -oE '[0-9]+ skipped' skqeedit_tests.log | tail -1 | grep -oE '[0-9]+')
           echo "skipped tests: $skipped" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -z "$skipped" ] || [ "$skipped" -gt 28 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
+          if [ -z "$skipped" ] || [ "$skipped" -gt 29 ]; then echo "too many skipped tests: $skipped" && exit 1; fi
           # The exe alone in a folder must find every data file built in.
           mkdir alone && cp build/skqe alone/
           alone/skqe --version | tee alone/version.txt
           if grep -q "NOT FOUND" alone/version.txt; then exit 1; fi
           build/skqe-w --version
-          build/skqe-w --version | grep -Eq "nif-ffi [0-9.]+ \(${NIF_COMMIT:0:12}\)"
-          # What the binary needs from the system: glibc only, and no newer than the 2.38 the release notes promise.
+          grep -Eq "nif-ffi [0-9.]+ \(${NIF_COMMIT:0:12}\)" <<< "$(build/skqe-w --version)"
+          # Apple silicon only, for macOS 14 or newer, and nothing linked from outside the system (Homebrew, the build tree).
           for exe in skqe skqe-w; do
-            need=$(objdump -T build/$exe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
-            echo "$exe needs $need" | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ -z "$need" ]; then echo "no glibc version found in $exe" && exit 1; fi
-            if [ "$(printf '%s\n' "${need#GLIBC_}" 2.38 | sort -V | tail -1)" != "2.38" ]; then echo "$exe needs $need, newer than glibc 2.38" && exit 1; fi
-            if objdump -T build/$exe | grep -q GLIBCXX; then echo "libstdc++ is not linked in ($exe)" && exit 1; fi
+            archs=$(lipo -archs build/$exe)
+            minos=$(otool -l build/$exe | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')
+            echo "$exe: $archs, macOS $minos or newer" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$archs" != "arm64" ]; then echo "$exe is not arm64 only" && exit 1; fi
+            if [ "$minos" != "14.0" ]; then echo "$exe targets macOS $minos, not 14.0" && exit 1; fi
+            if otool -L build/$exe | tail -n +2 | grep -vE '^[[:space:]]*(/usr/lib/|/System/Library/)'; then echo "$exe links a library from outside the system" && exit 1; fi
           done
 
       - name: Package and hash
         run: |
-          stage="stage/skqe-$VERSION-linux-x86_64"
-          mkdir -p "$stage" dist-linux
-          cp build/skqe build/skqe-w README.md SKQE_W_REFERENCE.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          name="skqe-$VERSION-macos-arm64"
+          stage="stage/$name"
+          mkdir -p "$stage" dist-macos
+          cp build/skqe build/skqe-w README.md SKQE_W_REFERENCE.md BUILDING-MACOS.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
           # skqe-w reads these next to itself (skqe has its own built in).
           cp build/field_order.csv build/catalog_open.csv build/validation_rules.csv build/persistence_reasons.csv build/patterns.json "$stage/"
           cp -r LICENSES "$stage/"
           # The packaged skqe-w, run from its package folder, must find every data file.
           (cd "$stage" && ./skqe-w --version && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
-          tar -C stage -czf "dist-linux/skqe-$VERSION-linux-x86_64.tar.gz" "skqe-$VERSION-linux-x86_64"
-          (cd stage && zip -qr -X "../dist-linux/skqe-$VERSION-linux-x86_64.zip" "skqe-$VERSION-linux-x86_64")
-          (cd dist-linux && sha256sum *.tar.gz *.zip > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt) | tee -a "$GITHUB_STEP_SUMMARY"
+          tar -C stage -czf "dist-macos/$name.tar.gz" "$name"
+          (cd stage && zip -qr -X "../dist-macos/$name.zip" "$name")
+          (cd dist-macos && shasum -a 256 *.tar.gz *.zip > SHA256SUMS-macos.txt && cat SHA256SUMS-macos.txt) | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-linux
+          name: release-macos
           if-no-files-found: error
-          path: dist-linux/
+          path: dist-macos/
 
   publish:
-    needs: [build, build-linux]
+    needs: [build, build-linux, build-macos]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.build.outputs.version }}
@@ -322,10 +444,22 @@ jobs:
           name: release-linux
           path: dist-linux
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-linux-arm64
+          path: dist-linux-arm64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-macos
+          path: dist-macos
+
       - name: Check the hashes
         run: |
           (cd dist && sha256sum -c SHA256SUMS.txt)
           (cd dist-linux && sha256sum -c SHA256SUMS-linux.txt)
+          (cd dist-linux-arm64 && sha256sum -c SHA256SUMS-linux-arm64.txt)
+          (cd dist-macos && sha256sum -c SHA256SUMS-macos.txt)
 
       - name: Publish the GitHub release
         if: ${{ github.ref_type == 'tag' }}
@@ -333,11 +467,13 @@ jobs:
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "Release v$VERSION already exists; left as it is." | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            gh release create "v$VERSION" --verify-tag --title "Skyrim Query Engine $VERSION" --notes-file dist-notes.md --latest dist/* dist-linux/*
+            gh release create "v$VERSION" --verify-tag --title "Skyrim Query Engine $VERSION" --notes-file dist-notes.md --latest dist/* dist-linux/* dist-linux-arm64/* dist-macos/*
           fi
 
       - name: Upload to Nexus Mods
         run: |
-          args=(--tag "v$VERSION" --zip "dist/skqe-$VERSION.zip" --linux "dist-linux/skqe-$VERSION-linux-x86_64.zip" --notes dist-notes.md)
+          args=(--tag "v$VERSION" --zip "dist/skqe-$VERSION.zip" --linux "dist-linux/skqe-$VERSION-linux-x86_64.zip"
+                --linux-arm64 "dist-linux-arm64/skqe-$VERSION-linux-arm64.zip" --mac "dist-macos/skqe-$VERSION-macos-arm64.zip"
+                --notes dist-notes.md)
           if [ "$PUBLISH" != "true" ]; then args+=(--dry-run); fi
           python3 tools/nexus_release.py "${args[@]}"
