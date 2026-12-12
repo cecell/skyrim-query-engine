@@ -23,8 +23,13 @@ needs nothing else.
   terminal: double-clicking it only flashes a window, so open PowerShell or Command Prompt in its folder.
   [Installation](https://github.com/cecell/skyrim-query-engine/wiki/Installation)
 - **Linux** (64-bit, glibc 2.38 or newer: Ubuntu 24.04 and later, current SteamOS and Arch): unpack
-  `skqe-<version>-linux-x86_64.zip` (Nexus and GitHub) or `.tar.gz` (GitHub) and run `./skqe`. Paths, where it finds the game under Proton, and
+  `skqe-<version>-linux-x86_64.zip` (Nexus and GitHub) or `.tar.gz` (GitHub) and run `./skqe`; on ARM64 (aarch64) take
+  `skqe-<version>-linux-arm64.zip` / `.tar.gz`. Paths, where it finds the game under Proton, and
   what's different: [Linux](https://github.com/cecell/skyrim-query-engine/wiki/Linux).
+- **macOS** (Apple silicon, macOS 14 or newer): unpack `skqe-<version>-macos-arm64.zip` (Nexus and GitHub) or `.tar.gz`
+  (GitHub) and run `./skqe` in Terminal. The programs are not signed: allow them once with
+  `xattr -dr com.apple.quarantine skqe-<version>-macos-arm64` or System Settings > Privacy & Security > Open Anyway.
+  The game isn't found by itself there (no Proton): give `--data` and `--load-order`. See [BUILDING-MACOS.md](BUILDING-MACOS.md).
 
 `skqe-w` isn't in the downloads yet. Build it from source (Windows only for now).
 
@@ -74,7 +79,8 @@ in batches. Damaged and hostile files are refused or kept raw, never trusted. De
 
 - **Windows:** Visual Studio 2026 with the MSVC 14.44 toolset, CMake and Ninja. Run `build.cmd`. The output is
   `build\skqe.exe` and `build\skqe-w.exe`, with their data files next to them.
-- **Linux:** GCC 13 or newer, CMake and Ninja. See [BUILDING-LINUX.md](BUILDING-LINUX.md).
+- **Linux** (x86-64 or ARM64): GCC 13 or newer, CMake and Ninja. See [BUILDING-LINUX.md](BUILDING-LINUX.md).
+- **macOS** (Apple silicon): Apple clang (Command Line Tools), CMake and Ninja. See [BUILDING-MACOS.md](BUILDING-MACOS.md).
 
 The first configure downloads bsa-reader, beth-asset-metadata and mimalloc from GitHub, pinned to commits in
 `CMakeLists.txt`. Build options, the optional NIF support, tests, fuzzing, the source layout and how to make a
