@@ -41,6 +41,7 @@ struct ScriptFormCall {
     uint32_t ip = 0;       // the instruction of the call
     std::string kind;      // literal | propagated | property_default | dynamic (a '-' for '_' is accepted)
     uint32_t rawId = 0;    // the integer the script holds; valid unless kind is dynamic
+    std::string variable;  // the variable that holds the number (propagated, property_default); empty for a literal
 };
 // The AS-PEX-* problem of one call site: AS-PEX-001 (a literal with load-order byte 05-FD or FE, or FF), AS-PEX-002 (a computed
 // FormID), AS-PEX-003 (a literal with byte 00-04). False when the call is not Game.GetForm / Game.GetFormEx.

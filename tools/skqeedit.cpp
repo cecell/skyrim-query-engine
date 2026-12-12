@@ -2678,11 +2678,11 @@ was not asked to change as it was.
   skqe-w check-assets --build [--data <Data>] [--load-order <plugins.txt>] [--out-dir <folder>] [--loaded ..] [--tier ..]
 )" R"(      Read-only. Asset files Skyrim SE cannot use, or may not: meshes with Skyrim LE geometry, 32-bit (LE) or
       unreadable Havok files, damaged or odd textures, and compiled scripts (.pex) that call Game.GetForm or
-      Game.GetFormEx (AS-PEX-001 a hard-coded id with load-order byte 05-FD or FE, AS-PEX-002 a computed id, both tier 2:
+      Game.GetFormEx (AS-PEX-001 a hard-coded id with load-order byte 05-FD, FE or FF, AS-PEX-002 a computed id, both tier 2:
       the byte is the plugin's position in the load order, which differs per installation, so use Game.GetFormFromFile;
       AS-PEX-003 a literal with byte 00-04, an official master, tier 1: reliable). In database mode a script is loaded
-      when a used record attaches it (VMAD) or an attached script extends it; a script another script starts (new, Cast, a
-      global function) shows as unreferenced. Four tiers: 1 benign, 2 warning, 3 serious, 4 critical (might
+      when a used record attaches it (VMAD) or an attached script extends it; a global-function library (a shared GetForm
+      helper no record attaches) shows as unreferenced. Four tiers: 1 benign, 2 warning, 3 serious, 4 critical (might
       crash, will crash, or corrupts). --tier takes one (3), a list (1,2,4), a range (2-4) or a mix (1,3-4); default 2-4.
       FILES MODE (a folder, files, archives or plugins; no load order): a folder is read with every .bsa in it; a plugin
       means <name>.bsa and <name> - Textures.bsa beside it and its own FaceGen folders (--data: where a bare plugin name

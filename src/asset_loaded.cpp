@@ -1212,7 +1212,7 @@ void CountRecords(const World& w, Loaded level, uint32_t file, int64_t* count, b
 
 struct Cand {
     uint32_t file = 0;
-    uint8_t type = 0;  // 0 nif, 1 hkx, 2 dds
+    uint8_t type = 0;  // 0 nif, 1 hkx, 2 dds, 3 pex
     bool winner = false;
     uint32_t archive = 0;  // files.file_id of the archive (0: loose)
     int64_t root = 0;
@@ -1476,7 +1476,7 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
     // the rows alone; no script is read. A script is as loaded as a record that attaches it (VMAD) makes it, through the file graph.
     {
         Sql q(adb.h,
-              "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, r.object, r.state, r.function, r.ip, r.callee, r.kind, r.raw_id "
+              "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, r.object, r.state, r.function, r.ip, r.callee, r.kind, r.raw_id, r.variable "
               "FROM pex_form_refs r JOIN files f ON f.file_id = r.file_id JOIN paths p ON p.path_id = f.path_id "
               "WHERE f.in_data = 1 AND r.plugin_kind = 'none' AND lower(r.callee) IN ('game.getform', 'game.getformex') ORDER BY r.file_id, r.idx",
               error);
@@ -1506,11 +1506,13 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
             call.callee = q.S(10);
             call.kind = q.S(11);
             call.rawId = q.Null(12) ? 0 : static_cast<uint32_t>(q.I(12));
+            call.variable = q.Null(13) ? "" : q.S(13);
             AssetProblem p;
             if (CheckScriptCall(call, &p)) cands.back().verdict.problems.push_back(std::move(p));
         }
         Sql n(adb.h, "SELECT count(*) FROM files f JOIN paths p ON p.path_id = f.path_id WHERE p.ext = 'pex' AND f.is_winner = 1 AND f.in_data = 1", error);
-        if (n.ok() && n.Next()) out->checkedScripts = static_cast<uint64_t>(n.I(0));
+        if (!n.ok() || !n.Next()) return false;
+        out->checkedScripts = static_cast<uint64_t>(n.I(0));
     }
     say("facts: " + std::to_string(cands.size()) + " files to look at (of " + std::to_string(out->checked[0] + out->checked[1] + out->checked[2]) + " winning nif, hkx, dds, and " +
         std::to_string(out->checkedScripts) + " winning scripts)");
@@ -1656,7 +1658,7 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
         if (unreferenced)
             out->notes.push_back(std::to_string(unreferenced) +
                                  " Game.GetForm / GetFormEx call(s) sit in scripts no record attaches (no VMAD names them, no attached script extends them): a script another script "
-                                 "starts (new, Cast, a global function) looks like this, so they are not shown by default (--loaded all)");
+                                 "only calls a global function of (a shared helper library) looks like this, so they are not shown by default (--loaded all)");
     }
     out->peakMegabytes = PeakMegabytes();
     return true;

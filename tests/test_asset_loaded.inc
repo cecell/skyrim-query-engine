@@ -96,6 +96,10 @@ using pexfx::S;
 using pexfx::ScriptOf;
 using pexfx::StaticCall;
 using pexfx::V;
+using pexfx::Assign;
+using pexfx::Call;
+using pexfx::Fn;
+using pexfx::ScriptWith;
 
 // The lookups of the plain script: a literal, a literal for a form that is also placed, a computed id of Dyn.esp.
 inline std::string FetchScript(const char* name) {
@@ -347,16 +351,21 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
         // The Game.GetForm / GetFormEx scripts (AS-PEX-*). GfLit has every kind of call (three of each rule); GfChild extends GfParent; GfArch
         // is in Own.bsa; GfShadow is in Own.bsa too, with a loose copy that beats it (and has no such call).
         WriteFile(w->data + L"scripts\\gflit.pex",
-                  ScriptOf("GfLit", {{"Game", "GetForm", {N(0x00001234)}},
-                                     {"Game", "GetForm", {N(0x04001234)}},
-                                     {"Game", "GetFormEx", {N(0x00000F00)}},
-                                     {"Game", "GetForm", {N(0x05001234)}},
-                                     {"Game", "GetForm", {N(0xFD001234)}},
-                                     {"Game", "GetFormEx", {N(0xFE005801u)}},
-                                     {"Game", "GetForm", {V("::x")}},
-                                     {"Game", "GetFormEx", {V("::y")}},
-                                     {"Game", "GetFormFromFile", {N(0x05001234), S("Used.esp")}},  // not a GetForm: AS-PEX-* ignore it
-                                     {"MyLib", "GetForm", {N(0x05001234)}}}));                       // nor a GetForm of another class
+                  ScriptWith("GfLit", {{"::MyId_var", 0x0C00ABCD}, {"myId", 0x0D00ABCD}},
+                             {{"OnInit", {Call({"Game", "GetForm", {N(0x00001234)}}),
+                                          Call({"Game", "GetForm", {N(0x04001234)}}),
+                                          Call({"Game", "GetFormEx", {N(0x00000F00)}}),
+                                          Call({"Game", "GetForm", {N(0x05001234)}}),
+                                          Call({"Game", "GetForm", {N(0xFD001234)}}),
+                                          Call({"Game", "GetFormEx", {N(0xFE005801u)}}),
+                                          Call({"Game", "GetForm", {V("::x")}}),
+                                          Call({"Game", "GetFormEx", {V("::y")}}),
+                                          Call({"Game", "GetFormFromFile", {N(0x05001234), S("Used.esp")}}),  // not a GetForm: AS-PEX-* ignore it
+                                          Call({"MyLib", "GetForm", {N(0x05001234)}}),                        // nor a GetForm of another class
+                                          Assign("::id", N(0x0B00ABCD)),
+                                          Call({"Game", "GetForm", {V("::id")}}),        // propagated
+                                          Call({"Game", "GetForm", {V("::MyId_var")}}),  // an auto property's default
+                                          Call({"Game", "GetForm", {V("myId")}})}}}));   // a script variable's initial value
         WriteFile(w->data + L"scripts\\gfchild.pex", ScriptOf("GfChild", {{"Game", "GetForm", {N(0x07001234)}}}, "GfParent"));
         WriteFile(w->data + L"scripts\\gfparent.pex", ScriptOf("GfParent", {{"Game", "GetFormEx", {V("::z")}}}));
         WriteFile(w->data + L"scripts\\gfunused.pex", ScriptOf("GfUnused", {{"Game", "GetForm", {N(0x06000800)}}}));
@@ -539,8 +548,8 @@ inline void RunLevels(const World& w) {
         };
         // a placed ACTI attaches GfLit: proven; three calls of each kind, the GetFormFromFile and the other class' GetForm are not sites
         const std::vector<Site> lit = sites("scripts\\gflit.pex");
-        CHECK(lit.size() == 8);
-        CHECK(count(lit, "AS-PEX-001", "proven", 2) == 3 && count(lit, "AS-PEX-002", "proven", 2) == 2 && count(lit, "AS-PEX-003", "proven", 1) == 3);
+        CHECK(lit.size() == 11);
+        CHECK(count(lit, "AS-PEX-001", "proven", 2) == 6 && count(lit, "AS-PEX-002", "proven", 2) == 2 && count(lit, "AS-PEX-003", "proven", 1) == 3);
         for (const Site& x : lit) CHECK(x.via == "REFR Used.esp:000817 -> ACTI Used.esp:0008A0 (GfActi) VMAD -> scripts\\gflit.pex");
         CHECK(detailOf(lit, "0x00001234") == "Game.GetForm(0x00001234) in GfLit.OnInit, instruction 0: load-order byte 00 is Skyrim.esm, a fixed position, so it works; "
                                               "Game.GetFormFromFile(0x001234, \"Skyrim.esm\") would be clearer");
@@ -549,7 +558,10 @@ inline void RunLevels(const World& w) {
         CHECK(detailOf(lit, "0x05001234") == "Game.GetForm(0x05001234) in GfLit.OnInit, instruction 3: load-order byte 05 (which plugin holds it depends on the load order); "
                                               "use Game.GetFormFromFile(0x001234, \"<plugin>.esp\")");
         CHECK(Has(detailOf(lit, "0xFD001234"), "instruction 4: load-order byte FD (which plugin holds it depends on the load order)"));
-        CHECK(Has(detailOf(lit, "Game.GetFormEx(0xFE005801)"), "instruction 5: load-order byte FE, light slot 0x005 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x801, \"<plugin>.esl\")"));
+        CHECK(Has(detailOf(lit, "Game.GetFormEx(0xFE005801)"), "instruction 5: load-order byte FE, light slot 0x005 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x801, \"<plugin file name>\")"));
+        CHECK(Has(detailOf(lit, "0x0B00ABCD"), "instruction 11: load-order byte 0B"));
+        CHECK(Has(detailOf(lit, "0x0C00ABCD"), "instruction 12 (the default of a property: the plugin can set another)"));
+        CHECK(Has(detailOf(lit, "0x0D00ABCD"), "instruction 13 (a script variable's initial value)"));
         CHECK(Has(detailOf(lit, "Game.GetForm(<computed FormID>)"), "instruction 6: the argument is not a constant, so its load-order byte cannot be checked statically"));
         CHECK(Has(detailOf(lit, "Game.GetFormEx(<computed FormID>)"), "instruction 7"));
         // a script that extends another: the parent is loaded with the child
@@ -569,7 +581,7 @@ inline void RunLevels(const World& w) {
         // Fixer3's calls (GetForm with the byte of Used.esp, which is the first plugin here, GetFormEx with a light slot): nothing attaches it
         const std::vector<Site> fix = sites("scripts\\fixer3.pex");
         CHECK(fix.size() == 2 && fix[0].level == "unreferenced" && fix[1].level == "unreferenced");
-        CHECK(rep.checkedScripts >= 12 && rep.scriptCalls == 8 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 2);
+        CHECK(rep.checkedScripts >= 12 && rep.scriptCalls == 11 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 2);
     }
     // what was found in the world
     CHECK(rep.conventions[1] == 2);  // FaceGen: two NPCs
@@ -610,7 +622,7 @@ inline void RunDefaults(const World& w) {
             p3 += std::string(f.rule->id) == "AS-PEX-003";
             other += f.path != "scripts\\gflit.pex" && f.path != "scripts\\gfchild.pex" && f.path != "scripts\\gfparent.pex" && f.path != "scripts\\gfarch.pex";
         }
-        CHECK(p1 == 5 && p2 == 3 && p3 == 0 && other == 0);  // GfLit 3 + 2, GfChild 1, GfParent 1, GfArch 1
+        CHECK(p1 == 8 && p2 == 3 && p3 == 0 && other == 0);  // GfLit 6 + 2, GfChild 1, GfParent 1, GfArch 1
     }
     // the first finding is the highest tier
     CHECK(!rep.findings.empty() && rep.findings.front().tier == 4);
@@ -873,8 +885,8 @@ inline void RunCli(const World& w) {
                 others += id.rfind("AS-PEX-", 0) != 0;
                 CHECK(f.Find("tier")->AsInt() == 2);
             }
-        CHECK(p1 == 5 && p2 == 3);
-        CHECK(v.Find("checked") && v.Find("checked")->Find("pex") && v.Find("checked")->Find("pex")->AsInt() >= 12 && v.Find("checked")->Find("script_form_calls")->AsInt() == 17);
+        CHECK(p1 == 8 && p2 == 3);
+        CHECK(v.Find("checked") && v.Find("checked")->Find("pex") && v.Find("checked")->Find("pex")->AsInt() >= 12 && v.Find("checked")->Find("script_form_calls")->AsInt() == 20);
         (void)others;
     }
     rc = run(pair + L" --tier 1 --loaded all --json", &out, &err);

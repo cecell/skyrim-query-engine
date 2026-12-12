@@ -273,7 +273,12 @@ bool CheckScriptCall(const ScriptFormCall& c, AssetProblem* out) {
     }
     const uint32_t raw = c.rawId, hi = raw >> 24;
     std::string text = call + "(" + Hex(raw, 8) + ") in " + where;
-    if (kind == "property_default") text += " (the default of a property: the plugin can set another)";
+    if (kind == "property_default") {
+        // Only an auto property's hidden variable (::<Property>_var, as the compiler names it) can be set by a plugin's VMAD.
+        const std::string v = Lower(c.variable);
+        const bool autoProperty = v.size() > 6 && v.compare(0, 2, "::") == 0 && v.compare(v.size() - 4, 4, "_var") == 0;
+        text += autoProperty ? " (the default of a property: the plugin can set another)" : " (a script variable's initial value)";
+    }
     if (hi <= 4) {
         static const char* const kMasters[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
         out->rule = &AssetRules()[kPexVanilla];
@@ -282,10 +287,10 @@ bool CheckScriptCall(const ScriptFormCall& c, AssetProblem* out) {
     } else if (hi == 0xFE) {
         out->rule = &AssetRules()[kPexLoadOrder];
         out->detail = text + ": load-order byte FE, light slot " + Hex((raw >> 12) & 0xFFF, 3) + " (which plugin holds it depends on the load order); use Game.GetFormFromFile(" +
-                      Hex(raw & 0xFFF, 3) + ", \"<plugin>.esl\")";
+                      Hex(raw & 0xFFF, 3) + ", \"<plugin file name>\")";
     } else if (hi == 0xFF) {
         out->rule = &AssetRules()[kPexLoadOrder];
-        out->detail = text + ": load-order byte FF, a form created during play (it exists only in that save), not a plugin's; use Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) + ", \"<plugin>.esp\") for a plugin's form";
+        out->detail = text + ": load-order byte FF, a form created during play (it exists only in that save), not a plugin's; for a plugin's form use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")";
     } else {
         out->rule = &AssetRules()[kPexLoadOrder];
         out->detail = text + ": load-order byte " + Hex(hi, 2).substr(2) + " (which plugin holds it depends on the load order); use Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) +
@@ -310,6 +315,7 @@ std::vector<AssetProblem> CheckScript(const uint8_t* d, size_t n, std::string* u
         c.ip = r.ip;
         c.kind = papyrus::pex::to_string(r.kind);
         c.rawId = static_cast<uint32_t>(r.formId);
+        c.variable = r.variable;
         AssetProblem p;
         if (CheckScriptCall(c, &p)) out.push_back(std::move(p));
     }

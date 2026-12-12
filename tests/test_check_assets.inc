@@ -178,6 +178,7 @@ void TestScriptCalls() {
     c.function = "Fn";
     c.ip = 7;
     c.kind = "property_default";
+    c.variable = "::MyId_var";
     c.rawId = 0x05012345;
     AssetProblem p;
     CHECK(CheckScriptCall(c, &p) && p.detail == "Game.GetForm(0x05012345) in Obj.Fn (state Busy), instruction 7 (the default of a property: the plugin can set another): load-order byte 05 "
@@ -362,7 +363,7 @@ void TestScriptFiles() {
         CHECK(lit05 == "Game.GetForm(0x05000800) in Lit05.OnInit, instruction 0: load-order byte 05 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x000800, \"<plugin>.esp\")");
         CHECK(comp == "Game.GetForm(<computed FormID>) in Comp.OnInit, instruction 0: the argument is not a constant, so its load-order byte cannot be checked statically; if it is built from a hard-coded id, "
                       "use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")");
-        CHECK(Has(fe, "Game.GetFormEx(0xFE001801) in LitFe.OnInit") && Has(fe, "light slot 0x001") && Has(fe, "Game.GetFormFromFile(0x801, \"<plugin>.esl\")"));
+        CHECK(Has(fe, "Game.GetFormEx(0xFE001801) in LitFe.OnInit") && Has(fe, "light slot 0x001") && Has(fe, "Game.GetFormFromFile(0x801, \"<plugin file name>\")"));
     }
     // Tier 1 (the reliable ones: the official masters' bytes) shows only when asked; --strict does not change what tier 2 does.
     v = Json(Q(mod) + L" --tier 1", &rc);
@@ -395,6 +396,41 @@ void TestScriptFiles() {
     Put(data / L"Mine.bsa", eslify5::MakeBsa({{"scripts\\mine.pex", Chars(ScriptOf("Mine", {{"Game", "GetForm", {N(0x05000800)}}}))}}));
     v = Json(Q(data / L"Mine.esp"), &rc);
     CHECK(rc == 0 && Findings(v) == (std::set<std::string>{"AS-PEX-001 Mine.bsa:scripts\\mine.pex"}) && Count(v, "pex") == 1);
+    // What the real reader makes of the other operand kinds, a call in a named state and one in a property accessor.
+    const fs::path kinds = dir / L"kinds";
+    auto one = [&](const char* name, const std::vector<Var>& vars, const std::vector<Fn>& fns) {
+        Put(kinds / L"scripts" / (skqe::platform::FromUtf8(name) + L".pex"), Chars(ScriptWith(name, vars, fns)));
+    };
+    auto getForm = [](CallArg a) { return Call({"Game", "GetForm", {std::move(a)}}); };
+    one("prop", {}, {{"OnInit", {Assign("::id", N(0x05000800)), getForm(V("::id"))}}});
+    // a jump lands on the call and there is a second write: not known
+    one("joined", {}, {{"OnInit", {Assign("::id", N(0x05000800)), Jmp(2), Assign("::id", N(0x05000801)), getForm(V("::id"))}}});
+    one("cast", {}, {{"OnInit", {Cast("::id", N(0x05000800)), getForm(V("::id"))}}});
+    one("autoprop", {{"::MyId_var", 0x05000800}}, {{"OnInit", {getForm(V("::MyId_var"))}}});
+    one("plainvar", {{"myId", 0x05000800}}, {{"OnInit", {getForm(V("myId"))}}});
+    one("litff", {}, {{"OnInit", {getForm(N(0xFF000800u))}}});
+    one("stated", {}, {{"OnActivate", {getForm(N(0x05000800))}, "Busy"}});
+    one("getter", {}, {{"Target", {getForm(N(0x05000800))}, "", true}});
+    v = Json(Q(kinds), &rc);
+    std::map<std::string, std::string> got;
+    if (const Value* list = v.Find("findings"))
+        for (const Value& f : list->Items()) {
+            const std::string file = f.Find("file")->AsString();
+            const size_t at = file.find_last_of("/\\");
+            got[file.substr(at == std::string::npos ? 0 : at + 1)] = f.Find("id")->AsString() + " " + f.Find("detail")->AsString();
+        }
+    const std::string advice = ": load-order byte 05 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x000800, \"<plugin>.esp\")";
+    const std::string computed = ": the argument is not a constant";
+    CHECK(rc == 0 && got.size() == 8);
+    CHECK(got["prop.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in prop.OnInit, instruction 1" + advice);
+    CHECK(Has(got["joined.pex"], "AS-PEX-002 ") && Has(got["joined.pex"], "instruction 3" + computed));
+    CHECK(Has(got["cast.pex"], "AS-PEX-002 ") && Has(got["cast.pex"], "instruction 1" + computed));
+    CHECK(got["autoprop.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in autoprop.OnInit, instruction 0 (the default of a property: the plugin can set another)" + advice);
+    CHECK(got["plainvar.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in plainvar.OnInit, instruction 0 (a script variable's initial value)" + advice);
+    CHECK(got["litff.pex"] == "AS-PEX-001 Game.GetForm(0xFF000800) in litff.OnInit, instruction 0: load-order byte FF, a form created during play (it exists only in that save), "
+                              "not a plugin's; for a plugin's form use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")");
+    CHECK(got["stated.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in stated.OnActivate (state Busy), instruction 0" + advice);
+    CHECK(got["getter.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in getter.Target.get, instruction 0" + advice);
     fs::remove_all(dir, ec);
 }
 

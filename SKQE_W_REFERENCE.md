@@ -1641,7 +1641,7 @@ position differs per installation, so a hard-coded id can point at another plugi
 masters (Skyrim.esm, Update.esm, Dawnguard.esm, HearthFires.esm, Dragonborn.esm, bytes 00-04) always load first in that order. Use
 `Game.GetFormFromFile(<object id>, "<plugin>.esp")` instead. Creation Club content has no fixed position either: its .esm masters take slots from 05 up (by Skyrim.ccc and what is installed) and its .esl files are light plugins in the FE slot, so both are AS-PEX-001. Byte FF is the range of forms created during play, kept in the save, so a literal FF id depends on the save.
 One finding per call site: the script, the object, function and state, the instruction, the literal id (or `<computed FormID>`),
-and the advice. A literal is a constant at the call, a local assigned a constant, or an auto property's default value. Only
+and the advice. A literal is a constant at the call, a local assigned a constant, or the initial value of an auto property or of a script variable the script never assigns (the finding says which: a plugin can set another value for a property, not for a plain variable). Only
 `Game.GetForm` and `Game.GetFormEx` count (not `GetFormFromFile`, nor another class's `GetForm`). A script the Papyrus reader
 refuses is not checked (a note counts them). AS-PEX-003 is tier 1: it is shown only with `--tier 1` or `--tier 1-4`.
 
@@ -1698,9 +1698,9 @@ dynamic` for a computed one), no script is read. A script is as loaded as a reco
 edge from a record to every script its VMAD names (`asset_refs`, scripts and fragments) and from a script to the script it extends
 (`pex.parent_path`: the parent's code runs with the child's). So a script is `proven` when a used record attaches it, directly or
 through a child, `unused-records` when only records nothing uses attach it, `overridden-only` when only an overridden version of a
-record does, `unreferenced` when nothing does, `not-winner` for a copy another one beats. Limits: a script that no record attaches but
-another script starts (`new`, a cast to another script type, a global function called from an attached script) is `unreferenced`
-here and not shown by default (`--loaded all` shows it; a note counts such calls); scripts attached at run time by an SKSE
+record does, `unreferenced` when nothing does, `not-winner` for a copy another one beats. Limits: global-function libraries are not followed
+(a script that no record attaches and that attached scripts only call global functions of, such as a shared `GetForm` helper, is `unreferenced`
+here) and not shown by default (`--loaded all` shows it; a note counts such calls); scripts attached at run time by an SKSE
 plugin are not seen either. AS-PEX-001 and AS-PEX-002 are tier 2, so they never change the exit code.
 A mesh the build recorded as `nif body: truncated` is AS-NIF-002
 from the facts alone. The numbers of script-fetched and possibly fetched forms count distinct forms. A chain starts at a script
