@@ -36,7 +36,8 @@ std::map<std::string, std::string> E4Tree(const std::filesystem::path& dir) {
     return m;
 }
 
-// The project folder of a plugin in an out folder (the last one by name); `dry`: the _dry-run ones or the others.
+// The project folder of a plugin in an out folder (the last one by name: use it only where one run made the folder, E4ProjectOfRun otherwise);
+// `dry`: the _dry-run ones or the others.
 std::filesystem::path E4Project(const std::filesystem::path& out, bool dry, const wchar_t* plugin = L"Test.esp") {
     std::filesystem::path found;
     std::error_code ec;
@@ -48,6 +49,19 @@ std::filesystem::path E4Project(const std::filesystem::path& out, bool dry, cons
         if (n.rfind(std::wstring(plugin) + L"_", 0) == 0 && isDry == dry && (found.empty() || e.path() > found)) found = e.path();
     }
     return found;
+}
+
+// The project folder one run wrote, from that run's own output ("  manifest <project>\out_manifest.json"). A project folder name is the
+// local time of the run (and _2, _3 for a second one in the same second), so the name order is the run order only while the wall clock
+// never steps back: WSL2 steps it back by about a second when it re-syncs with the host, which made the later run's folder sort first
+// and E4Project pick the run that stopped. Empty when the output names none (a run that stopped before its manifest, a dry run).
+std::filesystem::path E4ProjectOfRun(const std::string& runOutput) {
+    const std::string key = "  manifest ";
+    const size_t at = runOutput.find(key);
+    if (at == std::string::npos) return {};
+    size_t end = runOutput.find_first_of("\r\n", at);
+    if (end == std::string::npos) end = runOutput.size();
+    return std::filesystem::path(E4Widen(runOutput.substr(at + key.size(), end - at - key.size()))).parent_path();
 }
 
 // The plan fixtures of phase 2: Test.esp (5 records), Act (update), Inact (update, not in the load order), Anom (injects),
@@ -345,7 +359,9 @@ void TestEslifyRunBackup() {
     CHECK(!std::filesystem::exists(o / L"Test.esp"));
     out = E4RunBoth(E4Run(temp, o, L"--replace-catalog-map"), &rc);
     CHECK(rc == 0);
-    const auto proj = E4Project(o, false);
+    // (the second run's own project: the stopped first run has one too, and the name order of the two is the clock's)
+    const auto proj = E4ProjectOfRun(out);
+    CHECK(!proj.empty() && std::filesystem::exists(proj / L"out_manifest.json") && proj.parent_path() == o / L"ESLification" / L"projects");
     const std::string oldMap = "an older map", oldJson = "{}";
     CHECK(ReadBytes(proj / L"backup" / L"ESLification" / L"Test.esp_FormIDMap.txt") == Bytes(oldMap.begin(), oldMap.end()));
     CHECK(ReadBytes(proj / L"backup" / L"ESLification" / L"Test.esp.json") == Bytes(oldJson.begin(), oldJson.end()));
