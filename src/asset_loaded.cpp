@@ -272,13 +272,13 @@ bool CheckLoadedPair(const std::wstring& pluginDb, const std::wstring& assetsDb,
                 *size = p1 == std::string::npos ? std::string() : l.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1);
                 *time = p2 == std::string::npos ? std::string() : l.substr(p2 + 1);
             };
-            auto when = [](const std::string& unix) {
-                if (unix.empty() || unix == "-") return std::string("-");
+            auto when = [](const std::string& secs) {
+                if (secs.empty() || secs == "-") return std::string("-");
                 std::tm t{};
-                platform::UtcTime(static_cast<std::time_t>(std::strtoll(unix.c_str(), nullptr, 10)), &t);
+                platform::UtcTime(static_cast<std::time_t>(std::strtoll(secs.c_str(), nullptr, 10)), &t);
                 char buf[64];
                 snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d UTC", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
-                return std::string(buf) + " (" + unix + ")";
+                return std::string(buf) + " (" + secs + ")";
             };
             std::string n1, s1, t1, n2, s2, t2;
             cells(line1, &n1, &s1, &t1);
