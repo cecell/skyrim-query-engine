@@ -54,6 +54,13 @@ bool CorpusListFiles(const std::wstring& in, const std::wstring& reference, bool
 // are by name (owner_names; form_key = name_no * 2^24 + object ID, always 24 bits), no winners, and none of the
 // load-order extras (eslable, missing_masters, invalid_refs, itm, deleted). Persistent refs of a world's persistent
 // cell are mapped to the grid cell they stand in (ref_cells, grid_cells).
+//
+// asset_refs: this SQLite corpus (BuildCorpusDb) and the PostgreSQL corpus (`skqe corpus add`, DecodeCorpusPlugin) do not hold
+// the same asset_refs rows for one plugin. This builder fills the table with build-db's own BuildAssetRefs (schema 20): one row
+// per occurrence of a name (no merging), the .xwm alternative of a .wav, and the DEBR / LENS / WRLD / RGDL fields. The
+// PostgreSQL decoder keeps the older reading (AssetColumn without `extended`): one row per distinct name per cell, no alternative
+// rows, none of those four field groups, and its own table layout (data/corpus_pg_schema.sql, unchanged). Counts and rows of the
+// two corpora therefore differ for the same plugin; one cannot be used to verify the other.
 struct CorpusDbOptions {
     std::wstring in, out, reference;
     std::wstring patterns;  // empty = src/data_files.h's places

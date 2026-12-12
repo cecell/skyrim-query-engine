@@ -1,4 +1,4 @@
-"""Makes temp copies of the tiny schema-19 databases with a few HAND-INJECTED rows so the three texture
+"""Makes temp copies of the tiny schema-20 databases (plugin database schema 20, assets database schema 7) with a few HAND-INJECTED rows so the three texture
 questions have something to answer (the tiny Data folder has no mesh and no record that names a texture):
 
   assets:  a loose mesh meshes\\tiny\\sword.nif whose textures are textures\\tiny\\a.dds (slot 0) and a
@@ -13,7 +13,7 @@ import shutil
 import sqlite3
 import sys
 
-TINY = r"C:\dbwork\panels\skqe-test-data\schema19"
+TINY = r"C:\dbwork\panels\skqe-test-data\schema20"  # regenerate: skqe_tests.exe --make-tiny <folder>
 
 
 def main():
@@ -36,8 +36,8 @@ def main():
     stage_root = a.execute("SELECT max(root_id) + 1 FROM roots").fetchone()[0]
     a.execute("INSERT INTO paths(path_id,path,dir,name,ext,kind) VALUES(?,'meshes\\tiny\\sword.nif','meshes\\tiny','sword.nif','nif','mesh')", (mesh_path,))
     a.execute("INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(?,?,1,NULL,900,1795117078,1,1)", (mesh_file, mesh_path))
-    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(?,0,'BSShaderTextureSet',0,'textures\\tiny\\a.dds',?)", (mesh_file, tex))
-    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(?,1,'BSShaderTextureSet',1,'textures\\tiny\\a_n.dds',NULL)", (mesh_file,))
+    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,raw,name,path_id) VALUES(?,0,'BSShaderTextureSet',0,'textures\\tiny\\a.dds','textures\\tiny\\a.dds','a.dds',?)", (mesh_file, tex))
+    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,raw,name,path_id) VALUES(?,1,'BSShaderTextureSet',1,'textures\\tiny\\a_n.dds','textures\\tiny\\a_n.dds','a_n.dds',NULL)", (mesh_file,))
     # a staging root (one folder per mod) with its own loose copy of a.dds, winning over the Data copy
     a.execute("INSERT INTO roots(root_id,kind,name,path,priority,file_count,total_size) VALUES(?,'staging','Tiny Mod A','C:\\stage\\Tiny Mod A\\',1,1,136)", (stage_root,))
     a.execute("UPDATE files SET is_winner=0 WHERE file_id=?", (loose,))
@@ -50,8 +50,11 @@ def main():
     assert arm and wea, "ref_paths has no ARMO ICON / WEAP MODL row"
     assert p.execute("SELECT 1 FROM forms WHERE form_key=2051 AND plugin_no=0 AND type='ARMO'").fetchone(), "no ARMO TinyCuirass"
     assert p.execute("SELECT 1 FROM forms WHERE form_key=2049 AND plugin_no=1 AND type='WEAP'").fetchone(), "no WEAP TinySword in TinyPatch"
-    p.execute("INSERT INTO asset_refs(form_key,plugin_no,path,path_id) VALUES(2051,0,'textures\\tiny\\a.dds',?)", (arm[0],))
-    p.execute("INSERT INTO asset_refs(form_key,plugin_no,path,path_id) VALUES(2049,1,'meshes\\tiny\\sword.nif',?)", (wea[0],))
+    # schema 20 rows: one plain name per row, with the form's forms.id, the position, the kind, the name as the plugin stores it and
+    # the file name alone (the lookups of dbq's texture and file questions go through `name`)
+    for key, plug, path, field, kind, name in ((2051, 0, 'textures\\tiny\\a.dds', arm[0], 'texture', 'a.dds'), (2049, 1, 'meshes\\tiny\\sword.nif', wea[0], 'mesh', 'sword.nif')):
+        fid = p.execute("SELECT id FROM forms WHERE form_key=? AND plugin_no=?", (key, plug)).fetchone()[0]
+        p.execute("INSERT INTO asset_refs(form_key,plugin_no,path,path_id,form_id,idx,kind,raw,name,alt) VALUES(?,?,?,?,?,0,?,?,?,0)", (key, plug, path, field, fid, kind, path, name))
     p.commit()
     p.close()
     print("wrote", out)

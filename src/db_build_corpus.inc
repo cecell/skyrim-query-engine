@@ -549,7 +549,9 @@ CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const Pattern
             sink->FieldRow(r.table, r.cells);
             const TableDef& td = schema.tables()[static_cast<size_t>(r.table)];
             if (td.IsHeader()) continue;  // the TES4 header: not a form (BuildAssetRefs keys its rows 0)
-            // BuildAssetRefs, for this row.
+            // The older reading of build-db's asset_refs (AssetColumn without `extended`, a distinct name once per cell, no .xwm
+            // alternative rows, no DEBR / LENS / WRLD / RGDL fields): what the PostgreSQL corpus holds. BuildCorpusDb (the SQLite
+            // corpus) fills asset_refs with BuildAssetRefs instead (schema 20), so the two differ; see corpus.h.
             for (const AssetCol& a : assetCols[static_cast<size_t>(r.table)]) {
                 if (a.cell >= r.cells.size() || !CellText(r.cells[a.cell], &text)) continue;
                 names.clear();
