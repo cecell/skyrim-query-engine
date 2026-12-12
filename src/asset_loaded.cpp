@@ -860,12 +860,15 @@ bool LoadFileGraph(sqlite3* ph, sqlite3* ah, World* w, std::string* error) {
             w->recFiles.push_back(rf);
         }
     }
-    // File -> file: textures a mesh names, files its extra data names, files a Havok file names (resolved under a project).
+    // File -> file: textures a mesh names, files its extra data names, files a Havok file names (resolved under a project), the script a
+    // script extends.
     {
         std::vector<std::pair<uint32_t, uint32_t>> pairs;
         for (const char* sql : {"SELECT file_id, path_id FROM nif_textures WHERE path_id IS NOT NULL",
                                 "SELECT file_id, path_id FROM nif_refs WHERE path_id IS NOT NULL",
-                                "SELECT file_id, path_id FROM hkx_refs WHERE project_file_id IS NOT NULL AND path_id IS NOT NULL"}) {
+                                "SELECT file_id, path_id FROM hkx_refs WHERE project_file_id IS NOT NULL AND path_id IS NOT NULL",
+                                // a script that extends another runs the parent's code too: the parent loads with the child
+                                "SELECT x.file_id, q.path_id FROM pex x JOIN paths q ON q.path = x.parent_path WHERE x.parent_path IS NOT NULL"}) {
             Sql q(ah, sql, error);
             if (!q.ok()) return false;
             while (q.Next()) {
@@ -1379,7 +1382,7 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
         if (bad > 0)
             out->notes.push_back(std::to_string(bad) +
                                  " winning script(s) could not be read for their form lookups (files.error 'pex calls: ...'): a form only they fetch is not counted as loaded, "
-                                 "so some files may show as less than proven");
+                                 "so some files may show as less than proven, and their Game.GetForm calls (AS-PEX-*) are not checked");
     }
     if (sites.unresolved)
         out->notes.push_back(std::to_string(sites.unresolved) +
@@ -1469,7 +1472,48 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
                   "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, d.file_id, d.width, d.height, d.format, d.dxgi, d.mips, d.is_cubemap, d.is_dx10, d.array_size, f.error "
                   "FROM files f JOIN paths p ON p.path_id = f.path_id LEFT JOIN dds d ON d.file_id = f.file_id WHERE p.ext = 'dds' AND f.in_data = 1"))
         return false;
-    say("facts: " + std::to_string(cands.size()) + " files to look at (of " + std::to_string(out->checked[0] + out->checked[1] + out->checked[2]) + " winning nif, hkx, dds)");
+    // Scripts: every Game.GetForm / Game.GetFormEx call site (pex_form_refs holds one row per call: the literal or "dynamic"), judged from
+    // the rows alone; no script is read. A script is as loaded as a record that attaches it (VMAD) makes it, through the file graph.
+    {
+        Sql q(adb.h,
+              "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, r.object, r.state, r.function, r.ip, r.callee, r.kind, r.raw_id "
+              "FROM pex_form_refs r JOIN files f ON f.file_id = r.file_id JOIN paths p ON p.path_id = f.path_id "
+              "WHERE f.in_data = 1 AND r.plugin_kind = 'none' AND lower(r.callee) IN ('game.getform', 'game.getformex') ORDER BY r.file_id, r.idx",
+              error);
+        if (!q.ok()) return false;
+        uint32_t current = 0;
+        while (q.Next()) {
+            const uint32_t file = static_cast<uint32_t>(q.I(0));
+            if (cands.empty() || cands.back().type != 3 || file != current) {
+                Cand c;
+                c.file = file;
+                c.type = 3;
+                c.winner = q.I(1) != 0;
+                c.archive = q.Null(2) ? 0 : static_cast<uint32_t>(q.I(2));
+                c.root = q.I(3);
+                c.size = static_cast<uint64_t>(q.I(4));
+                c.path = q.S(5);
+                c.ext = "pex";
+                c.level = LevelOf(*w, c.file, c.winner);
+                cands.push_back(std::move(c));
+                current = file;
+            }
+            ScriptFormCall call;
+            call.object = q.Null(6) ? "" : q.S(6);
+            call.state = q.Null(7) ? "" : q.S(7);
+            call.function = q.Null(8) ? "" : q.S(8);
+            call.ip = static_cast<uint32_t>(q.I(9));
+            call.callee = q.S(10);
+            call.kind = q.S(11);
+            call.rawId = q.Null(12) ? 0 : static_cast<uint32_t>(q.I(12));
+            AssetProblem p;
+            if (CheckScriptCall(call, &p)) cands.back().verdict.problems.push_back(std::move(p));
+        }
+        Sql n(adb.h, "SELECT count(*) FROM files f JOIN paths p ON p.path_id = f.path_id WHERE p.ext = 'pex' AND f.is_winner = 1 AND f.in_data = 1", error);
+        if (n.ok() && n.Next()) out->checkedScripts = static_cast<uint64_t>(n.I(0));
+    }
+    say("facts: " + std::to_string(cands.size()) + " files to look at (of " + std::to_string(out->checked[0] + out->checked[1] + out->checked[2]) + " winning nif, hkx, dds, and " +
+        std::to_string(out->checkedScripts) + " winning scripts)");
 
     auto permitted = [&](Loaded l) {
         return opt.show == LoadedFilter::All || l == Loaded::Proven || (opt.show == LoadedFilter::Possible && l == Loaded::PossibleScript);
@@ -1601,6 +1645,19 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
         if (a.path != b.path) return a.path < b.path;
         return a.file < b.file;
     });
+    {
+        // What the script level means: only a record's VMAD (or a script that extends the script) attaches a script here.
+        uint64_t unreferenced = 0;
+        for (const auto& c : cands) {
+            if (c.type != 3) continue;
+            out->scriptCalls += c.verdict.problems.size();
+            if (c.level == Loaded::Unreferenced) unreferenced += c.verdict.problems.size();
+        }
+        if (unreferenced)
+            out->notes.push_back(std::to_string(unreferenced) +
+                                 " Game.GetForm / GetFormEx call(s) sit in scripts no record attaches (no VMAD names them, no attached script extends them): a script another script "
+                                 "starts (new, Cast, a global function) looks like this, so they are not shown by default (--loaded all)");
+    }
     out->peakMegabytes = PeakMegabytes();
     return true;
 }

@@ -1596,14 +1596,15 @@ Never into the game's folder or a game Data folder. Library: `src/edit/strings_j
 
 ## Asset files: `check-assets`
 
-`skqe-w check-assets <folder | file.nif|.hkx|.dds | archive.bsa | plugin>... [--data <Data>] [--tier 2-4] [--strict] [--json] [--csv <file>] [--summary] [--threads N]`
+`skqe-w check-assets <folder | file.nif|.hkx|.dds|.pex | archive.bsa | plugin>... [--data <Data>] [--tier 2-4] [--strict] [--json] [--csv <file>] [--summary] [--threads N]`
 looks for asset files that Skyrim Special Edition cannot use, or may not. Read-only; only headers and block tables are
-read, nothing is decoded or converted. `skqe-w check-assets --list-checks [--json]` prints the table below.
+read, nothing is decoded or converted (compiled scripts are read whole with the Papyrus reader, skqe-papyrus-tools).
+`skqe-w check-assets --list-checks [--json]` prints the table below.
 
 Inputs (several may be mixed; a file named twice is checked once):
-- a folder: every `.nif`, `.hkx` and `.dds` under it, and every `.bsa` under it (linked folders are not followed);
-- a `.nif`, `.hkx` or `.dds` file, or a `.bsa`;
-- a plugin: the archives the game loads because of its name (`<name>.bsa`, `<name> - Textures.bsa` beside it) and the
+- a folder: every `.nif`, `.hkx`, `.dds` and `.pex` under it, and every `.bsa` under it (linked folders are not followed);
+- a `.nif`, `.hkx`, `.dds` or `.pex` file, or a `.bsa`;
+- a plugin: the archives the game loads because of its name (`<name>.bsa`, `<name> - Textures.bsa` beside it, scripts in them included) and the
   loose folders named after it, `meshes\actors\character\facegendata\facegeom\<plugin>\` and
   `textures\actors\character\facegendata\facetint\<plugin>\`. Other loose files belong to no plugin by any rule:
   give the mod's folder. A bare plugin name is looked for in `--data`.
@@ -1631,11 +1632,23 @@ Creation Club ones: 25433 meshes, 7705 Havok files, 35665 textures) the check fi
 | AS-DDS-007 | 1 | width or height not a power of two | 2 |
 | AS-DDS-008 | 1 | not square (normal; there is no such requirement) | 1085 |
 | AS-DDS-009 | 2 | a 24-bit RGB texture outside a `tintmasks` folder (Bethesda's 188 face tint masks are 24-bit and not reported) | 0 |
+| AS-PEX-001 | 2 | `Game.GetForm` / `Game.GetFormEx` with a hard-coded FormID whose load-order byte is 05-FD, FE (light slot) or FF | 0 |
+| AS-PEX-002 | 2 | `Game.GetForm` / `Game.GetFormEx` with a computed FormID (cannot be checked statically) | 0 |
+| AS-PEX-003 | 1 | `Game.GetForm` / `Game.GetFormEx` with a hard-coded FormID whose byte is 00-04 (the five official masters: reliable) | 2 scripts, 8 calls |
+
+Script checks (AS-PEX-*): `Game.GetForm(id)` takes a runtime FormID whose top byte is the plugin's position in the load order. That
+position differs per installation, so a hard-coded id can point at another plugin's form, or at nothing; only the five official
+masters (Skyrim.esm, Update.esm, Dawnguard.esm, HearthFires.esm, Dragonborn.esm, bytes 00-04) always load first in that order. Use
+`Game.GetFormFromFile(<object id>, "<plugin>.esp")` instead. Creation Club masters have no fixed position, so they are AS-PEX-001.
+One finding per call site: the script, the object, function and state, the instruction, the literal id (or `<computed FormID>`),
+and the advice. A literal is a constant at the call, a local assigned a constant, or an auto property's default value. Only
+`Game.GetForm` and `Game.GetFormEx` count (not `GetFormFromFile`, nor another class's `GetForm`). A script the Papyrus reader
+refuses is not checked (a note counts them). AS-PEX-003 is tier 1: it is shown only with `--tier 1` or `--tier 1-4`.
 
 Output: a text report (the findings under their check, then the counts), `--summary` the counts only; `--json` an
 object with `tiers`, `checked`, `seconds`, `counts` (every check that found something, with `shown`), `findings`
-(`id`, `tier`, `tier_name`, `file`, `entry` for a file in an archive, `detail`), `errors` and `notes`; `--csv <file>`
-the shown findings (`tier,id,file,entry,detail,what`). The CSV is the only file written: never into the game's folder
+(`id`, `tier`, `tier_name`, `file`, `entry` for a file in an archive, `detail`, `loaded`), `errors` and `notes`; `--csv <file>`
+the shown findings (`tier,id,file,entry,detail,what,loaded,via,records`; `unknown` and two empty columns in file mode). The CSV is the only file written: never into the game's folder
 or `--data`, and never under a game file's name.
 
 Exit: 1 when a tier 4 finding is reported (with `--strict`, a tier 3 one too); a tier left out by `--tier` does not
@@ -1654,7 +1667,7 @@ load order's plugins (name, size, write time) in `skqe_meta.load_order_plugins` 
 database's `plugins` table (a mod update between the two builds is refused, naming the first plugin that differs; an assets database
 from before this check is refused with "rebuild"). Checked first; a mismatch is refused with the way out. `--csv` and the output folder of `--build`
 are never written inside the Data folder the databases were built from. A winning script the Papyrus reader refuses (`files.error` `pex calls: ...`)
-loses its form lookups; a note counts them.
+loses its form lookups (and its AS-PEX-* findings); a note counts them.
 
 Used forms (reachable from the roots over the form references of the winning records): placed objects (REFR ACHR PGRE PHZD PMIS
 PARW PBAR PBEA PCON PFLA; initially disabled ones count, deleted ones do not), CELL, WRLD, LAND, LSCR, COBJ, IDLE, SMBN, SMQN,
@@ -1680,6 +1693,15 @@ The checks and their IDs are the file mode's. Findings come from the facts the a
 pointer size and validity, dds header and size); a file the facts cannot settle (damaged or unlisted, or a mesh that may hold a
 skinned NiTriShape) is read again whatever `--loaded` and `--tier` ask for (they only choose what is shown), so every run gives a
 file the same verdict and the same counts per check ID and level. A copy of a path that does not win is read the same way (a mesh the facts call `both` may hold a skinned shape).
+Scripts (AS-PEX-*): the call sites come from `pex_form_refs` (one row per Game.GetForm / GetFormEx call, the literal in `raw_id`, `kind
+dynamic` for a computed one), no script is read. A script is as loaded as a record that attaches it makes it: the file graph has an
+edge from a record to every script its VMAD names (`asset_refs`, scripts and fragments) and from a script to the script it extends
+(`pex.parent_path`: the parent's code runs with the child's). So a script is `proven` when a used record attaches it, directly or
+through a child, `unused-records` when only records nothing uses attach it, `overridden-only` when only an overridden version of a
+record does, `unreferenced` when nothing does, `not-winner` for a copy another one beats. Limits: a script that no record attaches but
+another script starts (`new`, a cast to another script type, a global function called from an attached script) is `unreferenced`
+here and not shown by default (`--loaded all` shows it; a note counts such calls); scripts attached at run time by an SKSE
+plugin are not seen either. AS-PEX-001 and AS-PEX-002 are tier 2, so they never change the exit code.
 A mesh the build recorded as `nif body: truncated` is AS-NIF-002
 from the facts alone. The numbers of script-fetched and possibly fetched forms count distinct forms. A chain starts at a script
 only for a form nothing else reaches; the chain of an overridden-only file names the plugin that holds the version and the one

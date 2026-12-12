@@ -599,7 +599,7 @@ if(SKQE_EDIT)
     if(MSVC)
         target_compile_options(skqeedit_tests PRIVATE /bigobj)
     endif()  # one translation unit holds every test
-    target_link_libraries(skqeedit_tests PRIVATE skqe_edit asset::metadata bsa::reader)
+    target_link_libraries(skqeedit_tests PRIVATE skqe_edit asset::metadata bsa::reader skqe::papyrus)  # (the check-assets pex fixtures are written with its writer)
     skqe_use_allocator(skqeedit_tests)
     if(SKQE_NIF_ON)
         target_include_directories(skqeedit_tests PRIVATE ${SKQE_NIF_FFI_CRATE}/include)

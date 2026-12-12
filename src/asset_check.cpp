@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
@@ -13,6 +14,7 @@
 
 #include <asset/metadata.hpp>
 #include <bsa/reader.hpp>
+#include <papyrus/analysis.hpp>
 
 #include "asset_build.h"
 #include "pattern_value.h"
@@ -44,6 +46,9 @@ enum RuleIndex {
     kDds24Bit,
     kHkxTagfile,
     kNifLeSkinned,
+    kPexLoadOrder,
+    kPexComputed,
+    kPexVanilla,
     kRuleCount
 };
 
@@ -75,6 +80,15 @@ const AssetRule kRules[] = {
     {"AS-HKX-003", 1, "hkx", "Havok tagfile instead of a packfile", "rare, but Bethesda ships some (Creation Club fishing)"},
     {"AS-NIF-004", 3, "nif", "skinned mesh still in the LE layout (NiTriShape with a skin, no strips)",
      "reported to be invisible or to crash in SE until converted; not proven here"},
+    {"AS-PEX-001", 2, "pex", "Game.GetForm / GetFormEx with a hard-coded FormID whose load-order byte is 05-FD or FE (the light slot)",
+     "Game.GetForm takes a runtime FormID whose top byte is the plugin's position in the load order; that position differs per installation, so a hard-coded id can point at another "
+     "plugin's form or at nothing: use Game.GetFormFromFile(<object id>, \"<plugin>.esp\") instead"},
+    {"AS-PEX-002", 2, "pex", "Game.GetForm / GetFormEx with a computed FormID (cannot be checked statically)",
+     "the argument is not a constant, so its load-order byte cannot be known from the script; if it is built from a hard-coded id it is as unreliable as AS-PEX-001 (use "
+     "Game.GetFormFromFile(<object id>, \"<plugin>.esp\")), if it comes from a form's own GetFormID() it is fine"},
+    {"AS-PEX-003", 1, "pex", "Game.GetForm / GetFormEx with a hard-coded FormID whose load-order byte is 00-04 (an official master)",
+     "reliable: Skyrim.esm, Update.esm, Dawnguard.esm, HearthFires.esm and Dragonborn.esm always load first in this order, so the byte is fixed; Game.GetFormFromFile(<object id>, "
+     "\"<master>.esm\") is clearer about which plugin is meant"},
 };
 static_assert(sizeof(kRules) / sizeof(kRules[0]) == kRuleCount, "one row per RuleIndex");
 
@@ -227,18 +241,90 @@ bool InTintMaskFolder(const std::string& path) {
     return p.find("\\tintmasks\\") != std::string::npos;
 }
 
+// ---- pex ----
+
+std::string Hex(uint32_t v, int digits) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "0x%0*X", digits, v);
+    return buf;
+}
+
 }  // namespace
+
+bool CheckScriptCall(const ScriptFormCall& c, AssetProblem* out) {
+    const size_t dot = c.callee.rfind('.');
+    const std::string cls = dot == std::string::npos ? std::string() : Lower(c.callee.substr(0, dot));
+    const std::string fn = Lower(dot == std::string::npos ? c.callee : c.callee.substr(dot + 1));
+    if (cls != "game" || (fn != "getform" && fn != "getformex")) return false;
+    const std::string call = fn == "getform" ? "Game.GetForm" : "Game.GetFormEx";
+    std::string where = c.object;
+    if (!c.function.empty()) where += (where.empty() ? "" : ".") + c.function;
+    if (!c.state.empty()) where += " (state " + c.state + ")";
+    where += ", instruction " + std::to_string(c.ip);
+    std::string kind = c.kind;
+    for (char& ch : kind)
+        if (ch == '-') ch = '_';
+    if (kind == "dynamic") {
+        out->rule = &AssetRules()[kPexComputed];
+        out->detail = call + "(<computed FormID>) in " + where + ": the argument is not a constant, so its load-order byte cannot be checked statically; "
+                      "if it is built from a hard-coded id, use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")";
+        return true;
+    }
+    const uint32_t raw = c.rawId, hi = raw >> 24;
+    std::string text = call + "(" + Hex(raw, 8) + ") in " + where;
+    if (kind == "property_default") text += " (the default of a property: the plugin can set another)";
+    if (hi <= 4) {
+        static const char* const kMasters[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
+        out->rule = &AssetRules()[kPexVanilla];
+        out->detail = text + ": load-order byte " + Hex(hi, 2).substr(2) + " is " + kMasters[hi] + ", a fixed position, so it works; Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) +
+                      ", \"" + kMasters[hi] + "\") would be clearer";
+    } else if (hi == 0xFE) {
+        out->rule = &AssetRules()[kPexLoadOrder];
+        out->detail = text + ": load-order byte FE, light slot " + Hex((raw >> 12) & 0xFFF, 3) + " (which plugin holds it depends on the load order); use Game.GetFormFromFile(" +
+                      Hex(raw & 0xFFF, 3) + ", \"<plugin>.esl\")";
+    } else if (hi == 0xFF) {
+        out->rule = &AssetRules()[kPexLoadOrder];
+        out->detail = text + ": load-order byte FF, a form created in play, not a plugin's; use Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) + ", \"<plugin>.esp\") for a plugin's form";
+    } else {
+        out->rule = &AssetRules()[kPexLoadOrder];
+        out->detail = text + ": load-order byte " + Hex(hi, 2).substr(2) + " (which plugin holds it depends on the load order); use Game.GetFormFromFile(" + Hex(raw & 0xFFFFFF, 6) +
+                      ", \"<plugin>.esp\")";
+    }
+    return true;
+}
+
+std::vector<AssetProblem> CheckScript(const uint8_t* d, size_t n, std::string* unreadable) {
+    std::vector<AssetProblem> out;
+    papyrus::pex::Script script;
+    if (const papyrus::pex::Status st = papyrus::pex::read(d, n, script); st != papyrus::pex::Status::Ok) {
+        if (unreadable) *unreadable = papyrus::pex::to_string(st);
+        return out;
+    }
+    for (const auto& r : papyrus::pex::find_form_refs(script)) {
+        ScriptFormCall c;
+        c.callee = r.callee;
+        c.object = r.object;
+        c.state = r.state;
+        c.function = r.function;
+        c.ip = r.ip;
+        c.kind = papyrus::pex::to_string(r.kind);
+        c.rawId = static_cast<uint32_t>(r.formId);
+        AssetProblem p;
+        if (CheckScriptCall(c, &p)) out.push_back(std::move(p));
+    }
+    return out;
+}
 
 const std::vector<AssetRule>& AssetRules() {
     static const std::vector<AssetRule> rules(std::begin(kRules), std::end(kRules));
     return rules;
 }
 
-bool IsCheckedAsset(const std::string& ext) { return ext == "nif" || ext == "hkx" || ext == "dds"; }
+bool IsCheckedAsset(const std::string& ext) { return ext == "nif" || ext == "hkx" || ext == "dds" || ext == "pex"; }
 
 size_t AssetBytesNeeded(const std::string& ext) {
     if (ext == "dds") return asset::kDdsProbeBytes;
-    if (ext == "nif" || ext == "hkx") return kWholeCap;
+    if (ext == "nif" || ext == "hkx" || ext == "pex") return kWholeCap;
     return 0;
 }
 
@@ -247,6 +333,7 @@ std::vector<AssetProblem> CheckAsset(const std::string& ext, const uint8_t* d, s
     if (ext == "nif") CheckNif(d, n, &out);
     else if (ext == "hkx") CheckHkx(d, n, &out);
     else if (ext == "dds") CheckDds(d, n, fileSize, InTintMaskFolder(path), &out);
+    else if (ext == "pex") out = CheckScript(d, n);
     return out;
 }
 
@@ -509,7 +596,7 @@ bool PlanInputs(const AssetCheckOptions& opt, Plan* plan, std::string* error) {
             return false;
         }
         if (!dir && !plugin && ext != "bsa" && !IsCheckedAsset(ext)) {
-            *error = platform::ToUtf8(in) + ": not a folder, a .nif / .hkx / .dds, a .bsa or a plugin";
+            *error = platform::ToUtf8(in) + ": not a folder, a .nif / .hkx / .dds / .pex, a .bsa or a plugin";
             return false;
         }
         inputs.push_back({p, ext, dir});
@@ -527,12 +614,13 @@ bool PlanInputs(const AssetCheckOptions& opt, Plan* plan, std::string* error) {
 struct Found {
     std::vector<AssetFinding> findings;
     std::vector<uint64_t> counts = std::vector<uint64_t>(kRuleCount, 0);
-    uint64_t nif = 0, hkx = 0, dds = 0;
-    std::vector<std::string> errors;
+    uint64_t nif = 0, hkx = 0, dds = 0, pex = 0;
+    std::vector<std::string> errors, unreadable;  // unreadable: scripts the Papyrus reader refuses ("file[:entry]: status")
 
     void Take(const std::string& ext, std::vector<AssetProblem> problems, const std::string& file, const std::string& entry, checks::TierSet tiers) {
         if (ext == "nif") ++nif;
         else if (ext == "hkx") ++hkx;
+        else if (ext == "pex") ++pex;
         else ++dds;
         for (auto& p : problems) {
             ++counts[static_cast<size_t>(p.rule - AssetRules().data())];
@@ -559,6 +647,12 @@ void CheckLoose(const LooseFile& f, checks::TierSet tiers, std::vector<uint8_t>*
     if (!platform::ReadPrefix(path, want, buf, &size)) {
         out->errors.push_back(name + ": cannot be read");
         return;
+    }
+    if (f.ext == "pex") {
+        std::string unread;
+        std::vector<AssetProblem> problems = CheckScript(buf->data(), buf->size(), &unread);
+        if (!unread.empty()) return out->unreadable.push_back(name + ": " + unread);
+        return out->Take(f.ext, std::move(problems), name, "", tiers);
     }
     out->Take(f.ext, CheckAsset(f.ext, buf->data(), buf->size(), size, name), name, "", tiers);
 }
@@ -591,9 +685,16 @@ void CheckEntry(const Archive& a, uint32_t index, checks::TierSet tiers, std::ve
     }
     if (s != bsa::Status::Ok) {
         // The entry is there but does not unpack: the game cannot load it either.
+        if (ext == "pex") return out->unreadable.push_back(archive + ":" + entry + ": in the archive: " + bsa::to_string(s));
         const RuleIndex bad = ext == "nif" ? kNifBad : ext == "hkx" ? kHkxBad : kDdsBad;
         out->Take(ext, {{&AssetRules()[bad], std::string("in the archive: ") + bsa::to_string(s)}}, archive, entry, tiers);
         return;
+    }
+    if (ext == "pex") {
+        std::string unread;
+        std::vector<AssetProblem> problems = CheckScript(buf->data(), buf->size(), &unread);
+        if (!unread.empty()) return out->unreadable.push_back(archive + ":" + entry + ": " + unread);
+        return out->Take(ext, std::move(problems), archive, entry, tiers);
     }
     out->Take(ext, CheckAsset(ext, buf->data(), buf->size(), buf->size(), entry), archive, entry, tiers);
 }
@@ -651,17 +752,27 @@ bool CheckAssets(const AssetCheckOptions& opt, AssetCheckReport* out, std::strin
     out->archives = archives.size();
     out->errors = std::move(plan.errors);
     out->notes = std::move(plan.notes);
-    std::vector<std::string> fileErrors;
+    std::vector<std::string> fileErrors, unreadable;
     for (auto& f : found) {
         for (size_t r = 0; r < kRuleCount; ++r) out->counts[r] += f.counts[r];
         out->nif += f.nif;
         out->hkx += f.hkx;
         out->dds += f.dds;
+        out->pex += f.pex;
+        std::move(f.unreadable.begin(), f.unreadable.end(), std::back_inserter(unreadable));
         std::move(f.findings.begin(), f.findings.end(), std::back_inserter(out->findings));
         std::move(f.errors.begin(), f.errors.end(), std::back_inserter(fileErrors));
     }
     std::sort(fileErrors.begin(), fileErrors.end());
     std::move(fileErrors.begin(), fileErrors.end(), std::back_inserter(out->errors));
+    if (!unreadable.empty()) {
+        // (A note, not an error: there is no check for a script the reader refuses, and a folder of mods holds a few.)
+        std::sort(unreadable.begin(), unreadable.end());
+        std::string first;
+        for (size_t i = 0; i < unreadable.size() && i < 3; ++i) first += (i ? "; " : "") + unreadable[i];
+        out->notes.push_back(std::to_string(unreadable.size()) + " script(s) could not be read by the Papyrus reader, so their Game.GetForm calls are not checked: " + first +
+                             (unreadable.size() > 3 ? "; ..." : ""));
+    }
     std::sort(out->findings.begin(), out->findings.end(), [](const AssetFinding& a, const AssetFinding& b) {
         if (a.rule->tier != b.rule->tier) return a.rule->tier > b.rule->tier;
         if (a.rule != b.rule) return a.rule < b.rule;

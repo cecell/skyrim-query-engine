@@ -1,5 +1,7 @@
 // skqe-w check-assets: every check on small files built here, the --tier filter, and the command (exit codes, JSON,
 // CSV, the inputs it takes, the guards on its report file). Nothing comes from a game file. Included from test_edit.cpp.
+#include "test_pex_fixture.inc"
+
 namespace checkassets_tests {
 
 namespace fs = std::filesystem;
@@ -10,6 +12,7 @@ void SetU32(Bytes* b, size_t at, uint32_t v) {
     for (int i = 0; i < 4; ++i) (*b)[at + i] = static_cast<uint8_t>(v >> (8 * i));
 }
 Bytes Chars(const std::string& s) { return Bytes(s.begin(), s.end()); }
+bool Has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
 
 // ---- DDS ----
 
@@ -135,8 +138,50 @@ void TestRuleTable() {
         // Tier 4: the two Skyrim LE checks, and a mesh or Havok file the game cannot load at all.
         const std::string id = r.id;
         CHECK((r.tier == 4) == (id == "AS-NIF-001" || id == "AS-NIF-002" || id == "AS-NIF-003" || id == "AS-HKX-001" || id == "AS-HKX-002"));
+        // The script checks: a hard-coded id that depends on the load order and a computed one are warnings, the fixed official masters are tier 1.
+        if (id.rfind("AS-PEX-", 0) == 0) {
+            CHECK(std::string(r.type) == "pex" && r.tier == (id == "AS-PEX-003" ? 1 : 2));
+            CHECK(std::string(r.why).find("GetFormFromFile") != std::string::npos);
+        }
     }
-    CHECK(ids.size() == 16);
+    CHECK(ids.size() == 19 && ids.count("AS-PEX-001") && ids.count("AS-PEX-002") && ids.count("AS-PEX-003"));
+}
+
+// The AS-PEX-* classification of one call site, byte by byte.
+void TestScriptCalls() {
+    using skqe::assets::CheckScriptCall;
+    using skqe::assets::ScriptFormCall;
+    auto id = [&](const char* callee, const char* kind, uint32_t raw) {
+        ScriptFormCall c;
+        c.callee = callee;
+        c.object = "Obj";
+        c.function = "Fn";
+        c.ip = 7;
+        c.kind = kind;
+        c.rawId = raw;
+        AssetProblem p;
+        return CheckScriptCall(c, &p) ? std::string(p.rule->id) : std::string("none");
+    };
+    for (uint32_t b : {0x00u, 0x01u, 0x02u, 0x03u, 0x04u}) CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-003");
+    for (uint32_t b : {0x05u, 0x06u, 0x7Fu, 0xFDu, 0xFEu, 0xFFu}) {
+        CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
+        CHECK(id("Game.GetFormEx", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
+    }
+    CHECK(id("game.getformex", "propagated", 0x04000800) == "AS-PEX-003" && id("GAME.GETFORM", "property_default", 0x05000800) == "AS-PEX-001");
+    CHECK(id("Game.GetForm", "property-default", 0x00000800) == "AS-PEX-003");
+    CHECK(id("Game.GetForm", "dynamic", 0) == "AS-PEX-002" && id("Game.GetFormEx", "dynamic", 0x05000800) == "AS-PEX-002");
+    CHECK(id("Game.GetFormFromFile", "literal", 0x05000800) == "none" && id("MyLib.GetForm", "literal", 0x05000800) == "none" && id("GetForm", "literal", 0x05000800) == "none");
+    ScriptFormCall c;
+    c.callee = "Game.GetForm";
+    c.object = "Obj";
+    c.state = "Busy";
+    c.function = "Fn";
+    c.ip = 7;
+    c.kind = "property_default";
+    c.rawId = 0x05012345;
+    AssetProblem p;
+    CHECK(CheckScriptCall(c, &p) && p.detail == "Game.GetForm(0x05012345) in Obj.Fn (state Busy), instruction 7 (the default of a property: the plugin can set another): load-order byte 05 "
+                                                "(which plugin holds it depends on the load order); use Game.GetFormFromFile(0x012345, \"<plugin>.esp\")");
 }
 
 void TestNifChecks() {
@@ -272,6 +317,85 @@ std::set<std::string> Findings(const Value& v) {
         out.insert(f.Find("id")->AsString() + " " + file);
     }
     return out;
+}
+
+// Scripts in files mode: loose and in an archive, every byte class, a computed id, a script the reader refuses; the tiers, exit codes, JSON, CSV.
+void TestScriptFiles() {
+    using namespace pexfx;
+    const fs::path dir = TestTemp() / L"checkassets_pex";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    const fs::path mod = dir / L"mod";
+    auto script = [&](const char* file, const char* name, const char* fn, std::vector<CallArg> args) {
+        Put(mod / L"scripts" / skqe::platform::FromUtf8(file), Chars(ScriptOf(name, {{"Game", fn, std::move(args)}})));
+    };
+    script("lit00.pex", "Lit00", "GetForm", {N(0x00012345)});
+    script("lit04.pex", "Lit04", "GetFormEx", {N(0x04000800)});
+    script("lit05.pex", "Lit05", "GetForm", {N(0x05000800)});
+    script("litfd.pex", "LitFd", "GetForm", {N(0xFD000800)});
+    script("litfe.pex", "LitFe", "GetFormEx", {N(0xFE001801u)});
+    script("comp.pex", "Comp", "GetForm", {V("::x")});
+    Put(mod / L"scripts" / L"ok.pex", Chars(ScriptOf("Ok", {{"Game", "GetFormFromFile", {N(0x05000800), S("My.esp")}}})));
+    Put(mod / L"scripts" / L"broken.pex", Chars("this is not a compiled script"));
+    Put(mod / L"packed.bsa", eslify5::MakeBsa({{"scripts\\inbsa.pex", Chars(ScriptOf("InBsa", {{"Game", "GetForm", {N(0x06000800)}}}))},
+                                               {"scripts\\inbsa00.pex", Chars(ScriptOf("InBsa00", {{"Game", "GetFormEx", {N(0x01000800)}}}))},
+                                               {"scripts\\badinbsa.pex", Chars("not a script either")}}));
+    int rc = -1;
+    // Default tiers 2-4: the warnings only. Tier 2 never fails the run, a script the reader refuses is a note.
+    Value v = Json(Q(mod), &rc);
+    CHECK(rc == 0);
+    CHECK(Count(v, "pex") == 9 && Count(v, "nif") == 0 && Count(v, "archives") == 1 && Count(v, "loose_files") == 8);
+    CHECK(Findings(v) == (std::set<std::string>{"AS-PEX-001 lit05.pex", "AS-PEX-001 litfd.pex", "AS-PEX-001 litfe.pex", "AS-PEX-002 comp.pex", "AS-PEX-001 packed.bsa:scripts\\inbsa.pex"}));
+    if (const Value* list = v.Find("findings"))
+        for (const Value& f : list->Items()) CHECK(f.Find("tier")->AsInt() == 2 && f.Find("loaded")->AsString() == "unknown");
+    CHECK(v.Find("notes") && v.Find("notes")->Items().size() == 1 && v.Find("notes")->Items()[0].AsString().rfind("2 script(s) could not be read by the Papyrus reader", 0) == 0);
+    CHECK(v.Find("errors") && v.Find("errors")->Items().empty());
+    // The wording of a finding: the script, where, the literal with its byte, the advice.
+    {
+        std::string lit05, comp, fe;
+        for (const Value& f : v.Find("findings")->Items()) {
+            const std::string file = f.Find("file")->AsString();
+            if (file.find("lit05.pex") != std::string::npos) lit05 = f.Find("detail")->AsString();
+            if (file.find("comp.pex") != std::string::npos) comp = f.Find("detail")->AsString();
+            if (file.find("litfe.pex") != std::string::npos) fe = f.Find("detail")->AsString();
+        }
+        CHECK(lit05 == "Game.GetForm(0x05000800) in Lit05.OnInit, instruction 0: load-order byte 05 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x000800, \"<plugin>.esp\")");
+        CHECK(comp == "Game.GetForm(<computed FormID>) in Comp.OnInit, instruction 0: the argument is not a constant, so its load-order byte cannot be checked statically; if it is built from a hard-coded id, "
+                      "use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")");
+        CHECK(Has(fe, "Game.GetFormEx(0xFE001801) in LitFe.OnInit") && Has(fe, "light slot 0x001") && Has(fe, "Game.GetFormFromFile(0x801, \"<plugin>.esl\")"));
+    }
+    // Tier 1 (the reliable ones: the official masters' bytes) shows only when asked; --strict does not change what tier 2 does.
+    v = Json(Q(mod) + L" --tier 1", &rc);
+    CHECK(rc == 0 && Findings(v) == (std::set<std::string>{"AS-PEX-003 lit00.pex", "AS-PEX-003 lit04.pex", "AS-PEX-003 packed.bsa:scripts\\inbsa00.pex"}));
+    v = Json(Q(mod) + L" --tier 1-4 --strict", &rc);
+    CHECK(rc == 0 && Findings(v).size() == 8);
+    CHECK(v.Find("counts") && v.Find("counts")->Items().size() == 3);
+    v = Json(Q(mod) + L" --summary", &rc);
+    CHECK(rc == 0 && !v.Find("findings") && v.Find("counts")->Items().size() == 3);
+    // One script named alone, and the same file named twice is read once.
+    v = Json(Q(mod / L"scripts" / L"lit05.pex") + L" " + Q(mod / L"scripts" / L"lit05.pex"), &rc);
+    CHECK(rc == 0 && Findings(v) == (std::set<std::string>{"AS-PEX-001 lit05.pex"}) && Count(v, "pex") == 1);
+    // The text report.
+    std::string err;
+    const std::string text = nif_tests::RunSkqeeditRc(L"check-assets " + Q(mod), &rc, &err);
+    CHECK(rc == 0 && Has(text, "tier 2 warning  AS-PEX-001") && Has(text, "tier 2 warning  AS-PEX-002") && Has(text, "Game.GetFormFromFile(<object id>") && Has(text, " pex ("));
+    // CSV: the usual columns.
+    const fs::path csv = dir / L"pex.csv";
+    nif_tests::RunSkqeeditRc(L"check-assets " + Q(mod) + L" --csv " + Q(csv), &rc, &err);
+    {
+        std::ifstream f(csv, std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const std::string t = ss.str();
+        CHECK(t.rfind("tier,id,file,entry,detail,what,loaded,via,records\n", 0) == 0 && Has(t, "2,AS-PEX-002,") && Has(t, ",unknown,,\n"));
+    }
+    // A plugin means its archive: the script in Mine.bsa is read.
+    const fs::path data = dir / L"data";
+    Put(data / L"Mine.esp", Chars("TES4"));
+    Put(data / L"Mine.bsa", eslify5::MakeBsa({{"scripts\\mine.pex", Chars(ScriptOf("Mine", {{"Game", "GetForm", {N(0x05000800)}}}))}}));
+    v = Json(Q(data / L"Mine.esp"), &rc);
+    CHECK(rc == 0 && Findings(v) == (std::set<std::string>{"AS-PEX-001 Mine.bsa:scripts\\mine.pex"}) && Count(v, "pex") == 1);
+    fs::remove_all(dir, ec);
 }
 
 void TestCommand() {
@@ -418,6 +542,8 @@ void Run() {
     TestNifChecks();
     TestHkxChecks();
     TestDdsChecks();
+    TestScriptCalls();
+    TestScriptFiles();
     TestCommand();
 }
 
