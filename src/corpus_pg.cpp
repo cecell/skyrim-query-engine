@@ -6,9 +6,11 @@
 //   2. its public.arch_out row (--arch-out, or its path under the share root) -> skyrim.file_content (upsert);
 //   3. a localized plugin: the string files beside this copy, each a content (kind 'strings') whose entries are
 //      stored once (skyrim.string_entry, under that content's lock), linked by name in skyrim.string_table;
-//   4. unless skyrim.plugin holds (content, this file name) decoded by the current decoder (plugin.decoder_version):
+//   4. unless skyrim.plugin holds (content, this file name) decoded by the current decoder (plugin.decoder_version, and
+//      plugin.is_current; the database's current decoder is skyrim.data_version 'decoder', and a build of another refuses):
 //      under the content's advisory lock, decode it with build-db's corpus engine (src/corpus_decode.h) and write the
-//      plugin, its masters, problems, forms, references, asset paths and texts in one transaction (COPY); when it is
+//      plugin (is_current), its masters, problems, forms, references, asset paths, stat_mnam / vmad_scripts and texts in one
+//      transaction (COPY); when it is
 //      there, only link string files it does not use yet.
 // Shared dictionaries (plugin_name, path, ref_field, text) are looked up and the missing rows inserted in short
 // transactions of their own (a second connection while the first holds the lock), each in a fixed order, so
@@ -45,6 +47,7 @@
 #include <psapi.h>
 #endif
 
+#include "corpus_assets_pg.h"
 #include "corpus_decode.h"
 #include "data_files.h"
 #include "dump_strings.h"
@@ -362,6 +365,15 @@ struct AssetRow {
     uint32_t index;
     uint32_t path, field;
 };
+// A stat_mnam (mnam) or vmad_scripts row: the record, where the name sits, the name, its Data path (local path number).
+struct NameRow {
+    uint32_t index;
+    bool mnam;
+    uint32_t source;  // local number in Collector::sources (vmad_scripts)
+    int64_t idx;
+    std::string raw;
+    uint32_t path;
+};
 struct Problem {
     std::string code, detail;
     int64_t formKey = -1;
@@ -378,6 +390,8 @@ public:
     std::vector<int64_t> keyOfIndex;  // record index -> key (-1 = none)
     std::vector<RefRow> refs;
     std::vector<AssetRow> assets;
+    std::vector<NameRow> names;  // stat_mnam, vmad_scripts
+    Dict sources;                // vmad_scripts.source values
     Dict* fields = nullptr;  // shared with the texts
     Dict paths;              // asset paths
     std::map<std::pair<std::string, std::string>, std::pair<int64_t, int64_t>> raws;  // (code, TYPE.SIG) -> count, first key
@@ -402,6 +416,10 @@ public:
     void Raw(int64_t formKey, const std::string& type, const std::string& sig, const std::string& reason) override {
         auto& e = raws[{reason == "no pattern" ? "field_unknown" : "field_not_decoded", type + "." + sig}];
         if (e.first++ == 0) e.second = formKey;
+    }
+    void AssetName(uint32_t index, bool mnam, const std::string& source, int64_t idx, const std::string& raw,
+                   const std::string& path) override {
+        names.push_back({index, mnam, mnam ? 0 : sources.Add(source), idx, raw, paths.Add(path)});
     }
     void InflateFailed(uint32_t index) override { inflateFailed.push_back(index); }
     void String(int, uint32_t, const std::string&) override {}  // string files are contents of their own (below)
@@ -835,6 +853,127 @@ ORDER BY u.plugin_id, u.strings_content_id, t.language
 ON CONFLICT DO NOTHING;
 )SQL"},
     {6, "ALTER TABLE skyrim.plugin ADD COLUMN IF NOT EXISTS rec_tables text[];"},
+    // 7 -> 8: freshness flags, versions in one place, plain name tables. Every big table is left as it is: the two flags are
+    // ADD COLUMN with a constant default (no rewrite, no scan), the new tables start empty. Which existing rows are current
+    // is decided after this step, by the data versions (RegisterVersions): none of the plugins (decoder 3 is new), the
+    // extractions whose rows "assets 2" keeps.
+    {7, R"SQL(
+ALTER TABLE skyrim.plugin ADD COLUMN IF NOT EXISTS is_current boolean NOT NULL DEFAULT false;
+ALTER TABLE skyrim.extraction ADD COLUMN IF NOT EXISTS is_current boolean NOT NULL DEFAULT false;
+ALTER TABLE skyrim.extractor ADD COLUMN IF NOT EXISTS note text;
+CREATE TABLE IF NOT EXISTS skyrim.data_version (
+    component   text PRIMARY KEY,
+    version     text NOT NULL,
+    number      integer NOT NULL,
+    applied_at  timestamptz NOT NULL DEFAULT now(),
+    note        text
+);
+CREATE TABLE IF NOT EXISTS skyrim.table_status (
+    table_name        text PRIMARY KEY,
+    component         text,
+    component_version integer,
+    verified_release  text,
+    verified_at       timestamptz,
+    row_count         bigint,
+    state             text CHECK (state IN ('current', 'upgrading', 'unknown'))
+);
+CREATE TABLE IF NOT EXISTS skyrim.docs (
+    task        text PRIMARY KEY,
+    path        text NOT NULL,
+    description text,
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS skyrim.nif_ref (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_nif,
+    idx         integer NOT NULL,
+    block       text NOT NULL,
+    field       text,
+    kind        text NOT NULL,
+    raw         text NOT NULL,
+    name        text NOT NULL,
+    path_id     bigint NOT NULL REFERENCES skyrim.path,
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX IF NOT EXISTS nif_ref_path_id ON skyrim.nif_ref (path_id);
+CREATE INDEX IF NOT EXISTS nif_ref_name ON skyrim.nif_ref USING hash (name);
+CREATE TABLE IF NOT EXISTS skyrim.hkx_ref (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_hkx,
+    idx         integer NOT NULL,
+    kind        text NOT NULL,
+    raw         text NOT NULL,
+    name        text NOT NULL,
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX IF NOT EXISTS hkx_ref_name ON skyrim.hkx_ref USING hash (name);
+CREATE TABLE IF NOT EXISTS skyrim.pex_form_ref (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_pex,
+    idx         integer NOT NULL,
+    object      text, state text, function text,
+    ip          integer,
+    callee      text,
+    kind        text,
+    raw_id      bigint,
+    form_id     bigint,
+    plugin      text,
+    plugin_kind text,
+    variable    text,
+    plugin_variable text,
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX IF NOT EXISTS pex_form_ref_plugin ON skyrim.pex_form_ref USING hash (plugin);
+CREATE INDEX IF NOT EXISTS pex_form_ref_form_id ON skyrim.pex_form_ref (form_id);
+CREATE TABLE IF NOT EXISTS skyrim.pex_lookup (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_pex,
+    idx         integer NOT NULL,
+    object      text, state text, function text,
+    ip          integer,
+    callee      text,
+    kind        text,
+    arg         text,
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX IF NOT EXISTS pex_lookup_arg ON skyrim.pex_lookup USING hash (lower(arg));
+CREATE TABLE IF NOT EXISTS skyrim.stat_mnam (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    copy_no     integer NOT NULL,
+    idx         bigint NOT NULL,
+    mnam        text NOT NULL,
+    path_id     bigint NOT NULL
+) PARTITION BY HASH (plugin_id);
+CREATE TABLE IF NOT EXISTS skyrim.vmad_scripts (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    copy_no     integer NOT NULL,
+    source      text NOT NULL,
+    idx         bigint NOT NULL,
+    name        text NOT NULL,
+    path_id     bigint NOT NULL
+) PARTITION BY HASH (plugin_id);
+DO $$
+DECLARE t text; i int;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['stat_mnam', 'vmad_scripts'] LOOP
+    FOR i IN 0..15 LOOP
+      EXECUTE format('CREATE TABLE IF NOT EXISTS skyrim.%I PARTITION OF skyrim.%I FOR VALUES WITH (MODULUS 16, REMAINDER %s)',
+                     t || '_p' || lpad(i::text, 2, '0'), t, i);
+    END LOOP;
+  END LOOP;
+END $$;
+CREATE INDEX IF NOT EXISTS stat_mnam_form ON skyrim.stat_mnam (plugin_id, form_key);
+CREATE INDEX IF NOT EXISTS stat_mnam_path ON skyrim.stat_mnam (path_id);
+CREATE INDEX IF NOT EXISTS stat_mnam_mnam ON skyrim.stat_mnam USING hash (lower(mnam));
+CREATE INDEX IF NOT EXISTS vmad_scripts_form ON skyrim.vmad_scripts (plugin_id, form_key);
+CREATE INDEX IF NOT EXISTS vmad_scripts_path ON skyrim.vmad_scripts (path_id);
+CREATE INDEX IF NOT EXISTS vmad_scripts_name ON skyrim.vmad_scripts USING hash (lower(name));
+CREATE OR REPLACE VIEW skyrim.db_version AS
+    SELECT (SELECT jsonb_object_agg(component, version) FROM skyrim.schema_version) AS schema,
+           (SELECT version FROM skyrim.schema_version WHERE component = 'core') AS core,
+           (SELECT version FROM skyrim.data_version WHERE component = 'decoder') AS plugin_decoder,
+           (SELECT version FROM skyrim.data_version WHERE component = 'assets') AS asset_extractor,
+           (SELECT version FROM skyrim.data_version WHERE component = 'strings') AS strings_reader,
+           (SELECT max(applied_at) FROM skyrim.schema_version) AS schema_changed_at;
+)SQL"},
 };
 
 }  // namespace
@@ -854,9 +993,25 @@ bool PgSchemaRec(Pg& db, const std::wstring& patterns, std::string* message, std
     const std::string note = "layout " + std::to_string(kRecLayout) + "; " + version.substr(version.find("catalog"));
     return EnsureRec(db, catalog, note, message, error);
 }
+
+#include "corpus_pg_status.inc"
+
+// After the structure: the per-type tables, the data versions (and with them the freshness flags), the table_status lines.
+bool PgSchemaData(Pg& db, const std::wstring& patterns, const CorpusPgSchemaOptions& options, std::string* message, std::string* error) {
+    std::string recMessage, verMessage;
+    DataVersions versions;
+    int64_t lines = 0;
+    if (!PgSchemaRec(db, patterns, &recMessage, error) ||
+        !BuildDataVersions(patterns, options.decoderVersionForTest, options.assetVersionForTest, &versions, error) ||
+        !RegisterVersions(db, versions, &verMessage, error) || !FillTableStatus(db, &lines, error))
+        return false;
+    *message = recMessage + "\n" + verMessage;
+    if (lines) *message += "\n" + std::to_string(lines) + " table_status lines added (state 'unknown')";
+    return true;
+}
 }  // namespace
 
-CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstring& patterns) {
+CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstring& patterns, const CorpusPgSchemaOptions& options) {
     CorpusPgSchemaResult res;
     auto fail = [&](const std::string& e) {
         res.exitCode = 1;
@@ -876,7 +1031,7 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
         const int have = r.Rows() ? static_cast<int>(r.Int(0, 0)) : 0;
         std::string recMessage;
         if (have == version) {
-            if (!PgSchemaRec(db, patterns, &recMessage, &error)) return fail(error);
+            if (!PgSchemaData(db, patterns, options, &recMessage, &error)) return fail(error);
             res.message = "schema skyrim is up to date (core version " + std::to_string(have) + ")\n" + recMessage;
             return res;
         }
@@ -898,7 +1053,7 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
                 return fail(error);
             }
         }
-        if (!PgSchemaRec(db, patterns, &recMessage, &error)) return fail(error);
+        if (!PgSchemaData(db, patterns, options, &recMessage, &error)) return fail(error);
         res.message = "upgraded schema skyrim from core version " + std::to_string(have) + " to " + std::to_string(version) + "\n" +
                       recMessage;
         if (have <= 5)
@@ -920,7 +1075,7 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
     }
     if (!db.Exec("COMMIT", &error)) return fail(error);
     std::string recMessage;
-    if (!PgSchemaRec(db, patterns, &recMessage, &error)) return fail(error);
+    if (!PgSchemaData(db, patterns, options, &recMessage, &error)) return fail(error);
     res.message = "created schema skyrim (core version " + std::to_string(version) + ")\n" + recMessage;
     return res;
 }
@@ -1028,6 +1183,14 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
             return fail("schema skyrim's per-type tables are not those of this skqe's catalog (" +
                         (r.Rows() && !r.Null(0, 0) ? r.Text(0, 0) : std::string("none")) + ", this skqe: " + recNote +
                         "): run skqe corpus pg-schema");
+        // What the database calls current (pg-schema records it, SCHEMA_UPGRADE.md rule 1): this build writes only that.
+        if (!db.Query("SELECT component, version FROM skyrim.data_version WHERE component IN ('decoder', 'strings')", {}, &r, &error))
+            return fail(error);
+        std::string dbDecoder = "not recorded", dbStrings = "not recorded";
+        for (int i = 0; i < r.Rows(); ++i) (r.Text(i, 0) == "decoder" ? dbDecoder : dbStrings) = r.Text(i, 1);
+        if (dbDecoder != extractorVersion || dbStrings != stringsVersion)
+            return fail("the database's current plugin decoder is " + dbDecoder + " and string file reader " + dbStrings + ", this skqe's are " +
+                        extractorVersion + " and " + stringsVersion + " (skqe corpus pg-schema with this build records them)");
     }
     auto newRun = [&]() -> bool {
         if (runId) return true;
@@ -1217,7 +1380,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                     &error);
     if (!extractorId) return fail(error);
     const std::string checkSql =
-        "SELECT p.plugin_id, p.decoder_version, p.decode_status FROM skyrim.plugin p JOIN skyrim.plugin_name n USING (name_id) "
+        "SELECT p.plugin_id, p.decoder_version, p.decode_status, p.is_current FROM skyrim.plugin p JOIN skyrim.plugin_name n USING (name_id) "
         "WHERE p.content_id = $1 AND md5(lower(n.name)) = md5(lower($2)) AND lower(n.name) = lower($2)";
     const std::vector<Param> checkParams = {Param::Int(contentId), PgText(fileName)};
     int64_t havePlugin = 0;
@@ -1227,7 +1390,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
         PgResult q;
         if (!db.Query(checkSql, checkParams, &q, &error)) return false;
         havePlugin = q.Rows() ? q.Int(0, 0) : 0;
-        current = havePlugin && !q.Null(0, 1) && q.Text(0, 1) == extractorVersion;
+        current = havePlugin && !q.Null(0, 1) && q.Text(0, 1) == extractorVersion && q.Text(0, 3) == "t";
         status = havePlugin && !q.Null(0, 2) ? q.Text(0, 2) : std::string();
         return true;
     };
@@ -1337,7 +1500,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                                                    "skqe corpus add: a localized plugin's string file", &error);
                     if (!stringsExtractor) return fail(error);
                 }
-                const char* haveEntries = "SELECT 1 FROM skyrim.extraction WHERE content_id = $1 AND extractor_id = $2";
+                const char* haveEntries = "SELECT 1 FROM skyrim.extraction WHERE content_id = $1 AND extractor_id = $2 AND is_current";
                 PgResult q;
                 if (!db.Query(haveEntries, {Param::Int(sid), Param::Int(stringsExtractor)}, &q, &error)) return fail(error);
                 if (q.Rows()) {
@@ -1432,8 +1595,9 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                                    " IDs with two different texts (left out)";
                     if (!db.Query("DELETE FROM skyrim.string_entry WHERE content_id = $1", {Param::Int(sid)}, nullptr, &error) ||
                         (e.rows() && !db.Copy("COPY skyrim.string_entry (content_id, id, text_id) FROM STDIN", e.data(), &error)) ||
-                        !db.Query("INSERT INTO skyrim.extraction (content_id, extractor_id, run_id, status, message) VALUES "
-                                  "($1, $2, $3, $4, $5) ON CONFLICT (content_id, extractor_id) DO NOTHING",
+                        !db.Query("INSERT INTO skyrim.extraction (content_id, extractor_id, run_id, status, message, is_current) VALUES "
+                                  "($1, $2, $3, $4, $5, true) ON CONFLICT (content_id, extractor_id) DO UPDATE SET run_id = EXCLUDED.run_id, "
+                                  "status = EXCLUDED.status, message = EXCLUDED.message, at = now(), is_current = true",
                                   {Param::Int(sid), Param::Int(stringsExtractor), Param::Int(runId), message.empty() ? "ok" : "partial",
                                    message.empty() ? Param::Null() : Param(PgText(message))},
                                   nullptr, &error))
@@ -1673,7 +1837,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
                     return fail(error);
             }
         }
-        for (const char* t : {"form", "form_ref", "asset_ref", "text_use"})
+        for (const char* t : {"form", "form_ref", "asset_ref", "text_use", "stat_mnam", "vmad_scripts"})
             if (!db.Query(std::string("DELETE FROM skyrim.") + t + " WHERE plugin_id = $1", {Param::Int(havePlugin)}, nullptr, &error))
                 return fail(error);
         if (!db.Query("DELETE FROM skyrim.plugin WHERE plugin_id = $1", {Param::Int(havePlugin)}, nullptr, &error)) return fail(error);
@@ -1790,8 +1954,8 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
         };
         if (!db.Query("INSERT INTO skyrim.plugin (content_id, name_id, is_reference, hedr_version, form_version, header_flags, "
                       "is_master, is_light, is_localized, record_count, next_object_id, author, description, intv, incc, "
-                      "onam_count, decode_status, decoder_version, plugin_id, rec_tables) OVERRIDING SYSTEM VALUE VALUES ($1, $2, $3, $4, "
-                      "$5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::text[]) RETURNING plugin_id",
+                      "onam_count, decode_status, decoder_version, plugin_id, rec_tables, is_current) OVERRIDING SYSTEM VALUE VALUES ($1, $2, "
+                      "$3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::text[], true) RETURNING plugin_id",
                       p, &r, &error))
             return fail(error);
         res.pluginId = r.Int(0, 0);
@@ -1863,6 +2027,22 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
             ar.Int(pid).Int(key).Int(pathIds[x.path]).Int(fieldIds[x.field]).End();
         }
         if (!send("asset_ref", "COPY skyrim.asset_ref (plugin_id, form_key, path_id, field_id) FROM STDIN", ar)) return fail(error);
+    }
+    {
+        // stat_mnam / vmad_scripts: one plain name per row (build-db schema 20's t_stat_mnam / t_vmad_scripts).
+        CopyRows mn, vs;
+        for (const NameRow& x : col.names) {
+            const int64_t key = col.KeyOf(x.index);
+            if (key < 0) continue;
+            const int copy = x.index < col.copyOfIndex.size() ? col.copyOfIndex[x.index] : 0;
+            CopyRows& o = x.mnam ? mn : vs;
+            o.Int(pid).Int(key).Int(copy);
+            if (!x.mnam) o.Text(col.sources.keys[x.source]);
+            o.Int(x.idx).Text(x.raw).Int(pathIds[x.path]).End();
+        }
+        if (!send("stat_mnam", "COPY skyrim.stat_mnam (plugin_id, form_key, copy_no, idx, mnam, path_id) FROM STDIN", mn) ||
+            !send("vmad_scripts", "COPY skyrim.vmad_scripts (plugin_id, form_key, copy_no, source, idx, name, path_id) FROM STDIN", vs))
+            return fail(error);
     }
     {
         std::vector<TextUse> uses = inlineUses;

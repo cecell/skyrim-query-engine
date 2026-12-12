@@ -1417,12 +1417,14 @@ size_t FactMaxBytes(const std::string& ext) {
 // The rows of schema 6 only, in schema 6's columns: the tables and columns later schemas of build-assets added are left out,
 // so a writer that copies these rows by position gets what it always got.
 std::string ReadFileFacts(const std::string& ext, const uint8_t* d, size_t n, bool whole, bool textures,
-                          std::vector<FactRow>* rows, bool* more) {
+                          std::vector<FactRow>* rows, bool* more, bool full) {
     std::vector<TableRow> got;
-    std::string error = ReadFacts(0, ext, d, n, whole, textures, &got, more, false);
+    std::string error = ReadFacts(0, ext, d, n, whole, textures, &got, more, full);
     for (auto& t : got) {
-        if (kLegacyColumns[t.table] == 0) continue;
-        t.cells.resize(static_cast<size_t>(kLegacyColumns[t.table]));
+        if (!full) {
+            if (kLegacyColumns[t.table] == 0) continue;
+            t.cells.resize(static_cast<size_t>(kLegacyColumns[t.table]));
+        }
         rows->push_back({kTableNames[t.table], std::move(t.cells)});
     }
     return error;

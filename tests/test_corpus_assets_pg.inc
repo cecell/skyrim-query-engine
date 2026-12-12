@@ -144,17 +144,36 @@ inline void RunRules() {
     CHECK(kind("FUZE\x01", "x") == "fuz" && kind(Str(Pex("A", "B", false)), "x") == "pex" && kind(Str(FaceGenTri()), "x") == "tri");
     CHECK(kind("", "a.LIP") == "empty" && kind("", "a.bsa") == "empty" && CorpusKindOfName("a.LIP") == "lip");
     CHECK(kind("x", "a.lip") == "lip" && kind("x", "a.psc") == "psc" && kind("x", "a.DLSTRINGS") == "strings" && kind("x", "a.txt") == "other");
-    const std::string v = CorpusAssetExtractorVersion();
-    CHECK(v.rfind("assets " + std::to_string(kAssetDecoderVersion) + "; readers ", 0) == 0 && v.size() == 18 + 12 + 2 + 12 && v.find("unknown") == std::string::npos);
-    CHECK(CorpusAssetExtractorVersion(7).rfind("assets 7; ", 0) == 0);
+    // The version is our own number; the library commits are information (extractor.note), never part of it.
+    CHECK(kAssetDecoderVersion == 2 && CorpusAssetExtractorVersion() == "assets 2" && CorpusAssetExtractorVersion(7) == "assets 7");
+    const std::string rn = CorpusAssetReadersNote();
+    CHECK(rn.rfind("readers ", 0) == 0 && rn.size() == 8 + 12 + 2 + 12 && rn.find("unknown") == std::string::npos);
+    CHECK(CorpusAssetVersionNumber("assets 1; readers 1a9a77786d94, 88e40b402205") == 1 && CorpusAssetVersionNumber("assets 12") == 12 &&
+          CorpusAssetVersionNumber("decoder 3; catalog x") == 0 && CorpusAssetVersionNumber("assets x") == 0);
+    // What "assets 2" changed: the nif, hkx and pex rows; every other extractor's rows are those of version 1.
+    for (const auto& e : CorpusAssetExtractors()) {
+        const std::string n = e.name;
+        CHECK(e.since == (n == "asset-nif" || n == "asset-hkx" || n == "asset-pex" ? 2 : 1) && e.since <= kAssetDecoderVersion);
+    }
 }
 
 struct Out {
     std::vector<std::string> lines, errors;
 };
 
+// Records an asset extractor version as the database's current one (pg-schema with the test hook): add-files writes only that.
+inline void UseVersion(const Db& db, int version) {
+    CorpusPgSchemaOptions so;
+    so.assetVersionForTest = version;
+    const CorpusPgSchemaResult r = CorpusPgSchema(db.conninfo, std::wstring(), so);
+    CHECK(r.exitCode == 0);
+    if (r.exitCode) fprintf(stderr, "pg-schema: %s\n", r.error.c_str());
+}
+
+// (version: the asset extractor version the run writes, as recorded by UseVersion; these tests start at 1, as the live
+// database did, and go to 2 like it.)
 inline CorpusAddFilesResult AddFiles(const Db& db, const std::string& root, const std::vector<std::string>& input, Out* out,
-                                     std::function<bool(int64_t)> readOk = nullptr, int version = 0, int threads = 3) {
+                                     std::function<bool(int64_t)> readOk = nullptr, int version = 1, int threads = 3) {
     CorpusAddFilesOptions o;
     o.conninfo = db.conninfo;
     o.shareRoot = root;
@@ -185,7 +204,7 @@ inline std::string Counts(const Db& db) {
     std::string out;
     for (const char* t : {"content", "file_content", "path", "bsa", "bsa_file", "asset_dds", "asset_nif", "asset_nif_texture", "asset_hkx",
                           "asset_hkx_name", "asset_audio", "asset_lip", "asset_tri", "asset_tri_morph", "asset_tga", "asset_pex",
-                          "extraction", "extractor"})
+                          "nif_ref", "hkx_ref", "pex_form_ref", "pex_lookup", "extraction", "extractor"})
         out += std::string(t) + "=" + db.One(std::string("SELECT count(*) FROM skyrim.") + t) + " ";
     return out;
 }
@@ -320,7 +339,14 @@ inline void Run() {
     Db db{server + " dbname=" + dbName}, db2{server + " dbname=" + dbName2};
     for (const Db* d : {&db, &db2}) {
         CHECK(CorpusPgQuery(d->conninfo, corpuspgtest::kPublicTables, nullptr, &err));
-        CHECK(CorpusPgSchema(d->conninfo).exitCode == 0);
+        UseVersion(*d, 1);
+    }
+    // Another version than the database's: refused, nothing written.
+    {
+        Out o;
+        const CorpusAddFilesResult r = AddFiles(db, "/nowhere", {"1\tx.dds"}, &o, nullptr, 2);
+        CHECK(r.exitCode == 1 && r.error.find("current asset extractor is assets 1, this skqe writes assets 2") != std::string::npos);
+        CHECK(db.N("SELECT count(*) FROM skyrim.run") == 0);
     }
 
     const fs::path dir = tfs::temp_directory_path() / ("skqe_tests_corpusassets_" + std::to_string(skqe::platform::ProcessId()));
@@ -464,7 +490,10 @@ inline void Run() {
     CHECK(status(8) == "ok" && db.One("SELECT container || ' ' || lip_size || ' ' || lip_units FROM skyrim.asset_audio WHERE content_id = " +
                                       contentOf(8)) == "fuz 16 23");
     CHECK(status(9) == "ok" && db.One("SELECT version || ' ' || units FROM skyrim.asset_lip WHERE content_id = " + contentOf(9)) == "1 23");
-    CHECK(status(10) == "ok" &&
+    // (the fixture is a header without a body: its calls cannot be read, as build-assets says in files.error since schema 7)
+    CHECK(status(10) == "partial" && db.One("SELECT message FROM skyrim.extraction WHERE content_id = " + contentOf(10)).rfind("pex calls: ", 0) == 0);
+    CHECK(db.N("SELECT count(*) FROM skyrim.pex_form_ref") + db.N("SELECT count(*) FROM skyrim.pex_lookup") == 0);
+    CHECK(
           db.One("SELECT script_name || ' ' || parent_script || ' ' || game || ' ' || source_file || ' ' || user_name || ' ' || "
                  "machine_name || ' ' || to_char(compiled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') FROM skyrim.asset_pex WHERE content_id = " +
                  contentOf(10)) == "MyQuestScript Quest skyrim Test.psc user machine 2020-07-04");
@@ -491,7 +520,11 @@ inline void Run() {
                  "WHERE p.path = 'textures\\sub\\bad.dds'") == "unreadable");
     CHECK(status(18) == "unsupported" && db.One("SELECT status FROM skyrim.bsa WHERE content_id = " + contentOf(18)) == "unsupported");
     CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.version <> '" +
-               CorpusAssetExtractorVersion() + "'") == 0);
+               CorpusAssetExtractorVersion(1) + "'") == 0);
+    // Written current (extraction.is_current), the readers' commits stored for information.
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction WHERE NOT is_current") == 0 && db.N("SELECT count(*) FROM skyrim.extraction") > 15);
+    CHECK(db.One("SELECT string_agg(DISTINCT note, ',') FROM skyrim.extractor WHERE name LIKE 'asset-%'") == CorpusAssetReadersNote());
+    CHECK(o2.lines.back().find("\"readers\":\"" + CorpusAssetReadersNote() + "\"") != std::string::npos);
     CHECK(db.N("SELECT count(*) FROM skyrim.run") == 2 && db.N("SELECT count(*) FROM skyrim.run WHERE status = 'ok' AND finished_at IS NOT NULL") == 2);
 
     // The facts equal build-assets' for the same files (its Data folder: ModA's).
@@ -541,7 +574,9 @@ inline void Run() {
                                      "'textures\\sub\\b.dds'"));
     }
 
-    // 6. A new reader version: every fact read again and replaced, every BSA listed again.
+    // 6. A new reader version, 1 -> 2 as on the live database: pg-schema keeps the rows of the extractors whose output did not
+    // change (dds, audio, lip, tri, tga, the BSA listing: re-pointed to version 2, current); the nif, hkx and pex files are read
+    // again and their rows replaced, nothing else.
     auto part = [](const std::string& c, const char* t) {
         const std::string s = " " + c, key = std::string(" ") + t + "=";
         const size_t at = s.find(key);
@@ -549,10 +584,16 @@ inline void Run() {
     };
     const std::string counts = Counts(db);
     const int64_t assetEx = db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%'");
+    UseVersion(db, 2);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE NOT x.is_current") == 4);
+    CHECK(db.One("SELECT string_agg(DISTINCT e.name, ',' ORDER BY e.name) FROM skyrim.extraction x JOIN skyrim.extractor e USING "
+                 "(extractor_id) WHERE NOT x.is_current") == "asset-hkx,asset-nif,asset-pex");
     Out o6;
     const CorpusAddFilesResult r6 = AddFiles(db, root, input, &o6, nullptr, 2);
-    CHECK(r6.exitCode == 0 && r6.alreadyThere == 5 && r6.newContents == 0);  // fomod, readme, psc, 2 empty: no reader
-    CHECK(r6.bsasListed == 2);
+    // m.nif, anim.hkx, x.hkx and Test.pex read again; the rest (the BSAs too: only dds inside) already there
+    CHECK(r6.exitCode == 0 && r6.alreadyThere == processed - 4 && r6.newContents == 0 && r6.factsWritten == 4);
+    CHECK(r6.bsasListed == 0 && o6.lines.back().find("\"hashed\":4,") != std::string::npos);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction WHERE NOT is_current") == 0);
     CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%'") == assetEx);
     CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%' AND "
                "e.version = '" + CorpusAssetExtractorVersion(2) + "'") == assetEx);
@@ -561,11 +602,28 @@ inline void Run() {
         CHECK(db.One(std::string("SELECT count(*) FROM skyrim.") + t) == part(counts, t));
     Out o7;
     CHECK(AddFiles(db, root, input, &o7, nullptr, 2).alreadyThere == processed);
+    // Once more with --kinds nif,hkx,pex: nothing is stale, nothing read.
+    {
+        CorpusAddFilesOptions ko;
+        Out ok;
+        size_t at = 0;
+        ko.conninfo = db.conninfo;
+        ko.shareRoot = root;
+        ko.kinds = {"nif", "hkx", "pex"};
+        ko.nextLine = [&](std::string* line) {
+            if (at >= input.size()) return false;
+            *line = input[at++];
+            return true;
+        };
+        const CorpusAddFilesResult kr = CorpusAddFiles(ko);
+        CHECK(kr.exitCode == 0 && kr.bytesRead == 0 && kr.factsWritten == 0);
+    }
 
     // 7. Two runs at once into a fresh database: no failure, the same rows as one run.
     {
         Out a, b;
         CorpusAddFilesResult ra, rb;
+        UseVersion(db2, 2);
         std::thread ta([&] { ra = AddFiles(db2, root, input, &a, nullptr, 2, 2); });
         std::thread tb([&] { rb = AddFiles(db2, root, input, &b, nullptr, 2, 2); });
         ta.join();
@@ -579,20 +637,33 @@ inline void Run() {
         Out c;
         CHECK(AddFiles(db2, root, input, &c, nullptr, 2).alreadyThere == processed);
 
-        // 8. Three runs at once across a version change (2 -> 3): no failure, every fact of version 3, the same rows.
+        // 8. Three runs at once across a version change that keeps nothing (2 -> 1: an older version never takes a newer one's
+        // rows): no failure, every fact of version 1, the same rows.
         const std::string before3 = Counts(db2);
+        UseVersion(db2, 1);
+        CHECK(db2.N("SELECT count(*) FROM skyrim.extraction WHERE is_current") == 0);
         Out d[3];
         CorpusAddFilesResult rd[3];
         std::vector<std::thread> ts;
-        for (int k = 0; k < 3; ++k) ts.emplace_back([&, k] { rd[k] = AddFiles(db2, root, input, &d[k], nullptr, 3, 2); });
+        for (int k = 0; k < 3; ++k) ts.emplace_back([&, k] { rd[k] = AddFiles(db2, root, input, &d[k], nullptr, 1, 2); });
         for (auto& t : ts) t.join();
         for (int k = 0; k < 3; ++k) CHECK(rd[k].exitCode == 0 && d[k].errors.empty() && rd[k].error.empty());
         for (int k = 0; k < 3; ++k)
             for (const auto& e : d[k].errors) fprintf(stderr, "  run %d: %s\n", k, e.c_str());
         CHECK(db2.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name LIKE 'asset-%' "
-                    "AND e.version <> '" + CorpusAssetExtractorVersion(3) + "'") == 0);
+                    "AND e.version <> '" + CorpusAssetExtractorVersion(1) + "'") == 0);
         CHECK(db2.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name = 'bsa-list' "
-                    "AND e.version <> '" + CorpusAssetExtractorVersion(3) + "'") == 0);
+                    "AND e.version <> '" + CorpusAssetExtractorVersion(1) + "'") == 0);
+        CHECK(db2.N("SELECT count(*) FROM skyrim.extraction WHERE NOT is_current") == 0);
+        // And up again (1 -> 3): the rows of the extractors whose output is that of version 1 (since 1) are kept; nif, hkx and
+        // pex (since 2) are read again.
+        UseVersion(db2, 3);
+        CHECK(db2.One("SELECT string_agg(DISTINCT e.name, ',' ORDER BY e.name) FROM skyrim.extraction x JOIN skyrim.extractor e USING "
+                      "(extractor_id) WHERE NOT x.is_current") == "asset-hkx,asset-nif,asset-pex");
+        Out up;
+        CHECK(AddFiles(db2, root, input, &up, nullptr, 3, 2).factsWritten == 4);
+        CHECK(db2.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.version <> '" +
+                    CorpusAssetExtractorVersion(3) + "'") == 0);
         const std::string after3 = Counts(db2);
         for (const char* t : {"file_content", "bsa", "bsa_file", "asset_dds", "asset_nif", "asset_nif_texture", "asset_hkx", "asset_hkx_name",
                               "asset_audio", "asset_lip", "asset_tri", "asset_tri_morph", "asset_tga", "asset_pex"})
@@ -601,11 +672,12 @@ inline void Run() {
 
     // 9. Back to version 1 after 2 (A, B, A): the BSAs are listed again, not trusted from A's old rows.
     {
+        UseVersion(db, 1);
         Out o;
         const CorpusAddFilesResult r = AddFiles(db, root, input, &o);
         CHECK(r.exitCode == 0 && r.bsasListed == 2);
         CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.version <> '" +
-                   CorpusAssetExtractorVersion() + "'") == 0);
+                   CorpusAssetExtractorVersion(1) + "'") == 0);
     }
 
     // 10. Only the Data path rules give another path (here: the arch_out row moved under an option folder): the row is
@@ -672,6 +744,7 @@ inline void Run() {
         o.conninfo = db.conninfo;
         o.shareRoot = root;
         o.threads = 2;
+        o.assetVersionForTest = 1;
         size_t at = 0;
         o.nextLine = [&](std::string* line) {
             if (at >= busList.size()) return false;

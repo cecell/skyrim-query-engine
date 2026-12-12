@@ -28,8 +28,22 @@ bool CorpusPgQuery(const std::string&, const std::string&, std::vector<std::vect
     return false;
 }
 
-CorpusPgSchemaResult CorpusPgSchema(const std::string&, const std::wstring&) {
+CorpusPgSchemaResult CorpusPgSchema(const std::string&, const std::wstring&, const CorpusPgSchemaOptions&) {
     CorpusPgSchemaResult r;
+    r.exitCode = 1;
+    r.error = kNotBuilt;
+    return r;
+}
+
+CorpusStatusResult CorpusPgStatus(const std::string&) {
+    CorpusStatusResult r;
+    r.exitCode = 1;
+    r.error = kNotBuilt;
+    return r;
+}
+
+CorpusDeclareResult CorpusPgDeclareCurrent(const CorpusDeclareOptions&) {
+    CorpusDeclareResult r;
     r.exitCode = 1;
     r.error = kNotBuilt;
     return r;

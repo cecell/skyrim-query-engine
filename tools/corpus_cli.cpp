@@ -1,4 +1,5 @@
-// skqe corpus build | cell | who | add | pg-schema: the command line over src/corpus.h and src/corpus_pg.h.
+// skqe corpus build | cell | who | add | add-files | pg-schema | status | declare-current: the command line over src/corpus.h,
+// src/corpus_pg.h and src/corpus_assets_pg.h.
 #include "platform/platform.h"
 
 #include <cstdio>
@@ -71,6 +72,8 @@ int CorpusUsage() {
             "  skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [--db <conninfo>]\n"
             "  skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads N] [--kinds dds,nif,..] < list.tsv\n"
             "  skqe corpus pg-schema [--db <conninfo>]\n"
+            "  skqe corpus status [--db <conninfo>] [--json]\n"
+            "  skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact-counts] [--db <conninfo>]\n"
             "  skqe help corpus      (full explanation)\n");
     return 2;
 }
@@ -81,7 +84,8 @@ int CorpusCommand(int argc, wchar_t** argv) {
     if (argc < 3) return CorpusUsage();
     const std::string sub = U8(argv[2]);
     std::wstring in, out, db, reference, outPath, patterns;
-    std::string target, types, kinds, format = "text";
+    std::string target, types, kinds, format = "text", release, tableList;
+    bool exactCounts = false;
     std::string shareRoot = "/volume1/Games";
     bool hasArchOut = false;
     int64_t archOut = 0;
@@ -105,6 +109,9 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--kinds") { if (!wnext(&tmp)) return CorpusUsage(); kinds = U8(tmp); }
         else if (a == "--sample") { if (!wnext(&tmp)) return CorpusUsage(); sample = skqe::platform::WToI(tmp.c_str()); }
         else if (a == "--share-root") { if (!wnext(&tmp)) return CorpusUsage(); shareRoot = U8(tmp); }
+        else if (a == "--release") { if (!wnext(&tmp)) return CorpusUsage(); release = U8(tmp); }
+        else if (a == "--tables") { if (!wnext(&tmp)) return CorpusUsage(); tableList = U8(tmp); }
+        else if (a == "--exact-counts") exactCounts = true;
         else if (a == "--arch-out") {
             if (!wnext(&tmp)) return CorpusUsage();
             const std::string v = U8(tmp);
@@ -168,6 +175,46 @@ int CorpusCommand(int argc, wchar_t** argv) {
         const CorpusAddFilesResult r = CorpusAddFiles(o);
         if (!r.error.empty()) fprintf(stderr, "corpus add-files: %s\n", r.error.c_str());
         return r.exitCode;
+    }
+    if (sub == "status" || sub == "declare-current") {
+        if (!target.empty()) return CorpusUsage();
+        std::string conninfo, err;
+        if (!CorpusPgConninfo(U8(db), &conninfo, &err)) {
+            fprintf(stderr, "corpus %s: %s\n", sub.c_str(), err.c_str());
+            return 1;
+        }
+        if (sub == "status") {
+            const CorpusStatusResult r = CorpusPgStatus(conninfo);
+            if (r.exitCode) {
+                fprintf(stderr, "corpus status: %s\n", r.error.c_str());
+                return r.exitCode;
+            }
+            platform::SetBinaryStdout();
+            if (format == "json") printf("%s\n", r.json.c_str());
+            else fwrite(r.text.data(), 1, r.text.size(), stdout);
+            return 0;
+        }
+        CorpusDeclareOptions o;
+        o.conninfo = conninfo;
+        o.release = release;
+        o.exactCounts = exactCounts;
+        o.patterns = patterns;
+        std::string cur;
+        for (char c : tableList + ",") {
+            if (c == ',') {
+                if (!cur.empty()) o.tables.push_back(cur);
+                cur.clear();
+            } else if (c != ' ') {
+                cur += c;
+            }
+        }
+        const CorpusDeclareResult r = CorpusPgDeclareCurrent(o);
+        if (r.exitCode) {
+            fprintf(stderr, "corpus declare-current: %s\n", r.error.c_str());
+            return r.exitCode;
+        }
+        printf("%s\n", r.message.c_str());
+        return 0;
     }
     if (sub == "add" || sub == "pg-schema") {
         if (sub == "add" && target.empty()) return CorpusUsage();
@@ -370,9 +417,36 @@ skqe corpus pg-schema [--db <conninfo>]
   690) or adds what a newer catalog has (component rec), and fills the data
   dictionary (st_tables, st_columns). Needs pg_trgm (created in public when
   the role may). Never changes a newer schema, never rewrites a table.
+  Then records the data versions this build writes in skyrim.data_version
+  (plugin decoder "decoder N; catalog <hash>", asset extractor "assets N",
+  string files "strings N"; skyrim.db_version shows them in one row). When
+  one changed, the rows of another version get is_current = false
+  (plugin.is_current, extraction.is_current; asset extractions whose rows the
+  new version keeps are carried over as current) and the table_status lines
+  of the tables they feed go from 'current' to 'upgrading'; a table without
+  a table_status line gets one ('unknown'). It never marks a table current.
   Safe to stop and run again. The 5 -> 6 upgrade holds locks on
   skyrim.plugin and skyrim.content while it reads text_use once (corpus add
-  waits): stop the workers and the watcher first.
+  waits): stop the workers and the watcher first. The canonical procedure:
+  shared-skyrim-assets\docs\corpus-pg\SCHEMA_UPGRADE.md.
+
+skqe corpus status [--db <conninfo>] [--json]
+  Read only (SCHEMA_UPGRADE.md steps 8 and 10): the versions
+  (skyrim.db_version), how many plugins and extraction rows (per extractor)
+  are not current, and per table its table_status state and stale feeders
+  (the plugins with is_current false for the plugin tables, the extraction
+  rows with is_current false of the extractors that write an asset table).
+  --json: one object with every table.
+
+skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact-counts] [--db <conninfo>]
+  SCHEMA_UPGRADE.md step 11. Refuses (exit 1, nothing changed) unless this
+  build's data versions are the database's and every chosen table (all of
+  schema skyrim by default) has zero stale feeders. Then, in one
+  transaction, each table_status line gets the component's current version,
+  verified_release, verified_at, row_count and state 'current'. row_count is
+  the planner's estimate (pg_class.reltuples; run VACUUM ANALYZE first for a
+  fresh one) unless --exact-counts (count(*) of every table: slow on the
+  record tables).
 
 skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads N] [--kinds dds,nif,..] < list.tsv
   Stores the non-plugin files of the corpus, many per call. stdin: one line
@@ -384,14 +458,25 @@ skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads
   the extension) and skyrim.file_content (the Data-relative path: 'Data/' and
   the installer folders before it removed, those go in option; no path for
   fomod and docs files); unless the content's extraction is at the current
-  version (skyrim.extractor.version "assets N; readers <commits>"), its
-  header facts by build-assets' readers into asset_dds, asset_nif (and its
-  texture paths), asset_hkx (and names), asset_audio, asset_lip, asset_tri
-  (and morphs), asset_tga, asset_pex. A BSA is listed once per content:
+  version (skyrim.extractor.version "assets N", the database's
+  data_version 'assets'; the readers' library commits are in
+  extractor.note) and current (extraction.is_current), its facts by
+  build-assets' readers into asset_dds, asset_nif (and its texture paths,
+  nif_ref: the files a mesh names), asset_hkx (and names, hkx_ref: the
+  project / character / behaviour / rig / ragdoll / animation / sequence
+  names), asset_audio, asset_lip, asset_tri (and morphs), asset_tga,
+  asset_pex (pex_form_ref: GetFormFromFile and the like, pex_lookup:
+  EditorID and mod name lookups). A BSA is listed once per content:
   skyrim.bsa and every file in it in skyrim.bsa_file, each with its own
   content and facts (a BA2: bsa.status 'unsupported'). A file stored with the
   same size, mtime and CRC as its arch_out row, the same path and current
-  facts is not read again, so a rerun of the same list redoes nothing.
+  facts is not read again, so a rerun of the same list redoes nothing. A
+  BSA listed at the current version whose files' facts are not all current
+  is opened again and only those files are read (their facts written, the
+  listing kept). With --kinds nif,hkx,pex exactly the files (loose or in a
+  BSA) of those kinds whose facts are not current are read again; a BSA
+  comes in only for them. Refuses to run when the database's current asset
+  extractor (pg-schema records it) is not this build's.
   --threads: reader threads (default: the logical cores less two, at most 16).
   Prints one JSON line per 1,000 files (progress, hashed, new_contents,
   bytes_read, by_kind, errors, ...) and a summary line. A file that cannot be
@@ -406,11 +491,17 @@ skqe corpus add <plugin file> [--arch-out <id>] [--share-root /volume1/Games] [-
   --share-root) as skyrim.file_content (linked again when the bytes at that
   arch_out id changed), and, unless the same decoder version and data files
   (skyrim.extractor.version "decoder N; catalog <hash>") already decoded
-  these bytes under this file name, everything the corpus engine
+  these bytes under this file name (and plugin.is_current is true),
+  everything the corpus engine
   reads from it in one transaction: plugin, plugin_master, plugin_problem,
-  form, form_ref, asset_ref, the per-type tables, text and text_use (and
+  form, form_ref, asset_ref, stat_mnam and vmad_scripts (STAT.MNAM and the
+  VMAD script names, one plain name per row), the per-type tables, text and
+  text_use (and
   the dictionaries plugin_name, path, ref_field); a localized plugin's string
-  files are contents of their own (string_table, string_entry).
+  files are contents of their own (string_table, string_entry). The plugin
+  row gets is_current = true in that same transaction. Refuses to run when
+  the database's current decoder or string reader (pg-schema records them)
+  is not this build's.
   Idempotent: a second run changes nothing. A macOS "._" file is skipped
   ("skipped":"macos_resource_fork", nothing written). Prints one line of JSON:
   content_id, plugin_id, arch_out_id (null when no row was found: the

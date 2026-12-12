@@ -453,6 +453,36 @@ std::vector<std::vector<AssetCol>> AssetColumns(const Schema& schema) {
     return out;
 }
 
+// The columns FillAssetNameTables reads (build-db schema 20's t_stat_mnam and t_vmad_scripts): STAT.MNAM and every VMAD
+// script list, with the extended reading (AssetColumn's `extended`), JSON columns only.
+struct NameCol {
+    size_t cell;
+    const ColumnDef* col;
+    const char* root;
+    bool vmad;
+    std::string source;  // the physical column: t_acti.vmad_scripts
+};
+
+std::vector<std::vector<NameCol>> NameColumns(const Schema& schema) {
+    std::vector<std::vector<NameCol>> out(schema.tables().size());
+    for (size_t t = 0; t < schema.tables().size(); ++t) {
+        const TableDef& td = schema.tables()[t];
+        if (td.IsHeader()) continue;
+        const size_t first = td.fs.empty() ? 1 : 2;
+        for (size_t k = 0; k < td.columns.size(); ++k) {
+            const ColumnDef& col = td.columns[k];
+            std::string field;
+            const char* root = nullptr;
+            bool vmad = false;
+            if (!AssetColumn(td, col, &field, &root, &vmad, true) || col.kind == "text") continue;
+            const bool isMnam = td.rt == "STAT" && td.fs.empty() && field == "MNAM";
+            if (!vmad && !isMnam) continue;
+            out[t].push_back({first + k, &col, root, vmad, td.PhysicalName() + "." + col.name});
+        }
+    }
+    return out;
+}
+
 // A cell as SQLite's sqlite3_column_text would give it back (what BuildAssetRefs reads).
 bool CellText(const Cell& c, std::string* out) {
     switch (c.t) {
@@ -508,6 +538,8 @@ CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const Pattern
     });
 
     const std::vector<std::vector<AssetCol>> assetCols = AssetColumns(schema);
+    const std::vector<std::vector<NameCol>> nameCols = NameColumns(schema);
+    std::vector<AssetName> assetNames;
     const int64_t idBase = FormRowId(0, 0);
     auto indexOf = [&](int64_t id) { return static_cast<uint32_t>(id - idBase); };
     std::unordered_map<int64_t, std::string> typeOf;  // form key -> record type (COED owners in this plugin)
@@ -572,6 +604,14 @@ CorpusDecodeResult DecodeCorpusPlugin(const CorpusDecodeInput& in, const Pattern
                     if (!seen.insert(p).second) continue;
                     sink->Asset(indexOf(r.cells[0].i), td.rt, a.field, p);
                 }
+            }
+            // stat_mnam / vmad_scripts: one row per name, as FillAssetNameTables makes them from the stored cell.
+            for (const NameCol& a : nameCols[static_cast<size_t>(r.table)]) {
+                if (a.cell >= r.cells.size() || !CellText(r.cells[a.cell], &text)) continue;
+                const int64_t rowIdx = td.fs.empty() || r.cells.size() < 2 ? 0 : r.cells[1].i;
+                CellAssetNames(text.c_str(), td, *a.col, a.root, a.vmad, rowIdx, &assetNames);
+                for (const AssetName& an : assetNames)
+                    sink->AssetName(indexOf(r.cells[0].i), !a.vmad, a.source, an.idx, an.raw, an.path);
             }
         }
     };

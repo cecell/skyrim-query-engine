@@ -1,5 +1,5 @@
 -- Skyrim plugin and asset data inside the NAS `corpus` database (PostgreSQL 18), schema `skyrim`.
--- Draft 3, 2026-12-09. Design and reasons: DESIGN.md next to this file.
+-- Draft 3, 2026-12-09; core version 8, 2026-12-12. Design and reasons: DESIGN.md next to this file. Upgrades: SCHEMA_UPGRADE.md.
 --
 -- The `corpus` database already holds the archives and their files (schema `public`, owned by role `corpus`,
 -- kept by the nas-corpus tool): public.paths, public.archives, public.arch_out, public.nexus_dl, public.runs.
@@ -61,7 +61,44 @@ CREATE TABLE skyrim.extractor (
     applies_to  text[] NOT NULL,                  -- skyrim.content.kind values it reads
     writes      text[] NOT NULL,                  -- tables it fills
     description text,
+    note        text,                             -- information only, never compared: the asset readers' library
+                                                  -- commits ('readers <beth-asset-metadata>, <bsa-reader>') at first use
     UNIQUE (name, version)
+);
+
+-- What "current" means for the data (rule 1 of SCHEMA_UPGRADE.md): one row per data component, written by
+-- `skqe corpus pg-schema` from the build that runs it. 'decoder': the plugin decoder ('decoder N; catalog <hash>',
+-- skyrim.plugin.decoder_version); 'assets': the asset extractor ('assets N', skyrim.extractor.version of every asset
+-- extractor); 'strings': the string file reader ('strings N'). corpus add / add-files refuse to write when their own
+-- version differs. When a version changes, pg-schema marks every row of another version is_current = false.
+CREATE TABLE skyrim.data_version (
+    component   text PRIMARY KEY,
+    version     text NOT NULL,
+    number      integer NOT NULL,                 -- the N of the version
+    applied_at  timestamptz NOT NULL DEFAULT now(),
+    note        text                              -- information only (the asset readers' library commits)
+);
+
+-- One line per table of schema skyrim (partitions not counted): which component's version decides its rows and when
+-- it was last verified to hold only rows of that version (SCHEMA_UPGRADE.md steps 8, 10, 11). pg-schema adds a
+-- missing line as 'unknown' and moves a 'current' line to 'upgrading' when it marks the table's rows stale; only
+-- `skqe corpus declare-current` makes a line 'current', after it finds zero stale feeders.
+CREATE TABLE skyrim.table_status (
+    table_name        text PRIMARY KEY,
+    component         text,                       -- 'decoder', 'assets', 'strings' (data), 'core', 'rec', 'vector', 'docs'
+    component_version integer,                    -- the version it was verified at
+    verified_release  text,                       -- the skqe commit that verified it
+    verified_at       timestamptz,
+    row_count         bigint,                     -- at verification (exact, or the planner's estimate: see declare-current)
+    state             text CHECK (state IN ('current', 'upgrading', 'unknown'))
+);
+
+-- Task -> doc index (made by hand first; here so a fresh schema has it).
+CREATE TABLE IF NOT EXISTS skyrim.docs (
+    task        text PRIMARY KEY,
+    path        text NOT NULL,
+    description text,
+    updated_at  timestamptz NOT NULL DEFAULT now()
 );
 
 -- One run of a loader (a batch, or one `skqe corpus add` call). public.runs belongs to nas-corpus.
@@ -217,6 +254,72 @@ CREATE TABLE skyrim.asset_pex (
     script_name text, parent_script text, game text, compiled_at timestamptz, source_file text, user_name text, machine_name text
 );
 
+-- References inside assets (build-assets schema 7's nif_refs, hkx_refs, pex_form_refs, pex_lookups; extractor "assets 2"):
+-- every name as plain text, one row per name, searchable by an indexed equality (no JSON, no LIKE).
+-- The other files a mesh names: its behaviour graph (BSBehaviorGraphExtraData) and the string extra data that hold a file
+-- name (BODYTRI's .tri, a physics engine's .xml, ...). (The sky shader and NiSourceTexture textures are rows of
+-- asset_nif_texture, as in build-assets' nif_textures.)
+CREATE TABLE skyrim.nif_ref (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_nif,
+    idx         integer NOT NULL,                 -- position within the mesh
+    block       text NOT NULL,                    -- 'BSBehaviorGraphExtraData' | 'NiStringExtraData'
+    field       text,                             -- the extra data's name (BODYTRI, ...)
+    kind        text NOT NULL,                    -- 'nif' | 'texture' | 'animation' | 'other'
+    raw         text NOT NULL,                    -- the name as the mesh stores it
+    name        text NOT NULL,                    -- the file name alone, lower case
+    path_id     bigint NOT NULL REFERENCES skyrim.path,  -- the normalized Data path (meshes\..., textures\..., Data-relative xml)
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX nif_ref_path_id ON skyrim.nif_ref (path_id);
+CREATE INDEX nif_ref_name ON skyrim.nif_ref USING hash (name);
+
+-- The names that link Havok files, as the file stores them (relative to the project's folder, so no Data path here):
+-- a project's characters, a character's behaviour graph, rig, ragdoll and animations, a graph's clips, called graphs and
+-- .kf sequences.
+CREATE TABLE skyrim.hkx_ref (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_hkx,
+    idx         integer NOT NULL,                 -- order within the file
+    kind        text NOT NULL,                    -- character | behavior | rig | ragdoll | animation | clip | behavior_ref | sequence
+    raw         text NOT NULL,                    -- as stored: case and ..\ as written
+    name        text NOT NULL,                    -- the file name alone, lower case
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX hkx_ref_name ON skyrim.hkx_ref USING hash (name);
+
+-- Where a script fetches a form by a number and a plugin name (Game.GetFormFromFile, Game.GetForm / GetFormEx, and
+-- wrappers that pass an integer, then a plugin name): one row per call.
+CREATE TABLE skyrim.pex_form_ref (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_pex,
+    idx         integer NOT NULL,                 -- order within the script
+    object      text, state text, function text,  -- where the call is ('' state = the default one)
+    ip          integer,                          -- instruction number of the call
+    callee      text,                             -- Game.GetFormFromFile, ... or the wrapper called
+    kind        text,                             -- literal | propagated | property_default | dynamic
+    raw_id      bigint,                           -- the integer as the script holds it; NULL when dynamic
+    form_id     bigint,                           -- raw_id & 0xFFFFFF; NULL when dynamic
+    plugin      text,                             -- the plugin file name, lower case, when a literal
+    plugin_kind text,                             -- literal | variable | none
+    variable    text,                             -- the variable that holds the number
+    plugin_variable text,                         -- the variable that holds the plugin name
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX pex_form_ref_plugin ON skyrim.pex_form_ref USING hash (plugin);
+CREATE INDEX pex_form_ref_form_id ON skyrim.pex_form_ref (form_id);
+
+-- Where a script fetches a form by an EditorID (Quest.GetQuest, Keyword.GetKeyword, GetFormFromEditorID) or a plugin by
+-- name (Game.GetModByName, GetLightModByName).
+CREATE TABLE skyrim.pex_lookup (
+    content_id  bigint NOT NULL REFERENCES skyrim.asset_pex,
+    idx         integer NOT NULL,
+    object      text, state text, function text,
+    ip          integer,
+    callee      text,
+    kind        text,                             -- editor_id | mod_name
+    arg         text,                             -- the literal the script passes; NULL when computed
+    PRIMARY KEY (content_id, idx)
+);
+CREATE INDEX pex_lookup_arg ON skyrim.pex_lookup USING hash (lower(arg));
+
 -- Facts no typed table holds yet: a new extractor writes here first; promote to a typed table once stable.
 CREATE TABLE skyrim.asset_fact (
     content_id   bigint NOT NULL REFERENCES skyrim.content,
@@ -234,6 +337,9 @@ CREATE TABLE skyrim.extraction (
     status       text NOT NULL CHECK (status IN ('ok', 'partial', 'unreadable', 'unsupported', 'error')),
     message      text,
     at           timestamptz NOT NULL DEFAULT now(),
+    -- Written by the current version of its extractor (skyrim.data_version): covers every row that extractor wrote for
+    -- this content. Readers that must see only current data check this; writers redo a content whose row is not.
+    is_current   boolean NOT NULL DEFAULT false,
     PRIMARY KEY (content_id, extractor_id)
 );
 
@@ -266,6 +372,9 @@ CREATE TABLE skyrim.plugin (
     decoder_version text,                         -- what decoded it: skyrim.extractor.version of 'skqe-plugin'
                                                   -- ('decoder 1; catalog ...'); another version decodes it again
     rec_tables  text[],                           -- the per-type tables (t_...) it has rows in: what a re-decode deletes
+    -- Decoded by the current decoder (skyrim.data_version 'decoder'): covers every row of this plugin in every plugin
+    -- table (form, form_ref, asset_ref, text_use, stat_mnam, vmad_scripts, t_...). Set in the transaction that writes them.
+    is_current  boolean NOT NULL DEFAULT false,
     UNIQUE (content_id, name_id)
 );
 CREATE INDEX ON skyrim.plugin (name_id);
@@ -356,6 +465,46 @@ CREATE INDEX ON skyrim.form_ref (ref_key);
 CREATE INDEX ON skyrim.form_ref (plugin_id, form_key);
 CREATE INDEX ON skyrim.asset_ref (path_id);
 CREATE INDEX ON skyrim.asset_ref (plugin_id, form_key);
+
+-- The two asset fields the per-type tables hold only as JSON, one plain name per row (build-db schema 20's t_stat_mnam
+-- and t_vmad_scripts): STAT.MNAM, the LOD mesh of each level of a static (idx = the level; an empty level has no row),
+-- and the Papyrus script names of every record type's VMAD (source = the per-type column the name is in:
+-- 't_acti.vmad_scripts' an attached script, 't_qust.vmad_fragments' a fragment script; idx = the position in it).
+-- The name as the plugin stores it, and its normalized Data path (meshes\..., scripts\<name>.pex) as path_id. The JSON
+-- columns stay. Find a script: WHERE lower(name) = lower('defaultActivateSelf'); a mesh: WHERE path_id = ...
+CREATE TABLE skyrim.stat_mnam (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    copy_no     integer NOT NULL,
+    idx         bigint NOT NULL,
+    mnam        text NOT NULL,
+    path_id     bigint NOT NULL
+) PARTITION BY HASH (plugin_id);
+CREATE TABLE skyrim.vmad_scripts (
+    plugin_id   bigint NOT NULL,
+    form_key    bigint NOT NULL,
+    copy_no     integer NOT NULL,
+    source      text NOT NULL,
+    idx         bigint NOT NULL,
+    name        text NOT NULL,
+    path_id     bigint NOT NULL
+) PARTITION BY HASH (plugin_id);
+DO $$
+DECLARE t text; i int;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['stat_mnam', 'vmad_scripts'] LOOP
+    FOR i IN 0..15 LOOP
+      EXECUTE format('CREATE TABLE IF NOT EXISTS skyrim.%I PARTITION OF skyrim.%I FOR VALUES WITH (MODULUS 16, REMAINDER %s)',
+                     t || '_p' || lpad(i::text, 2, '0'), t, i);
+    END LOOP;
+  END LOOP;
+END $$;
+CREATE INDEX IF NOT EXISTS stat_mnam_form ON skyrim.stat_mnam (plugin_id, form_key);
+CREATE INDEX IF NOT EXISTS stat_mnam_path ON skyrim.stat_mnam (path_id);
+CREATE INDEX IF NOT EXISTS stat_mnam_mnam ON skyrim.stat_mnam USING hash (lower(mnam));
+CREATE INDEX IF NOT EXISTS vmad_scripts_form ON skyrim.vmad_scripts (plugin_id, form_key);
+CREATE INDEX IF NOT EXISTS vmad_scripts_path ON skyrim.vmad_scripts (path_id);
+CREATE INDEX IF NOT EXISTS vmad_scripts_name ON skyrim.vmad_scripts USING hash (lower(name));
 
 -- What build-db keeps of a record besides its type and child tables (skqe's subrecord_overflow / subrecord_raw):
 -- further occurrences of a subrecord the catalog says occurs once (as JSON), and subrecords with no pattern or whose
@@ -539,4 +688,15 @@ CREATE VIEW skyrim.content_holder AS
     FROM skyrim.bsa_file bf JOIN skyrim.file_content fc ON fc.content_id = bf.bsa_id
     WHERE bf.content_id IS NOT NULL;
 
-INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 7, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec); 7: plugin.rec_tables');
+-- The versions, in one row whatever the tables hold (SCHEMA_UPGRADE.md rule 1): the structure (schema_version: every
+-- component as a JSON object, and core alone), the data (data_version: the current plugin decoder, asset extractor and
+-- string file reader), and when the structure last changed.
+CREATE OR REPLACE VIEW skyrim.db_version AS
+    SELECT (SELECT jsonb_object_agg(component, version) FROM skyrim.schema_version) AS schema,
+           (SELECT version FROM skyrim.schema_version WHERE component = 'core') AS core,
+           (SELECT version FROM skyrim.data_version WHERE component = 'decoder') AS plugin_decoder,
+           (SELECT version FROM skyrim.data_version WHERE component = 'assets') AS asset_extractor,
+           (SELECT version FROM skyrim.data_version WHERE component = 'strings') AS strings_reader,
+           (SELECT max(applied_at) FROM skyrim.schema_version) AS schema_changed_at;
+
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 8, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec); 7: plugin.rec_tables; 8: plugin.is_current, extraction.is_current, extractor.note, data_version, table_status, docs, db_version, stat_mnam, vmad_scripts, nif_ref, hkx_ref, pex_form_ref, pex_lookup');

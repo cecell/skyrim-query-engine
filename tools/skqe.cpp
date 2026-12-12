@@ -219,6 +219,7 @@ COMMANDS
                                   ask which mods touch a cell or a form
   skqe corpus add|pg-schema        one plugin into the NAS corpus's PostgreSQL (schema skyrim)
   skqe corpus add-files < list     the corpus's other files (assets, BSAs) into the same
+  skqe corpus status|declare-current  what is not current yet; mark verified tables current
   skqe db add <module> --db x.db   add an optional module (navmesh, landscape...) later
   skqe db sync --db x.db           bring a database up to date in place (only what
                                   changed is read again; seconds instead of a rebuild)

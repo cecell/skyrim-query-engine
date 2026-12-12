@@ -1,0 +1,461 @@
+// Schema core 8 of the NAS corpus (corpus-v2) against a real PostgreSQL ($SKQE_TEST_PG, as tests/test_corpus_pg.inc):
+//   A. the upgrade of a core-7 database built by main's skqe (8faa9dd): $SKQE_TEST_PG_V7 names it (a database on the same
+//      server, used as a template and never changed; without it this part is skipped, counted): no table rewritten, the
+//      flags there, plugins not current, the extractions "assets 2" keeps carried over, nif / hkx / pex not, a rerun changes
+//      nothing; status and declare-current on it;
+//   B. a core 7 made from a fresh core 8 (every new object dropped): the upgrade ends where schema.sql does, in place;
+//   C. corpus add: plugin.is_current, stat_mnam and vmad_scripts equal build-db's t_stat_mnam / t_vmad_scripts;
+//   D. add-files: nif_ref, hkx_ref, pex_form_ref, pex_lookup, the sky shader / NiSourceTexture texture rows; 1 -> 2 marks
+//      exactly the nif / hkx / pex contents stale; --kinds nif,hkx,pex reads exactly those again (loose and in a BSA, the
+//      listing kept);
+//   E. status, declare-current (refusal with stale feeders, another build's versions, a table that does not exist), the
+//      'current' -> 'upgrading' move, db_version's one row.
+// Included by tests/test_skqe.cpp after the asset fixtures (assetrefs, assetloaded) and the other corpus tests.
+#include "corpus_assets_pg.h"
+#include "corpus_pg.h"
+
+namespace corpusv2test {
+
+namespace fs = std::filesystem;
+using Rows = std::vector<std::vector<std::string>>;
+using corpuspgtest::Db;
+
+// Every table of schema skyrim with its storage file: a rewrite (ALTER ... TYPE, a column with a volatile default, VACUUM
+// FULL) gives a table a new relfilenode.
+inline std::map<std::string, std::string> Files(const Db& db) {
+    std::map<std::string, std::string> out;
+    for (const auto& r : db.Q("SELECT c.relname, c.relfilenode::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND "
+                              "n.nspname = 'skyrim' WHERE c.relkind = 'r'"))
+        out[r[0]] = r[1];
+    return out;
+}
+
+inline CorpusPgSchemaResult Schema(const Db& db, const std::wstring& patterns, int decoder = 0, int assets = 0) {
+    CorpusPgSchemaOptions o;
+    o.decoderVersionForTest = decoder;
+    o.assetVersionForTest = assets;
+    CorpusPgSchemaResult r = CorpusPgSchema(db.conninfo, patterns, o);
+    if (r.exitCode) fprintf(stderr, "pg-schema: %s\n", r.error.c_str());
+    return r;
+}
+
+inline CorpusDeclareResult Declare(const Db& db, const std::wstring& patterns, std::vector<std::string> tables, bool exact = false,
+                                   int decoder = 0, int assets = 0) {
+    CorpusDeclareOptions o;
+    o.conninfo = db.conninfo;
+    o.release = "testrelease";
+    o.tables = std::move(tables);
+    o.exactCounts = exact;
+    o.patterns = patterns;
+    o.decoderVersionForTest = decoder;
+    o.assetVersionForTest = assets;
+    return CorpusPgDeclareCurrent(o);
+}
+
+// The JSON of skqe corpus status.
+inline Value Status(const Db& db) {
+    const CorpusStatusResult r = CorpusPgStatus(db.conninfo);
+    CHECK(r.exitCode == 0);
+    if (r.exitCode) fprintf(stderr, "status: %s\n", r.error.c_str());
+    Value v;
+    std::string e;
+    if (!ParseJson(r.json, &v, &e)) v = Value();
+    return v;
+}
+
+inline int64_t StaleOf(const Value& status, const std::string& table) {
+    const Value* t = status.Find("tables");
+    if (!t) return -1;
+    for (const auto& e : t->Items())
+        if (e.Find("table") && e.Find("table")->AsString() == table) return e.Find("stale_feeders")->AsInt();
+    return -1;
+}
+
+// A. The live layout: a core-7 database written by main's skqe.
+inline void RunTemplate(const std::string& server, const std::wstring& patterns) {
+    std::string tmpl, err;
+    if (!skqe::platform::GetEnvUtf8("SKQE_TEST_PG_V7", &tmpl) || tmpl.empty()) {
+        SKIP_TEST("corpus v2: SKQE_TEST_PG_V7 does not name a core-7 database built by main's skqe (the upgrade of real data is not tested)");
+        return;
+    }
+    const std::string name = "skqe_test_v7up_" + std::to_string(skqe::platform::ProcessId()) + "_" +
+                              std::to_string(static_cast<long long>(time(nullptr)));
+    if (!CorpusPgQuery(server, "CREATE DATABASE " + name + " TEMPLATE " + tmpl, nullptr, &err)) {
+        CHECK(false);
+        fprintf(stderr, "corpus v2: cannot copy %s: %s\n", tmpl.c_str(), err.c_str());
+        return;
+    }
+    Db db{server + " dbname=" + name};
+    CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "7");
+    CHECK(db.One("SELECT string_agg(DISTINCT version, ',') FROM skyrim.extractor WHERE name LIKE 'asset-%'").rfind("assets 1; readers ", 0) == 0);
+    const auto filesBefore = Files(db);
+    const int64_t plugins = db.N("SELECT count(*) FROM skyrim.plugin"), forms = db.N("SELECT count(*) FROM skyrim.form");
+    const int64_t extractions = db.N("SELECT count(*) FROM skyrim.extraction");
+    // The rows "assets 2" changes (nif, hkx, pex) and those it keeps.
+    const std::string changedSql =
+        "SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.name IN ('asset-nif', 'asset-hkx', 'asset-pex')";
+    const int64_t changed = db.N(changedSql);
+    CHECK(plugins > 0 && extractions > changed && changed > 0);
+
+    const CorpusPgSchemaResult up = Schema(db, patterns);
+    CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 8") == 0);
+    CHECK(up.message.find("plugin decoder none -> 'decoder 3; catalog ") != std::string::npos);
+    CHECK(up.message.find(std::to_string(plugins) + " of " + std::to_string(plugins) + " plugins not current") != std::string::npos);
+    CHECK(up.message.find(std::to_string(extractions - changed) + " extractions kept as current") != std::string::npos);
+    CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "8");
+    // Nothing rewritten: every table that was there keeps its file (the flags are columns with a constant default).
+    const auto filesAfter = Files(db);
+    int64_t same = 0, moved = 0;
+    for (const auto& [t, f] : filesBefore) {
+        auto it = filesAfter.find(t);
+        if (it != filesAfter.end() && it->second == f) ++same;
+        else ++moved;
+    }
+    CHECK(moved == 0 && same == static_cast<int64_t>(filesBefore.size()) && same > 500);
+    if (moved) fprintf(stderr, "  %lld tables were rewritten by the upgrade\n", static_cast<long long>(moved));
+    // The flags: no plugin is current (decoder 3 is new); the extractions of dds, audio, lip, tri, tga and the BSA listings are
+    // now "assets 2" and current, those of nif, hkx and pex are not (they stay at "assets 1; readers ...").
+    CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE is_current") == 0 && db.N("SELECT count(*) FROM skyrim.form") == forms);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction") == extractions);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE x.is_current AND "
+               "e.version = 'assets 2' AND e.name NOT IN ('asset-nif', 'asset-hkx', 'asset-pex')") == extractions - changed);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE NOT x.is_current AND "
+               "e.version LIKE 'assets 1; readers %' AND e.name IN ('asset-nif', 'asset-hkx', 'asset-pex')") == changed);
+    CHECK(db.One("SELECT plugin_decoder || '|' || asset_extractor || '|' || strings_reader || '|' || core || '|' || (schema->>'core') || '|' || "
+                 "(schema->>'rec') FROM skyrim.db_version") ==
+          "decoder " + std::to_string(kCorpusDecoderVersion) + db.One("SELECT substr(note, position(';' IN note)) FROM skyrim.schema_version "
+                                                                         "WHERE component = 'rec'") +
+              "|assets 2|strings 1|8|8|1");
+    CHECK(db.One("SELECT note FROM skyrim.data_version WHERE component = 'assets'") == CorpusAssetReadersNote());
+    CHECK(db.N("SELECT count(*) FROM skyrim.table_status") == db.N("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                                                                    "c.relnamespace AND n.nspname = 'skyrim' WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition") &&
+          db.N("SELECT count(*) FROM skyrim.table_status WHERE state <> 'unknown'") == 0);
+    // Again: nothing to do, nothing changed.
+    const std::string flags = db.One("SELECT (SELECT count(*) FILTER (WHERE is_current) FROM skyrim.plugin) || '/' || (SELECT count(*) FILTER "
+                                     "(WHERE is_current) FROM skyrim.extraction) || '/' || (SELECT max(applied_at) FROM skyrim.data_version)");
+    const CorpusPgSchemaResult again = Schema(db, patterns);
+    CHECK(again.exitCode == 0 && again.message.find("up to date (core version 8)") != std::string::npos &&
+          again.message.find("data versions up to date") != std::string::npos);
+    CHECK(Files(db) == filesAfter);
+    CHECK(db.One("SELECT (SELECT count(*) FILTER (WHERE is_current) FROM skyrim.plugin) || '/' || (SELECT count(*) FILTER (WHERE is_current) "
+                 "FROM skyrim.extraction) || '/' || (SELECT max(applied_at) FROM skyrim.data_version)") == flags);
+    // status: every plugin and the nif / hkx / pex extractions are stale; declare-current refuses the tables they feed and
+    // takes the others.
+    const Value st = Status(db);
+    CHECK(st.Find("stale_total") && st.Find("stale_total")->AsInt() == plugins + changed);
+    CHECK(StaleOf(st, "form") == plugins && StaleOf(st, "t_weap") == plugins && StaleOf(st, "asset_dds") == 0 &&
+          StaleOf(st, "asset_nif") + StaleOf(st, "asset_hkx") + StaleOf(st, "asset_pex") == changed && StaleOf(st, "nif_ref") == StaleOf(st, "asset_nif"));
+    const CorpusDeclareResult all = Declare(db, patterns, {});
+    CHECK(all.exitCode == 1 && all.error.find("refused") == 0 && db.N("SELECT count(*) FROM skyrim.table_status WHERE state = 'current'") == 0);
+    const CorpusDeclareResult some = Declare(db, patterns, {"asset_dds", "bsa", "bsa_file", "content", "path"}, true);
+    CHECK(some.exitCode == 0 && some.declared == 5);
+    CHECK(db.One("SELECT component || ' ' || component_version || ' ' || verified_release || ' ' || (row_count = (SELECT count(*) FROM "
+                 "skyrim.asset_dds)) FROM skyrim.table_status WHERE table_name = 'asset_dds'") == "assets 2 testrelease true");
+    CHECK(db.One("SELECT component || ' ' || component_version FROM skyrim.table_status WHERE table_name = 'path'") == "core 8");
+    std::string ignored;
+    CorpusPgQuery(server, "DROP DATABASE IF EXISTS " + name + " WITH (FORCE)", nullptr, &ignored);
+}
+
+inline void Run(const std::wstring& patterns) {
+    if (!CorpusPgBuilt()) {
+        SKIP_TEST("corpus v2: this build has no PostgreSQL support (SKQE_PG)");
+        return;
+    }
+    std::string server;
+    if (!skqe::platform::GetEnvUtf8("SKQE_TEST_PG", &server) || server.empty()) {
+        SKIP_TEST("corpus v2: SKQE_TEST_PG is not set to a test PostgreSQL server");
+        return;
+    }
+    std::string err;
+    Rows rows;
+    if (!CorpusPgQuery(server, "SELECT 1", &rows, &err)) {
+        SKIP_TEST("corpus v2: no test PostgreSQL at SKQE_TEST_PG (%s)", err.c_str());
+        return;
+    }
+    RunTemplate(server, patterns);
+    const std::string dbName = "skqe_test_v2_" + std::to_string(skqe::platform::ProcessId()) + "_" +
+                               std::to_string(static_cast<long long>(time(nullptr)));
+    if (!CorpusPgQuery(server, "CREATE DATABASE " + dbName, nullptr, &err)) {
+        SKIP_TEST("corpus v2: the SKQE_TEST_PG role cannot create a database (%s)", err.c_str());
+        return;
+    }
+    Db db{server + " dbname=" + dbName};
+    CHECK(CorpusPgQuery(db.conninfo, corpuspgtest::kPublicTables, nullptr, &err));
+    CHECK(Schema(db, patterns, 0, 1).exitCode == 0);  // assets 1 first, as the live database
+
+    // B. A core 7 made from this core 8: the new objects dropped, the version set back. The upgrade ends where schema.sql
+    // does, keeps every table's file, and a second run changes nothing.
+    {
+        const std::string shape =
+            "SELECT (SELECT string_agg(table_name || '.' || column_name || ' ' || data_type || ' ' || is_nullable || ' ' || "
+            "coalesce(column_default, ''), '; ' ORDER BY table_name, column_name) FROM information_schema.columns WHERE table_schema = "
+            "'skyrim') || ' | ' || (SELECT string_agg(indexdef, '; ' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'skyrim') || "
+            "' | ' || (SELECT string_agg(viewname || ':' || definition, '; ' ORDER BY viewname) FROM pg_views WHERE schemaname = 'skyrim')";
+        const std::string fresh = db.One(shape);
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "DROP VIEW skyrim.db_version; DROP TABLE skyrim.data_version, skyrim.table_status, skyrim.docs, skyrim.nif_ref, "
+                            "skyrim.hkx_ref, skyrim.pex_form_ref, skyrim.pex_lookup, skyrim.stat_mnam, skyrim.vmad_scripts; "
+                            "ALTER TABLE skyrim.plugin DROP COLUMN is_current; ALTER TABLE skyrim.extraction DROP COLUMN is_current; "
+                            "ALTER TABLE skyrim.extractor DROP COLUMN note; UPDATE skyrim.schema_version SET version = 7 WHERE component = 'core'",
+                            nullptr, &err));
+        const auto before = Files(db);
+        const CorpusPgSchemaResult up = Schema(db, patterns, 0, 1);
+        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 8") == 0);
+        CHECK(db.One(shape) == fresh);
+        const auto after = Files(db);
+        for (const auto& [t, f] : before) CHECK(after.count(t) && after.at(t) == f);
+        const CorpusPgSchemaResult again = Schema(db, patterns, 0, 1);
+        CHECK(again.exitCode == 0 && again.message.find("up to date") != std::string::npos && Files(db) == after && db.One(shape) == fresh);
+        // db_version: one row, whatever the tables hold.
+        CHECK(db.N("SELECT count(*) FROM skyrim.db_version") == 1 && db.One("SELECT asset_extractor FROM skyrim.db_version") == "assets 1");
+    }
+
+    const fs::path dir = tfs::temp_directory_path() / ("skqe_tests_corpusv2_" + std::to_string(skqe::platform::ProcessId()));
+    std::error_code ec;
+    tfs::remove_all(dir, ec);
+
+    // C. corpus add: stat_mnam and vmad_scripts, as build-db's t_stat_mnam / t_vmad_scripts for the same plugin.
+    {
+        Bytes plugin = Header({});
+        plugin.b[8] = 1;  // ESM
+        plugin.add(Group("STAT", 0,
+                         Rec("STAT", 0x800, Sub("EDID", Zstring("RefStat")).add(Sub("MNAM", assetrefs::Mnam({"Ref\\Lod0.nif", "", "ref\\lod2.nif", "Ref\\Lod3.nif"}))))
+                             .add(Rec("STAT", 0x804, Sub("EDID", Zstring("RefStat2")).add(Sub("MNAM", assetrefs::Mnam({"REF\\LOD0.NIF"})))))));
+        plugin.add(Group("ACTI", 0,
+                         Rec("ACTI", 0x805, Sub("EDID", Zstring("RefActi")).add(Sub("VMAD", assetrefs::Vmad({"RefScriptA", "refscriptB"}))))
+                             .add(Rec("ACTI", 0x806, Sub("EDID", Zstring("RefActi2")).add(Sub("VMAD", assetrefs::Vmad({"REFSCRIPTA"})))))));
+        {
+            Bytes frag;
+            frag.u8(2).add(assetrefs::Str16("PRKF_RefPerk_000807")).u16(1).u32(0).u8(0).add(assetrefs::Str16("PRKF_RefPerk_000807")).add(assetrefs::Str16("Fragment_0"));
+            plugin.add(Group("PERK", 0, Rec("PERK", 0x807, Sub("EDID", Zstring("RefPerk")).add(Sub("VMAD", assetrefs::Vmad({"RefPerkScript"}, frag))))));
+        }
+        const fs::path data = dir / "Data";
+        tfs::create_directories(data);
+        corpuspgtest::Put(data / "Refs.esm", plugin.b);
+        WriteFile((dir / "plugins.txt").wstring(), "*Refs.esm\r\n");
+        CorpusAddOptions ao;
+        ao.plugin = (data / "Refs.esm").wstring();
+        ao.conninfo = db.conninfo;
+        ao.patterns = patterns;
+        const CorpusAddResult r = CorpusAdd(ao);
+        CHECK(r.exitCode == 0 && r.decoded);
+        if (r.exitCode) fprintf(stderr, "corpus add: %s\n", r.error.c_str());
+        const std::string pid = std::to_string(r.pluginId);
+        CHECK(db.One("SELECT is_current FROM skyrim.plugin WHERE plugin_id = " + pid) == "t");
+        // build-db of the same plugin.
+        BuildOptions bo;
+        bo.out = (dir / "p.db").wstring();
+        bo.data = data.wstring() + L"/";
+        bo.loadOrderFile = (dir / "plugins.txt").wstring();
+        bo.quiet = true;
+        std::string berr;
+        CHECK(BuildDb(bo, &berr) == 0);
+        sqlite3* h = nullptr;
+        std::set<std::string> liteM, liteV, pgM, pgV;
+        if (skqe::SqliteOpen16(bo.out, &h) == SQLITE_OK) {
+            for (const auto& x : assetrefs::Q(h, "SELECT f.edid || '|' || t.idx || '|' || t.mnam FROM t_stat_mnam t JOIN forms f ON f.id = t.form_id"))
+                liteM.insert(x[0]);
+            for (const auto& x : assetrefs::Q(h, "SELECT f.edid || '|' || t.source || '|' || t.idx || '|' || t.name FROM t_vmad_scripts t JOIN forms f ON f.id = t.form_id"))
+                liteV.insert(x[0]);
+        }
+        sqlite3_close(h);
+        for (const auto& x : db.Q("SELECT f.edid || '|' || s.idx || '|' || s.mnam FROM skyrim.stat_mnam s JOIN skyrim.form f USING (plugin_id, form_key, "
+                                  "copy_no) WHERE s.plugin_id = " + pid))
+            pgM.insert(x[0]);
+        for (const auto& x : db.Q("SELECT f.edid || '|' || s.source || '|' || s.idx || '|' || s.name FROM skyrim.vmad_scripts s JOIN skyrim.form f "
+                                  "USING (plugin_id, form_key, copy_no) WHERE s.plugin_id = " + pid))
+            pgV.insert(x[0]);
+        CHECK(liteM.size() == 4 && pgM == liteM);
+        CHECK(liteV.size() >= 5 && pgV == liteV);
+        if (pgV != liteV)
+            for (const auto& x : pgV) fprintf(stderr, "  pg vmad %s %s\n", x.c_str(), liteV.count(x) ? "" : "(not in build-db)");
+        // Searchable by the name alone (an indexed equality on lower(name)) and by path.
+        CHECK(db.N("SELECT count(*) FROM skyrim.vmad_scripts WHERE lower(name) = lower('refscripta')") == 2);
+        CHECK(db.One("SELECT string_agg(DISTINCT p.path, ',') FROM skyrim.stat_mnam s JOIN skyrim.path p USING (path_id) WHERE lower(s.mnam) = "
+                     "'ref\\lod0.nif'") == "meshes\\ref\\lod0.nif");
+        CHECK(db.One("SELECT p.path FROM skyrim.vmad_scripts s JOIN skyrim.path p USING (path_id) WHERE s.name = 'RefScriptA'") ==
+              "scripts\\refscripta.pex");
+        CHECK(db.One("SELECT (SELECT count(*) FROM skyrim.stat_mnam) || '/' || (SELECT count(*) FROM skyrim.vmad_scripts)") ==
+              std::to_string(liteM.size()) + "/" + std::to_string(liteV.size()));
+        // A re-decode (another decoder version) replaces them, once.
+        CHECK(Schema(db, patterns, kCorpusDecoderVersion + 1, 1).exitCode == 0);
+        CHECK(db.One("SELECT is_current FROM skyrim.plugin WHERE plugin_id = " + pid) == "f");
+        ao.decoderVersionForTest = kCorpusDecoderVersion + 1;
+        const CorpusAddResult r2 = CorpusAdd(ao);
+        CHECK(r2.exitCode == 0 && r2.decoded && db.N("SELECT count(*) FROM skyrim.stat_mnam") == static_cast<int64_t>(liteM.size()) &&
+              db.N("SELECT count(*) FROM skyrim.vmad_scripts WHERE plugin_id = " + std::to_string(r2.pluginId)) == static_cast<int64_t>(liteV.size()));
+        CHECK(db.N("SELECT count(*) FROM skyrim.vmad_scripts WHERE plugin_id = " + pid) == 0);
+        CHECK(Schema(db, patterns, 0, 1).exitCode == 0);
+        ao.decoderVersionForTest = 0;
+        CHECK(CorpusAdd(ao).decoded && db.N("SELECT count(*) FROM skyrim.plugin WHERE NOT is_current") == 0);
+    }
+
+    // D. add-files: the reference tables, the version change, --kinds.
+    const fs::path share = dir / "share";
+    const std::string nif = assetrefs::NamedFilesNif(), pex = assetrefs::FetchingScript("FixScript", "Quest"), dds = Dds(4, 4);
+    std::string hkx;
+    {
+        assetrefs::HkxPack project;
+        project.objects = {{0, "hkbProjectData"}, {64, "hkbProjectStringData"}};
+        project.strings(64 + 48, 400, 440, {"Characters\\XCharacter.hkx"});
+        hkx = project.Build();
+    }
+    const std::string memberNif = corpusassetstest::TexturedNif();
+    const std::string bsa = Bsa("meshes\\inbsa", {{"inner.nif", memberNif}, {"inner.dds", Dds(8, 8)}});
+    struct F {
+        const char* rel;
+        const char* name;
+        std::string bytes;
+    };
+    const std::vector<F> files = {{"Data/meshes", "named.nif", nif},       {"Data/meshes/actors/x", "XProject.hkx", hkx},
+                                  {"Data/scripts", "FixScript.pex", pex},  {"Data/textures", "plain.dds", dds},
+                                  {"Data", "Inner.bsa", bsa},
+                                  // a LOD mesh: a nif by its bytes, not by its name (--kinds nif must still find it)
+                                  {"Data/meshes/terrain/tamriel/objects", "tamriel.4.0.0.bto", assetloaded::LoadedNif({"textures\\lod\\a.dds"}, false, true)}};
+    std::string inserts =
+        "INSERT INTO paths (id, path, kind) VALUES (1, 'mods', 'out');"
+        "INSERT INTO archives (id, fk_path, name, type, file_name, mtime, size, fk_out_path, lang) VALUES (1, 1, 'ModV', '7z', 'ModV.7z', now(), 1, 1, 'english');";
+    std::vector<std::string> input;
+    for (size_t i = 0; i < files.size(); ++i) {
+        corpusassetstest::PutBytes(share / "mods" / "ModV" / files[i].rel / files[i].name, files[i].bytes);
+        const uint32_t crc = CorpusCrc32(0, reinterpret_cast<const uint8_t*>(files[i].bytes.data()), files[i].bytes.size());
+        inserts += "INSERT INTO arch_out (id, fk_arch, rel_path, filename, mtime, size, crc) VALUES (" + std::to_string(i + 1) + ", 1, '" +
+                   files[i].rel + "', '" + files[i].name + "', '2025-01-02 03:04:05+00', " + std::to_string(files[i].bytes.size()) + ", " +
+                   std::to_string(static_cast<int32_t>(crc)) + ");";
+        input.push_back(std::to_string(i + 1) + "\tmods/ModV/" + files[i].rel + "/" + files[i].name);
+    }
+    CHECK(CorpusPgQuery(db.conninfo, inserts, nullptr, &err));
+    const std::string root = share.string();
+    auto run = [&](int version, std::set<std::string> kinds, corpusassetstest::Out* out) {
+        CorpusAddFilesOptions o;
+        o.conninfo = db.conninfo;
+        o.shareRoot = root;
+        o.threads = 2;
+        o.assetVersionForTest = version;
+        o.kinds = std::move(kinds);
+        size_t at = 0;
+        o.nextLine = [&](std::string* line) {
+            if (at >= input.size()) return false;
+            *line = input[at++];
+            return true;
+        };
+        std::mutex m;
+        o.out = [&](const std::string& s) {
+            std::lock_guard<std::mutex> lk(m);
+            out->lines.push_back(s);
+        };
+        o.err = [&](const std::string& s) {
+            std::lock_guard<std::mutex> lk(m);
+            out->errors.push_back(s);
+        };
+        return CorpusAddFiles(o);
+    };
+    auto content = [&](int64_t archOut) { return db.One("SELECT content_id FROM skyrim.file_content WHERE arch_out_id = " + std::to_string(archOut)); };
+    corpusassetstest::Out o1;
+    const CorpusAddFilesResult r1 = run(1, {}, &o1);
+    CHECK(r1.exitCode == 0 && o1.errors.empty() && r1.bsasListed == 1);
+    for (const auto& e : o1.errors) fprintf(stderr, "  add-files: %s\n", e.c_str());
+    // nif_ref: the behaviour graph and BODYTRI's .tri (the node name "Prn" names no file); the sky shader and the NiSourceTexture
+    // that reads a file are asset_nif_texture rows after the texture set's.
+    CHECK(db.One("SELECT string_agg(r.block || ':' || r.field || ':' || r.kind || ':' || r.raw || ':' || r.name || ':' || p.path, ',' ORDER BY r.idx) "
+                 "FROM skyrim.nif_ref r JOIN skyrim.path p USING (path_id) WHERE r.content_id = " + content(1)) ==
+          "BSBehaviorGraphExtraData:BehaviorData:animation:Behaviors\\Door.hkx:door.hkx:meshes\\behaviors\\door.hkx,"
+          "NiStringExtraData:BODYTRI:other:actors\\ref\\body.tri:body.tri:meshes\\actors\\ref\\body.tri");
+    CHECK(db.One("SELECT string_agg(t.block || ':' || p.path, ',' ORDER BY t.idx) FROM skyrim.asset_nif_texture t JOIN skyrim.path p ON "
+                 "p.path_id = t.texture_path_id WHERE t.content_id = " + content(1)) ==
+          "BSShaderTextureSet:textures\\ref\\armor_d.dds,BSSkyShaderProperty:textures\\sky\\stars.dds,NiSourceTexture:textures\\sky\\clouds.dds");
+    CHECK(db.N("SELECT count(*) FROM skyrim.nif_ref WHERE name = 'body.tri'") == 1);  // the name alone, through its index
+    CHECK(db.One("SELECT string_agg(kind || ':' || raw || ':' || name, ',' ORDER BY idx) FROM skyrim.hkx_ref WHERE content_id = " + content(2)) ==
+          "character:Characters\\XCharacter.hkx:xcharacter.hkx");
+    // pex_form_ref / pex_lookup: as build-assets' pex_form_refs / pex_lookups (tests/test_asset_refs.inc RunPex).
+    CHECK(db.One("SELECT string_agg(idx || ':' || function || ':' || callee || ':' || kind || ':' || coalesce(raw_id::text, 'N') || ':' || "
+                 "coalesce(form_id::text, 'N') || ':' || coalesce(plugin, 'N') || ':' || plugin_kind || ':' || coalesce(plugin_variable, 'N'), ',' "
+                 "ORDER BY idx) FROM skyrim.pex_form_ref WHERE content_id = " + content(3)) ==
+          "0:OnInit:Game.GetFormFromFile:literal:2048:2048:fix.esp:literal:N,1:OnInit:Game.GetForm:literal:74565:74565:N:none:N,"
+          "2:OnInit:Game.GetFormFromFile:dynamic:N:N:N:variable:pluginVar,3:OnInit:MyWrapper.Fetch:literal:4660:4660:other.esm:literal:N");
+    CHECK(db.One("SELECT string_agg(idx || ':' || callee || ':' || kind || ':' || coalesce(arg, 'N'), ',' ORDER BY idx) FROM skyrim.pex_lookup "
+                 "WHERE content_id = " + content(3)) ==
+          "0:Quest.GetQuest:editor_id:MyQuest,1:Keyword.GetKeyword:editor_id:N,2:Game.GetModByName:mod_name:Dep.esp");
+    CHECK(db.N("SELECT count(*) FROM skyrim.pex_lookup WHERE lower(arg) = 'myquest'") == 1 && db.N("SELECT count(*) FROM skyrim.pex_form_ref WHERE plugin = 'fix.esp'") == 1);
+    // The member nif inside the BSA got its facts too.
+    const std::string innerNif = db.One("SELECT b.content_id FROM skyrim.bsa_file b JOIN skyrim.path p USING (path_id) WHERE p.path = 'meshes\\inbsa\\inner.nif'");
+    const std::string innerDds = db.One("SELECT b.content_id FROM skyrim.bsa_file b JOIN skyrim.path p USING (path_id) WHERE p.path = 'meshes\\inbsa\\inner.dds'");
+    CHECK(db.N("SELECT count(*) FROM skyrim.asset_nif WHERE content_id = " + innerNif) == 1);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction WHERE NOT is_current") == 0);
+
+    // 1 -> 2: the nif, hkx and pex contents (loose and in the BSA) become stale, nothing else.
+    const std::string keptAt = db.One("SELECT string_agg(x.content_id || '@' || x.at, ',' ORDER BY x.content_id, x.extractor_id) FROM skyrim.extraction x "
+                                      "JOIN skyrim.extractor e USING (extractor_id) WHERE e.name IN ('asset-dds', 'bsa-list')");
+    const std::string listing = db.One("SELECT string_agg(path_id || ':' || coalesce(content_id::text, '-'), ',' ORDER BY path_id) FROM skyrim.bsa_file");
+    CHECK(Schema(db, patterns, 0, 2).exitCode == 0);
+    CHECK(db.One("SELECT string_agg(x.content_id::text, ',' ORDER BY x.content_id) FROM skyrim.extraction x WHERE NOT x.is_current") ==
+          db.One("SELECT string_agg(c::text, ',' ORDER BY c) FROM unnest(ARRAY[" + content(1) + ", " + content(2) + ", " + content(3) + ", " + innerNif +
+                 ", " + content(6) + "]::bigint[]) c"));
+    CHECK(db.One("SELECT kind FROM skyrim.content WHERE content_id = " + content(6)) == "nif");
+    {
+        const Value st = Status(db);
+        CHECK(StaleOf(st, "nif_ref") == 3 && StaleOf(st, "asset_nif") == 3 && StaleOf(st, "hkx_ref") == 1 && StaleOf(st, "pex_lookup") == 1 &&
+              StaleOf(st, "asset_dds") == 0 && StaleOf(st, "bsa_file") == 0);
+    }
+    // A run of another version than the recorded one is refused.
+    corpusassetstest::Out bad;
+    CHECK(run(1, {}, &bad).exitCode == 1);
+    // --kinds nif,hkx,pex: exactly those read again (the BSA opened only for its nif, its listing kept); the dds untouched.
+    corpusassetstest::Out o2;
+    const CorpusAddFilesResult r2 = run(2, {"nif", "hkx", "pex"}, &o2);
+    CHECK(r2.exitCode == 0 && o2.errors.empty() && r2.factsWritten == 5 && r2.bsasListed == 0 && r2.skipped == 1);  // plain.dds skipped
+    CHECK(!o2.lines.empty() && o2.lines.back().find("\"bsa_member_reads\":1,\"bsa_members_read\":1") != std::string::npos);
+    if (!o2.lines.empty()) fprintf(stderr, "%s", getenv("SKQE_TEST_DUMP") ? (o2.lines.back() + "\n").c_str() : "");
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction WHERE NOT is_current") == 0);
+    CHECK(db.One("SELECT string_agg(x.content_id || '@' || x.at, ',' ORDER BY x.content_id, x.extractor_id) FROM skyrim.extraction x JOIN "
+                 "skyrim.extractor e USING (extractor_id) WHERE e.name IN ('asset-dds', 'bsa-list')") == keptAt);
+    CHECK(db.One("SELECT string_agg(path_id || ':' || coalesce(content_id::text, '-'), ',' ORDER BY path_id) FROM skyrim.bsa_file") == listing);
+    CHECK(db.N("SELECT count(*) FROM skyrim.extraction x JOIN skyrim.extractor e USING (extractor_id) WHERE e.version <> 'assets 2'") == 0);
+    CHECK(db.N("SELECT count(*) FROM skyrim.nif_ref WHERE content_id = " + content(1)) == 2 && db.N("SELECT count(*) FROM skyrim.pex_form_ref") == 4);
+    CHECK(db.N("SELECT count(*) FROM skyrim.asset_nif WHERE content_id = " + innerNif) == 1 && innerDds != "<none>");
+    // Again: nothing to read.
+    corpusassetstest::Out o3;
+    const CorpusAddFilesResult r3 = run(2, {"nif", "hkx", "pex"}, &o3);
+    CHECK(r3.exitCode == 0 && r3.bytesRead == 0 && r3.factsWritten == 0);
+    corpusassetstest::Out o4;
+    CHECK(run(2, {}, &o4).alreadyThere == static_cast<int64_t>(files.size()));
+
+    // E. status and declare-current.
+    {
+        const Value st = Status(db);
+        CHECK(st.Find("stale_total") && st.Find("stale_total")->AsInt() == 0);
+        CHECK(st.Find("versions") && st.Find("versions")->Find("asset_extractor")->AsString() == "assets 2");
+        // Another build's versions: refused.
+        const CorpusDeclareResult other = Declare(db, patterns, {"asset_dds"}, false, 0, 3);
+        CHECK(other.exitCode == 1 && other.error.find("the database's current assets version is 'assets 2'") != std::string::npos);
+        CHECK(Declare(db, patterns, {"no_such_table"}).exitCode == 1);
+        CHECK(Declare(db, patterns, {"asset_dds"}).exitCode == 0);
+        // Everything: zero stale anywhere, so every table.
+        const CorpusDeclareResult all = Declare(db, patterns, {}, true);
+        CHECK(all.exitCode == 0 && all.declared == db.N("SELECT count(*) FROM skyrim.table_status"));
+        CHECK(db.N("SELECT count(*) FROM skyrim.table_status WHERE state <> 'current' OR verified_release <> 'testrelease' OR row_count IS NULL") == 0);
+        CHECK(db.One("SELECT row_count FROM skyrim.table_status WHERE table_name = 'nif_ref'") == db.One("SELECT count(*) FROM skyrim.nif_ref"));
+        CHECK(db.One("SELECT component || ' ' || component_version FROM skyrim.table_status WHERE table_name = 'form'") ==
+              "decoder " + std::to_string(kCorpusDecoderVersion));
+        CHECK(db.One("SELECT component || ' ' || component_version FROM skyrim.table_status WHERE table_name = 'string_entry'") == "strings 1");
+        // A version change moves the tables it makes stale from 'current' to 'upgrading', and only those.
+        CHECK(Schema(db, patterns, kCorpusDecoderVersion + 1, 2).exitCode == 0);
+        CHECK(db.One("SELECT state FROM skyrim.table_status WHERE table_name = 'form'") == "upgrading" &&
+              db.One("SELECT state FROM skyrim.table_status WHERE table_name = 't_stat'") == "upgrading" &&
+              db.One("SELECT state FROM skyrim.table_status WHERE table_name = 'asset_nif'") == "current" &&
+              db.One("SELECT state FROM skyrim.table_status WHERE table_name = 'path'") == "current");
+        const CorpusDeclareResult refused = Declare(db, patterns, {"form", "path"}, false, kCorpusDecoderVersion + 1, 2);
+        CHECK(refused.exitCode == 1 && refused.error.find("form: 1 stale feeders") != std::string::npos);
+        CHECK(db.One("SELECT state FROM skyrim.table_status WHERE table_name = 'form'") == "upgrading");  // nothing changed
+        // status says what is stale; the text names the plugin count.
+        const CorpusStatusResult txt = CorpusPgStatus(db.conninfo);
+        CHECK(txt.exitCode == 0 && txt.text.find("plugins not current: 1 of 1") != std::string::npos && txt.staleTotal == 1);
+        CHECK(Schema(db, patterns, 0, 2).exitCode == 0);  // back: the plugin is at this version again
+        CHECK(Declare(db, patterns, {"form"}).exitCode == 0 && db.One("SELECT state FROM skyrim.table_status WHERE table_name = 'form'") == "current");
+    }
+
+    tfs::remove_all(dir, ec);
+    CHECK(CorpusPgQuery(server, "DROP DATABASE " + dbName + " WITH (FORCE)", nullptr, &err));
+}
+
+}  // namespace corpusv2test

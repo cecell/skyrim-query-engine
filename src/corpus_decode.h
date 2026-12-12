@@ -23,7 +23,8 @@ namespace skqe {
 // files and data files: a decoder fix, a new or changed table or column, a changed problem code or text rule. Every
 // plugin is then decoded again by the next corpus add of its file. Changes that leave the rows as they were (speed,
 // messages, refactoring) must not bump it.
-constexpr int kCorpusDecoderVersion = 2;  // 2: the per-type tables (skyrim.t_<type>...), subrecord overflow / raw
+constexpr int kCorpusDecoderVersion = 3;  // 2: the per-type tables (skyrim.t_<type>...), subrecord overflow / raw
+                                          // 3: stat_mnam and vmad_scripts (one plain name per row, CorpusDecodeSink::AssetName)
 
 // The same for corpus add's reading of string files (skyrim.string_entry: extractor 'skqe-strings', version
 // "strings <N>"). Bump it when the rows of the same string file would change.
@@ -78,6 +79,20 @@ public:
     virtual void InflateFailed(uint32_t index) = 0;
     // A string of the plugin's string tables in CorpusDecodeInput::language (kind 0 strings, 1 dl, 2 il).
     virtual void String(int kind, uint32_t id, const std::string& text) = 0;
+    // A file name one of the two asset fields the per-type tables hold only as JSON names (build-db schema 20's
+    // FillAssetNameTables, from the same CellAssetNames): `mnam` true = STAT.MNAM (idx = the LOD level), false = a VMAD
+    // script name (source = the per-type column it is in, 't_acti.vmad_scripts' / 't_qust.vmad_fragments'; idx = its
+    // position there). raw = as the plugin stores it, path = its normalized Data path (scripts\<name>.pex for a script;
+    // what the plugin says, lower case, when it does not normalize). The default ignores them.
+    virtual void AssetName(uint32_t index, bool mnam, const std::string& source, int64_t idx, const std::string& raw,
+                           const std::string& path) {
+        (void)index;
+        (void)mnam;
+        (void)source;
+        (void)idx;
+        (void)raw;
+        (void)path;
+    }
     // Phase 2 hook (the per-type tables): one row of schema.tables()[table] (cells as build-db binds them: the record's
     // forms.id, FormRowId(0, index), first; child tables then the row's n), table -1 = a subrecord_overflow row
     // (form_key, plugin_no, type, sig, JSON) or -2 = a subrecord_raw row (form_key, plugin_no, type, sig, idx, bytes, reason).

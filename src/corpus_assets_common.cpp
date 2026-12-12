@@ -69,9 +69,34 @@ uint32_t Le32(const uint8_t* d) { return d[0] | d[1] << 8 | d[2] << 16 | static_
 }  // namespace
 
 std::string CorpusAssetExtractorVersion(int version) {
+    return "assets " + std::to_string(version > 0 ? version : kAssetDecoderVersion);
+}
+
+std::string CorpusAssetReadersNote() {
     const std::string bam = SKQE_BAM_COMMIT, bsa = SKQE_BSA_READER_COMMIT;
-    return "assets " + std::to_string(version > 0 ? version : kAssetDecoderVersion) + "; readers " + bam.substr(0, 12) + ", " +
-           bsa.substr(0, 12);
+    return "readers " + bam.substr(0, 12) + ", " + bsa.substr(0, 12);
+}
+
+int CorpusAssetVersionNumber(const std::string& version) {
+    if (version.rfind("assets ", 0) != 0) return 0;
+    int n = 0;
+    for (size_t i = 7; i < version.size() && version[i] >= '0' && version[i] <= '9' && n < 100000; ++i) n = n * 10 + (version[i] - '0');
+    return n;
+}
+
+const std::vector<CorpusAssetExtractor>& CorpusAssetExtractors() {
+    static const std::vector<CorpusAssetExtractor> kAll = {
+        {"asset-dds", {"dds"}, "{dds}", "{asset_dds}", 1},
+        {"asset-nif", {"nif"}, "{nif}", "{asset_nif,asset_nif_texture,nif_ref,path}", 2},
+        {"asset-hkx", {"hkx"}, "{hkx}", "{asset_hkx,asset_hkx_name,hkx_ref}", 2},
+        {"asset-audio", {"fuz", "wav", "xwm"}, "{fuz,wav,xwm}", "{asset_audio}", 1},
+        {"asset-lip", {"lip"}, "{lip}", "{asset_lip}", 1},
+        {"asset-tri", {"tri"}, "{tri}", "{asset_tri,asset_tri_morph}", 1},
+        {"asset-tga", {"tga"}, "{tga}", "{asset_tga}", 1},
+        {"asset-pex", {"pex"}, "{pex}", "{asset_pex,pex_form_ref,pex_lookup}", 2},
+        {"bsa-list", {"bsa", "ba2"}, "{bsa,ba2}", "{bsa,bsa_file,content,path}", 1},
+    };
+    return kAll;
 }
 
 bool CorpusDataPath(const std::string& relPath, const std::string& fileName, std::string* dataPath, std::string* option) {

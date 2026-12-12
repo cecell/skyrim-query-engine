@@ -100,7 +100,7 @@ inline void Run(const std::wstring& patterns) {
         CHECK(b.exitCode == 0 && b.message.find("up to date") != std::string::npos);
         int version = 0;
         const std::string text = CorpusPgSchemaText(&version);
-        CHECK(version == 7 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "7");
+        CHECK(version == 8 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "8");
         // The per-type tables come from the catalog (component rec), registered in the data dictionary.
         CHECK(a.message.find("per-type tables: ") != std::string::npos && b.message.find("per-type tables up to date") != std::string::npos);
         CHECK(db.One("SELECT note FROM skyrim.schema_version WHERE component = 'rec'").rfind("layout 1; catalog ", 0) == 0);
@@ -125,15 +125,16 @@ inline void Run(const std::wstring& patterns) {
                                          "WHERE component = 'core'",
                             nullptr, &err));
         const CorpusPgSchemaResult up = CorpusPgSchema(db.conninfo, patterns);
-        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 7") == 0);
+        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 8") == 0);
         CHECK(up.message.find("stop the workers") != std::string::npos || up.message.find("Stop the workers") != std::string::npos);
-        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "7");
+        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "8");
         CHECK(db.One(shape) == fresh);  // the upgrade steps end where schema.sql does
         CHECK(db.One("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'skyrim' AND table_name = 'file_content' "
                      "AND column_name = 'crc'") == "1");
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 9 WHERE component = 'core'", nullptr, &err));
+        const CorpusPgSchemaResult newer = CorpusPgSchema(db.conninfo, patterns);
+        CHECK(newer.exitCode != 0 && newer.error.find("newer than this skqe's 8") != std::string::npos);
         CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 8 WHERE component = 'core'", nullptr, &err));
-        CHECK(CorpusPgSchema(db.conninfo, patterns).exitCode != 0);
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 7 WHERE component = 'core'", nullptr, &err));
         // Stopped half way (REVIEW-3): a partitioned table left with 1 of its 16 partitions is completed by the next run,
         // whether the per-type tables are recorded as up to date or not.
         const auto parts = [&](const char* t) {
@@ -235,6 +236,14 @@ inline void Run(const std::wstring& patterns) {
         }
         return CorpusAdd(o);
     };
+    // Records a plugin decoder version as the database's current one (pg-schema with the test hook; 0 = this build's).
+    auto reg = [&](int decoder) {
+        CorpusPgSchemaOptions so;
+        so.decoderVersionForTest = decoder;
+        const CorpusPgSchemaResult r = CorpusPgSchema(db.conninfo, patterns, so);
+        CHECK(r.exitCode == 0);
+        if (r.exitCode) fprintf(stderr, "pg-schema: %s\n", r.error.c_str());
+    };
     // Per-type rows whose plugin is gone, over every t_ table.
     auto orphans = [&]() -> int64_t {
         const std::string sql = db.One("SELECT string_agg(format('SELECT count(*) AS n FROM skyrim.%I t WHERE NOT EXISTS (SELECT 1 FROM "
@@ -283,6 +292,7 @@ inline void Run(const std::wstring& patterns) {
     CHECK(db.One("SELECT count(*) FROM skyrim.text WHERE tsv @@ to_tsquery('english', 'dagger')") == "1");
     CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + pid1).rfind("decoder " + std::to_string(kCorpusDecoderVersion) + "; catalog ", 0) == 0);
     CHECK(db.N("SELECT count(*) FROM skyrim.plugin_problem") == 0 && db.N("SELECT count(*) FROM skyrim.extraction") == 0);
+    CHECK(db.One("SELECT is_current FROM skyrim.plugin WHERE plugin_id = " + pid1) == "t");  // written current, in the same transaction
     // The per-type tables: two WEAP, one KYWD, the keyword list's key, the header and its master.
     CHECK(db.N("SELECT count(*) FROM skyrim.t_weap WHERE plugin_id = " + pid1) == 2 && db.N("SELECT count(*) FROM skyrim.t_kywd WHERE plugin_id = " + pid1) == 1);
     CHECK(db.One("SELECT n.name || ':' || to_hex(k.kwda & 16777215) || ':' || k.idx || ':' || k.copy_no FROM skyrim.t_weap_kwda k "
@@ -507,13 +517,19 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 C
         const fs::path f = loose / "Small.esp";
         const std::string before = Snapshot(db);
         CHECK(!addV(f, 0).decoded && Snapshot(db) == before);
+        // Another decoder than the database's current one: refused until pg-schema records it.
+        const CorpusAddResult early = addV(f, kCorpusDecoderVersion + 1);
+        CHECK(early.exitCode == 1 && early.error.find("the database's current plugin decoder is " + v1) != std::string::npos);
+        reg(kCorpusDecoderVersion + 1);
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE is_current") == 0);  // every plugin is stale now
         const CorpusAddResult bumped = addV(f, kCorpusDecoderVersion + 1);
         CHECK(bumped.exitCode == 0 && bumped.decoded && bumped.contentId == s1.contentId && bumped.pluginId != s1.pluginId);
         CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE plugin_id = " + std::to_string(s1.pluginId)) == 0);
         CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(s1.pluginId)) == 0);
         CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(bumped.pluginId)) == 3);
         const std::string v2 = "decoder " + std::to_string(kCorpusDecoderVersion + 1) + v1.substr(v1.find(";"));
-        CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + std::to_string(bumped.pluginId)) == v2);
+        CHECK(db.One("SELECT decoder_version || ' ' || is_current FROM skyrim.plugin WHERE plugin_id = " + std::to_string(bumped.pluginId)) ==
+              v2 + " true");
         // Only that (content, name): the other name of the same bytes keeps its rows and its version.
         CHECK(db.One("SELECT p.decoder_version FROM skyrim.plugin p JOIN skyrim.plugin_name n USING (name_id) WHERE n.name = 'Renamed.esp'") == v1);
         CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE content_id = " + std::to_string(s1.contentId)) == 2);
@@ -528,6 +544,10 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 C
         // A plugin written by a build that did not record its tables (rec_tables NULL, decoder past 1): every t_ table.
         CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.plugin SET rec_tables = NULL WHERE plugin_id = " + std::to_string(bumped.pluginId),
                             nullptr, &err));
+        reg(0);
+        // Back at the first version: the plugins still at it are current again, the one decoded by the other is not.
+        CHECK(db.N("SELECT count(*) FROM skyrim.plugin WHERE NOT is_current") == 1 &&
+              db.N("SELECT count(*) FROM skyrim.plugin WHERE NOT is_current AND plugin_id = " + std::to_string(bumped.pluginId)) == 1);
         const CorpusAddResult back = addV(f, 0);
         CHECK(back.exitCode == 0 && back.decoded);
         CHECK(db.One("SELECT decoder_version FROM skyrim.plugin WHERE plugin_id = " + std::to_string(back.pluginId)) == v1);
@@ -722,12 +742,14 @@ INSERT INTO public.arch_out (fk_arch, rel_path, filename, size) SELECT id, '00 C
         o.patterns = patterns;
         o.skqeBuild = "test";
         o.decoderVersionForTest = 9;
+        reg(9);
         const CorpusAddResult re = CorpusAdd(o);
         CHECK(re.exitCode == 0 && re.decoded);
         CHECK(db.One("SELECT count(*) || '/' || count(DISTINCT (text_id, form_key, field_id, idx, strings_content_id)) FROM skyrim.text_use "
                      "WHERE plugin_id = " + std::to_string(re.pluginId)) == "3/3");
         CHECK(db.N("SELECT count(*) FROM skyrim.plugin_strings WHERE plugin_id = " + std::to_string(re.pluginId)) == 4);
         o.decoderVersionForTest = 0;
+        reg(0);
         CHECK(CorpusAdd(o).decoded);  // back to the current version
     }
 

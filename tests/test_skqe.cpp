@@ -2204,6 +2204,7 @@ void TestSchema(const PatternCatalog& cat) {
 #include "test_snapshots.inc"
 #include "test_asset_loaded.inc"
 #include "test_asset_extra.inc"
+#include "test_corpus_v2_pg.inc"  // (after the asset fixtures and the other corpus tests)
 
 int TestsMain(int argc, wchar_t** argv) {
     if (argc > 2 && std::wstring(argv[1]) == L"--seeds") return WriteSeeds(argv[2]);
@@ -2282,6 +2283,11 @@ int TestsMain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "corpusv2") {  // schema core 8 (PostgreSQL)
+        corpusv2test::Run(patterns);
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "invalidrefs") {
         invalidrefs::Run(patterns);
         g_passed += synctest::passed;
@@ -2356,6 +2362,8 @@ int TestsMain(int argc, wchar_t** argv) {
     corpuspgtest::Run(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "corpusassetstest::Run");
     corpusassetstest::Run();
+    if (trace) fprintf(stderr, "test: %s\n", "corpusv2test::Run");
+    corpusv2test::Run(patterns);
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");

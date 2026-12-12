@@ -15,13 +15,35 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace skqe {
 
-// The asset readers' version: bump it whenever the rows written for the same bytes change (a reader pin, the kind
-// rules, the column mapping, the Data path rules). skyrim.extractor.version of every asset extractor is
-// "assets <N>; readers <beth-asset-metadata commit>, <bsa-reader commit>" (12 hex digits each).
-constexpr int kAssetDecoderVersion = 1;
+// The asset extractor's version, our own number: skyrim.extractor.version of every asset extractor is "assets <N>"
+// (skyrim.data_version 'assets'). BUMP IT IN THE SAME COMMIT as any change to the rows written for the same bytes: a
+// reader's output (a beth-asset-metadata / bsa-reader pin that changes what is read, skqe's own readers), the kind rules,
+// the column mapping, the Data path rules. tests/test_asset_extra.inc pins the readers' output (RunCorpusFacts): when it
+// fails, the output changed, so N goes up and, in kAssetExtractors (corpus_assets_common.cpp), the `since` of every
+// extractor whose rows changed becomes N. Library commits that leave the output as it was do not bump it; they are
+// stored for information only (extractor.note, data_version.note, run.stats "readers").
+//   1: "assets 1; readers <commits>" (the library commits were part of the version; 2026-12-09)
+//   2: nif_ref, hkx_ref, pex_form_ref, pex_lookup and the sky shader / NiSourceTexture rows of asset_nif_texture
+//      (build-assets schema 7's readings); the version no longer names the library commits
+constexpr int kAssetDecoderVersion = 2;
+
+// One asset extractor: its name, the content kinds it reads, the tables it fills, and `since`: the assets version its rows
+// last changed at. When skyrim.data_version 'assets' moves from M to N (M < N), pg-schema keeps (re-points to version N,
+// is_current) every extraction of an extractor whose since <= M: its rows are what version N would write.
+struct CorpusAssetExtractor {
+    const char* name;
+    std::vector<const char*> kinds;
+    const char* appliesTo;
+    const char* writes;
+    int since;
+};
+const std::vector<CorpusAssetExtractor>& CorpusAssetExtractors();
+// The extractor version number in "assets N; ..." / "assets N" (0 when it is not one).
+int CorpusAssetVersionNumber(const std::string& version);
 
 struct CorpusAddFilesOptions {
     std::string conninfo;                      // as CorpusPgConninfo resolved it
@@ -53,8 +75,10 @@ struct CorpusAddFilesResult {
 
 CorpusAddFilesResult CorpusAddFiles(const CorpusAddFilesOptions& opt);
 
-// The extractor version string of the asset readers ("assets N; readers <12 hex>, <12 hex>").
+// The extractor version string of the asset readers: "assets N" (`version` > 0 replaces kAssetDecoderVersion: tests).
 std::string CorpusAssetExtractorVersion(int version = 0);
+// The library commits of the readers, for information: "readers <beth-asset-metadata 12 hex>, <bsa-reader 12 hex>".
+std::string CorpusAssetReadersNote();
 
 // Where a file of a mod archive goes in the game's Data folder: `relPath` (arch_out.rel_path, '/' or '\' separated,
 // may be empty) and `fileName`. The data root is the topmost folder of the path that directly holds a game folder

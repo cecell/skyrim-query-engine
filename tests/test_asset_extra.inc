@@ -25,10 +25,10 @@ inline std::string Row(const skqe::assets::FactRow& r) {
     return s;
 }
 
-inline std::vector<std::string> Facts(const char* ext, const std::string& bytes, std::string* error, bool textures = true) {
+inline std::vector<std::string> Facts(const char* ext, const std::string& bytes, std::string* error, bool textures = true, bool full = false) {
     std::vector<skqe::assets::FactRow> rows;
     bool more = false;
-    *error = skqe::assets::ReadFileFacts(ext, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), true, textures, &rows, &more);
+    *error = skqe::assets::ReadFileFacts(ext, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), true, textures, &rows, &more, full);
     std::vector<std::string> out;
     for (const auto& r : rows) out.push_back(Row(r));
     if (getenv("SKQE_TEST_DUMP")) {
@@ -82,6 +82,66 @@ inline void RunFacts() {
     {
         const auto btr = Facts("btr", corpusassetstest::TexturedNif(), &err);
         CHECK(btr.empty());
+    }
+}
+
+// What `skqe corpus add-files` stores (ReadFileFacts `full`: build-assets schema 7's rows), pinned. This is the asset extractor
+// version's contract: WHEN ANY OF THESE CHANGES (a beth-asset-metadata / bsa-reader pin, skqe's own readers, the row mapping), THE
+// STORED OUTPUT CHANGED: bump kAssetDecoderVersion (src/corpus_assets_pg.h) in the same commit and set the `since` of the extractors
+// whose rows changed (CorpusAssetExtractors), then update the pins here. Library commits that keep these rows need no bump.
+inline void RunCorpusFacts() {
+    std::string err;
+    CHECK(skqe::kAssetDecoderVersion == 2);
+    // nif: the texture set, the sky shader and the NiSourceTexture that reads a file (cells: id, idx, block, slot, path, path_id, raw,
+    // name); nif_refs: the behaviour graph and BODYTRI's .tri, not the node name (id, idx, block, field, kind, raw, path, name, path_id)
+    CHECK(Facts("nif", assetrefs::NamedFilesNif(), &err, true, true) ==
+          (std::vector<std::string>{"nif|0|20.2.0.7|12|100|8|0|0|0|both|0|0",
+                                    "nif_textures|0|0|BSShaderTextureSet|0|textures\\ref\\armor_d.dds|NULL|Ref\\Armor_D.DDS|armor_d.dds",
+                                    "nif_textures|0|1|BSSkyShaderProperty|0|textures\\sky\\stars.dds|NULL|textures\\sky\\stars.dds|stars.dds",
+                                    "nif_textures|0|2|NiSourceTexture|0|textures\\sky\\clouds.dds|NULL|Textures/Sky/Clouds.DDS|clouds.dds",
+                                    "nif_refs|0|0|BSBehaviorGraphExtraData|BehaviorData|animation|Behaviors\\Door.hkx|meshes\\behaviors\\door.hkx|door.hkx|NULL",
+                                    "nif_refs|0|1|NiStringExtraData|BODYTRI|other|actors\\ref\\body.tri|meshes\\actors\\ref\\body.tri|body.tri|NULL"}) &&
+          err.empty());
+    // hkx: the packfile row, the class names, and the names that link Havok files as stored (id, idx, kind, raw, path, name, path_id,
+    // project_file_id)
+    {
+        assetrefs::HkxPack project;
+        project.objects = {{0, "hkbProjectData"}, {64, "hkbProjectStringData"}};
+        project.strings(64 + 48, 400, 440, {"Characters\\XCharacter.hkx"});
+        CHECK(Facts("hkx", project.Build(), &err, true, true) ==
+              (std::vector<std::string>{"hkx|0|hk_2010.2.0-r1|8|se|1|project|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL",
+                                        "hkx_names|0|0|class|hkbProjectData|NULL|NULL|NULL", "hkx_names|0|1|class|hkbProjectStringData|NULL|NULL|NULL",
+                                        "hkx_refs|0|0|character|Characters\\XCharacter.hkx|NULL|xcharacter.hkx|NULL|NULL"}) &&
+              err.empty());
+    }
+    // pex: the header row with parent_path, the fetches by number (pex_form_refs) and by EditorID / mod name (pex_lookups)
+    CHECK(Facts("pex", assetrefs::FetchingScript("FixScript", "Quest"), &err, true, true) ==
+          (std::vector<std::string>{
+              "pex|0|FixScript|Quest|scripts\\quest.pex",
+              "pex_form_refs|0|0|FixScript||OnInit|0|Game.GetFormFromFile|literal|2048|2048|fix.esp|literal|NULL|NULL",
+              "pex_form_refs|0|1|FixScript||OnInit|1|Game.GetForm|literal|74565|74565|NULL|none|NULL|NULL",
+              "pex_form_refs|0|2|FixScript||OnInit|3|Game.GetFormFromFile|dynamic|NULL|NULL|NULL|variable|::temp1|pluginVar",
+              "pex_form_refs|0|3|FixScript||OnInit|7|MyWrapper.Fetch|literal|4660|4660|other.esm|literal|NULL|NULL",
+              "pex_lookups|0|0|FixScript||OnInit|4|Quest.GetQuest|editor_id|MyQuest",
+              "pex_lookups|0|1|FixScript||OnInit|5|Keyword.GetKeyword|editor_id|NULL",
+              "pex_lookups|0|2|FixScript||OnInit|6|Game.GetModByName|mod_name|Dep.esp"}) &&
+          err.empty());
+    // The other kinds: the same rows as schema 6's (their extractors keep `since` 1).
+    for (const auto& [ext, bytes] : std::vector<std::pair<const char*, std::string>>{{"dds", Dds(4, 4)}, {"tga", corpusassetstest::Tga()},
+                                                                                     {"lip", corpusassetstest::Str(corpusassetstest::Lip())},
+                                                                                     {"tri", corpusassetstest::Str(FaceGenTri())},
+                                                                                     {"wav", corpusassetstest::Str(corpusassetstest::Riff("WAVE", 1, 1, 44100, 88200, 16, 88200))}}) {
+        std::string e1, e2;
+        CHECK(Facts(ext, bytes, &e1, true, true) == Facts(ext, bytes, &e2, true, false) && e1 == e2 && !Facts(ext, bytes, &e1).empty());
+    }
+    if (getenv("SKQE_TEST_DUMP")) {
+        std::string e;
+        Facts("nif", assetrefs::NamedFilesNif(), &e, true, true);
+        assetrefs::HkxPack project;
+        project.objects = {{0, "hkbProjectData"}, {64, "hkbProjectStringData"}};
+        project.strings(64 + 48, 400, 440, {"Characters\\XCharacter.hkx"});
+        Facts("hkx", project.Build(), &e, true, true);
+        Facts("pex", assetrefs::FetchingScript("FixScript", "Quest"), &e, true, true);
     }
 }
 
@@ -304,6 +364,7 @@ inline void RunSync() {
 
 inline void Run() {
     RunFacts();
+    RunCorpusFacts();
     RunPexCalls();
     RunDbq();
     RunSync();

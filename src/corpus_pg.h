@@ -54,9 +54,53 @@ struct CorpusPgSchemaResult {
     std::string message;  // what it did
 };
 
-// Creates schema skyrim from the built-in schema.sql, or checks / upgrades an existing one.
+struct CorpusPgSchemaOptions {
+    int decoderVersionForTest = 0;  // TEST ONLY: > 0 records this plugin decoder version instead of kCorpusDecoderVersion
+    int assetVersionForTest = 0;    // TEST ONLY: > 0 records this asset extractor version instead of kAssetDecoderVersion
+};
+
+// Creates schema skyrim from the built-in schema.sql, or checks / upgrades an existing one (refusing a newer one).
 // Then the per-type tables of the catalog (`patterns`, else the data files): created or completed (component 'rec').
-CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstring& patterns = std::wstring());
+// Then the data versions this build writes (skyrim.data_version: the plugin decoder, the asset extractor, the string
+// file reader): when one changed, every row of another version is marked is_current = false (and the rows still at
+// the recorded version true), extractions of asset extractors whose rows the new version keeps (`since`) are carried
+// over, and the table_status lines of tables that now have stale feeders go from 'current' to 'upgrading'. Last, a
+// table_status line ('unknown') for every table that has none. Every step is safe to stop and run again.
+CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstring& patterns = std::wstring(),
+                                    const CorpusPgSchemaOptions& options = CorpusPgSchemaOptions());
+
+// skqe corpus status: read only. The versions (skyrim.db_version) and, per table of schema skyrim, its table_status
+// line and how many of the units that feed it are not current (plugins with is_current false for the plugin tables,
+// extraction rows with is_current false of the extractors that write an asset table).
+struct CorpusStatusResult {
+    int exitCode = 0;
+    std::string error;
+    std::string text;   // for a terminal
+    std::string json;   // one JSON object
+    int64_t staleTotal = 0;  // stale feeders over every table (plugins + extraction rows, each counted once)
+};
+CorpusStatusResult CorpusPgStatus(const std::string& conninfo);
+
+// skqe corpus declare-current: SCHEMA_UPGRADE.md step 11. For the tables given (all of schema skyrim when none):
+// refuses (exit 1, nothing changed) unless this build's data versions are the database's and every table's feeders
+// have zero stale units; else, in one transaction, sets each table_status line to the component's current version,
+// verified_release, verified_at = now(), row_count (exact with exactCounts, else the planner's estimate) and
+// state 'current'.
+struct CorpusDeclareOptions {
+    std::string conninfo;
+    std::string release;              // the skqe commit that verified them (required)
+    std::vector<std::string> tables;  // empty = every table
+    bool exactCounts = false;         // count(*) every table (slow on the big ones) instead of pg_class.reltuples
+    std::wstring patterns;            // the catalog (the decoder version's hash); empty = data files
+    int decoderVersionForTest = 0, assetVersionForTest = 0;
+};
+struct CorpusDeclareResult {
+    int exitCode = 0;
+    std::string error;    // why it refused
+    std::string message;  // what it did
+    int64_t declared = 0;
+};
+CorpusDeclareResult CorpusPgDeclareCurrent(const CorpusDeclareOptions& opt);
 
 // Runs SQL on a connection of its own (for tests and tools): every row of the last statement's result as text
 // (NULL as "\N") in *rows when given. Several statements are allowed when no rows are wanted.

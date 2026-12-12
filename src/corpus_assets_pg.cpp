@@ -13,6 +13,11 @@
 //     one transaction writes the facts of the contents whose extraction is missing (COPY into temporary tables,
 //     INSERT ... ON CONFLICT DO NOTHING, so a parallel run writing the same content is harmless), file_content
 //     (upsert: an unchanged row is not touched), the BSAs and their files, and the extraction rows.
+// "Current" (SCHEMA_UPGRADE.md): an extraction row of this extractor version (skyrim.data_version 'assets', "assets N") with
+// is_current; the run refuses to start when the database's recorded version is not this build's. A BSA whose listing is current
+// but some of whose files' facts are not (a new asset version that changed those kinds) is opened again for exactly those files
+// (FileTask::memberPaths, BsaOut::membersOnly): their facts are written, its listing is kept. --kinds limits both the loose files
+// and the BSA files read again.
 // A file that cannot be read (open, read, a BSA that cannot be mapped) gives an error line and nothing is stored for it,
 // so a rerun tries it again. Only the bytes' own damage is stored (extraction.status 'unreadable' / 'partial', bsa.status
 // 'corrupt' / 'partial').
@@ -74,24 +79,7 @@ constexpr size_t kCacheMax = 500000;
 constexpr int64_t kLockBuckets = 256;               // advisory lock keys a write transaction may take
 constexpr int32_t kLockClass = 0x736B7165;          // skqe's advisory lock class ("skqe"), as corpus add's                // sha / path cache entries (cleared when full)
 
-// The asset extractors: name, the kinds they read, the tables they fill.
-struct ExtractorDef {
-    const char* name;
-    std::vector<const char*> kinds;
-    const char* appliesTo;
-    const char* writes;
-};
-const ExtractorDef kExtractors[] = {
-    {"asset-dds", {"dds"}, "{dds}", "{asset_dds}"},
-    {"asset-nif", {"nif"}, "{nif}", "{asset_nif,asset_nif_texture,path}"},
-    {"asset-hkx", {"hkx"}, "{hkx}", "{asset_hkx,asset_hkx_name}"},
-    {"asset-audio", {"fuz", "wav", "xwm"}, "{fuz,wav,xwm}", "{asset_audio}"},
-    {"asset-lip", {"lip"}, "{lip}", "{asset_lip}"},
-    {"asset-tri", {"tri"}, "{tri}", "{asset_tri,asset_tri_morph}"},
-    {"asset-tga", {"tga"}, "{tga}", "{asset_tga}"},
-    {"asset-pex", {"pex"}, "{pex}", "{asset_pex}"},
-    {"bsa-list", {"bsa", "ba2"}, "{bsa,ba2}", "{bsa,bsa_file,content,path}"},
-};
+// The asset extractors (name, kinds, tables): CorpusAssetExtractors() (src/corpus_assets_common.cpp).
 
 // The kinds counted per file in the progress lines.
 const char* const kKinds[] = {"dds", "nif", "hkx", "bsa", "ba2", "fuz", "wav", "xwm", "lip", "pex", "psc", "tri", "tga", "strings", "plugin", "other"};
@@ -263,7 +251,12 @@ struct Member {
 
 struct BsaOut {
     int64_t archOutId = 0;
-    Content content;  // the archive's own
+    Content content;  // the archive's own (not hashed for a members-only read: then only contentId)
+    // A members-only read: the archive is listed at the current version already; only the files of it whose facts are not
+    // current (memberPaths) are read again, and only their facts are written (no bsa / bsa_file / listing rows).
+    bool membersOnly = false;
+    int64_t contentId = 0;
+    std::string claimKey;  // bsaClaimed_'s key
     std::string status = "ok", message;
     bool hasHeader = false;
     uint32_t version = 0, archiveFlags = 0, fileFlags = 0, fileCount = 0;
@@ -287,21 +280,21 @@ struct WriteItem {
 };
 
 // Facts of one content, from its first `n` bytes (`size` in all) as build-assets reads a loose file, or (member) the
-// whole unpacked file as it reads a file in a BSA.
+// whole unpacked file as it reads a file in a BSA: build-assets schema 7's rows (ReadFileFacts `full`), extractor "assets 2".
 Facts ReadFacts(const std::string& kind, const uint8_t* d, size_t n, int64_t size, bool member) {
     Facts f;
     bool more = false;
     std::string err;
     if (member) {
-        err = assets::ReadFileFacts(kind, d, n, true, true, &f.rows, &more);
+        err = assets::ReadFileFacts(kind, d, n, true, true, &f.rows, &more, true);
     } else {
         const size_t probe = std::min<size_t>(assets::FactProbeBytes(kind), static_cast<size_t>(size));
         const size_t n1 = std::min(probe, n);
-        err = assets::ReadFileFacts(kind, d, n1, static_cast<int64_t>(n1) >= size, true, &f.rows, &more);
+        err = assets::ReadFileFacts(kind, d, n1, static_cast<int64_t>(n1) >= size, true, &f.rows, &more, true);
         if (more) {
             const size_t n2 = std::min({assets::FactMaxBytes(kind), static_cast<size_t>(size), n});
             f.rows.clear();
-            err = assets::ReadFileFacts(kind, d, n2, true, static_cast<int64_t>(n2) >= size, &f.rows, &more);
+            err = assets::ReadFileFacts(kind, d, n2, true, static_cast<int64_t>(n2) >= size, &f.rows, &more, true);
         }
     }
     f.message = err;
@@ -341,6 +334,9 @@ struct FileTask {
     int64_t archOutId = 0;
     std::string path;      // to read
     std::string fileName;  // arch_out.filename
+    // A BSA listed at the current version whose files' facts are not all current: read only those (BsaOut::membersOnly).
+    int64_t bsaContentId = 0;
+    std::shared_ptr<const std::unordered_set<std::string>> memberPaths;
     bool gameData = false;
     std::string dataPath, option;
     int64_t aoSize = -1;
@@ -351,6 +347,7 @@ struct FileTask {
 struct BsaJob {
     std::unique_ptr<BsaOut> out;
     std::unique_ptr<bsa::Reader> reader;
+    std::shared_ptr<const std::unordered_set<std::string>> only;  // members-only: the files to read (paths as stored)
     std::atomic<int> chunksLeft{0};
     std::atomic<bool> transient{false};
     std::mutex m;
@@ -489,10 +486,13 @@ private:
     // planning (caller's thread)
     void Plan();
     bool PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::string* error);
+    std::string SharePath(const std::string& given) const;
     // readers
     void Reader();
     void ProcessFile(const FileTask& t, std::vector<uint8_t>* buf, std::vector<uint8_t>* keep);
     void StartBsa(const FileTask& t, const Content& c);
+    void StartBsaMembers(const FileTask& t);
+    void OpenBsa(const FileTask& t, std::unique_ptr<BsaOut> out, std::shared_ptr<const std::unordered_set<std::string>> only);
     void ProcessChunk(const std::shared_ptr<BsaJob>& job, uint32_t from, uint32_t to, std::vector<uint8_t>* buf);
     void FinishBsa(const std::shared_ptr<BsaJob>& job);
     bool BsaListed(const std::string& sha, bool* listed, std::string* error);
@@ -515,6 +515,7 @@ private:
     std::map<std::string, int16_t> extractorOfKind_;  // kind -> extractor_id (asset kinds and bsa / ba2)
     std::vector<int64_t> extractorIds_;
     std::string kindArray_, extArray_;  // for the planning query
+    std::string memberKinds_;           // the kinds whose facts a BSA's files are read again for (--kinds, else every reader's)
     std::string extractorNames_;         // every asset extractor's name, as a text[]
     Conn plan_, write_, lookup_;
     std::mutex lookupM_;
@@ -530,7 +531,7 @@ private:
     // counts
     std::atomic<int64_t> lines_{0}, done_{0}, already_{0}, skipPlugin_{0}, skipMac_{0}, skipKind_{0}, errors_{0};
     std::atomic<int64_t> hashed_{0}, bytes_{0}, newContents_{0}, facts_{0}, damaged_{0}, crcMismatch_{0};
-    std::atomic<int64_t> bsasListed_{0}, bsaFiles_{0}, fcWritten_{0}, relinked_{0};
+    std::atomic<int64_t> bsasListed_{0}, bsaFiles_{0}, fcWritten_{0}, relinked_{0}, bsaMembersRead_{0}, bsaMemberJobs_{0};
     // At most kBigReaders readers unpack a file of a BSA larger than kBigMember at a time, so the memory a run holds
     // does not grow with the threads.
     std::mutex bigM_;
@@ -591,6 +592,8 @@ std::string Run::Counts(bool final) {
     v.Set("bsa_files", Value::Int(bsaFiles_));
     v.Set("file_content_written", Value::Int(fcWritten_));
     v.Set("relinked", Value::Int(relinked_));
+    v.Set("bsa_member_reads", Value::Int(bsaMemberJobs_));
+    v.Set("bsa_members_read", Value::Int(bsaMembersRead_));
     v.Set("bytes_read", Value::Int(bytes_));
     v.Set("crc_mismatch", Value::Int(crcMismatch_));
     Value k = Value::Map();
@@ -605,6 +608,7 @@ std::string Run::Counts(bool final) {
         v.Set("peak_private_mb", Value::Float(std::round(peakPrivate_)));
         v.Set("run_id", runId_ ? Value::Int(runId_) : Value());
         v.Set("extractor_version", Value::Str(version_));
+        v.Set("readers", Value::Str(CorpusAssetReadersNote()));
         if (fatal_) v.Set("error", Value::Str(fatalWhy_));
     }
     std::string s;
@@ -639,18 +643,25 @@ bool Run::Setup(std::string* error) {
                  std::to_string(want) + " (skqe corpus pg-schema upgrades it)";
         return false;
     }
+    // What the database calls current (pg-schema records it): this build writes only at that version.
+    if (!plan_.Query("SELECT version FROM skyrim.data_version WHERE component = 'assets'", {}, &r, error)) return false;
+    if (r.Rows() == 0 || r.Text(0, 0) != version_) {
+        *error = "the database's current asset extractor is " + (r.Rows() ? r.Text(0, 0) : std::string("not recorded")) +
+                 ", this skqe writes " + version_ + " (skqe corpus pg-schema with this build records it)";
+        return false;
+    }
     // The extractors of this version (created once; a new version is a new row).
     const std::string desc = "skqe corpus add-files: build-assets' readers (beth-asset-metadata, bsa-reader); first used by skqe " +
                              (opt_.skqeBuild.empty() ? std::string("(unknown build)") : opt_.skqeBuild);
     std::vector<std::string> kinds;
     std::vector<int64_t> ids;
-    for (const auto& e : kExtractors) {
+    for (const auto& e : CorpusAssetExtractors()) {
         const char* find = "SELECT extractor_id FROM skyrim.extractor WHERE name = $1 AND version = $2";
         if (!plan_.Query(find, {e.name, version_}, &r, error)) return false;
         if (r.Rows() == 0) {
-            if (!plan_.Query(std::string("INSERT INTO skyrim.extractor (name, version, applies_to, writes, description) VALUES ($1, $2, '") +
-                                 e.appliesTo + "', '" + e.writes + "', $3) ON CONFLICT (name, version) DO NOTHING",
-                             {e.name, version_, desc}, nullptr, error) ||
+            if (!plan_.Query(std::string("INSERT INTO skyrim.extractor (name, version, applies_to, writes, description, note) VALUES ($1, $2, '") +
+                                 e.appliesTo + "', '" + e.writes + "', $3, $4) ON CONFLICT (name, version) DO NOTHING",
+                             {e.name, version_, desc, CorpusAssetReadersNote()}, nullptr, error) ||
                 !plan_.Query(find, {e.name, version_}, &r, error))
                 return false;
             if (r.Rows() == 0) {
@@ -668,9 +679,12 @@ bool Run::Setup(std::string* error) {
     }
     kindArray_ = TextArray(kinds);
     {
-        std::vector<std::string> names;
-        for (const auto& e : kExtractors) names.push_back(e.name);
+        std::vector<std::string> names, member;
+        for (const auto& e : CorpusAssetExtractors()) names.push_back(e.name);
         extractorNames_ = TextArray(names);
+        for (const auto& k : kinds)
+            if (k != "bsa" && k != "ba2" && (opt_.kinds.empty() || opt_.kinds.count(k))) member.push_back(k);
+        memberKinds_ = TextArray(member);
     }
     extArray_ = IntArray(ids);
     // The writer's staging tables: emptied by every commit.
@@ -692,7 +706,11 @@ bool Run::Setup(std::string* error) {
         "CREATE TEMP TABLE IF NOT EXISTS skqe_af_tri (LIKE skyrim.asset_tri) ON COMMIT DELETE ROWS;"
         "CREATE TEMP TABLE IF NOT EXISTS skqe_af_tri_morph (LIKE skyrim.asset_tri_morph) ON COMMIT DELETE ROWS;"
         "CREATE TEMP TABLE IF NOT EXISTS skqe_af_tga (LIKE skyrim.asset_tga) ON COMMIT DELETE ROWS;"
-        "CREATE TEMP TABLE IF NOT EXISTS skqe_af_pex (LIKE skyrim.asset_pex) ON COMMIT DELETE ROWS;";
+        "CREATE TEMP TABLE IF NOT EXISTS skqe_af_pex (LIKE skyrim.asset_pex) ON COMMIT DELETE ROWS;"
+        "CREATE TEMP TABLE IF NOT EXISTS skqe_af_nif_ref (LIKE skyrim.nif_ref) ON COMMIT DELETE ROWS;"
+        "CREATE TEMP TABLE IF NOT EXISTS skqe_af_hkx_ref (LIKE skyrim.hkx_ref) ON COMMIT DELETE ROWS;"
+        "CREATE TEMP TABLE IF NOT EXISTS skqe_af_pex_form_ref (LIKE skyrim.pex_form_ref) ON COMMIT DELETE ROWS;"
+        "CREATE TEMP TABLE IF NOT EXISTS skqe_af_pex_lookup (LIKE skyrim.pex_lookup) ON COMMIT DELETE ROWS;";
     return write_.Exec(temps, error);
 }
 
@@ -728,11 +746,8 @@ void Run::Plan() {
             FileDone();
             continue;
         }
-        if (!opt_.kinds.empty() && !opt_.kinds.count(guess)) {
-            ++skipKind_;
-            FileDone();
-            continue;
-        }
+        // --kinds: decided in PlanGroup, by the stored content's kind when the file is known (a LOD mesh named .bto is a nif),
+        // else by the extension; a BSA of a kind not asked for comes in only for the files inside it of the kinds asked for.
         group.emplace_back(id, std::move(path));
         if (group.size() >= kPlanLines) {
             if (!PlanGroup(group, &error)) {
@@ -746,34 +761,56 @@ void Run::Plan() {
     work_.Finish();
 }
 
+// A path of the input: absolute as it is, relative under the share root.
+std::string Run::SharePath(const std::string& given) const {
+    std::string p = given;
+    const bool absolute = (!p.empty() && (p[0] == '/' || p[0] == '\\')) || (p.size() > 1 && p[1] == ':');
+    if (!absolute) {
+        std::string root = opt_.shareRoot;
+        while (!root.empty() && (root.back() == '/' || root.back() == '\\')) root.pop_back();
+        p = root + "/" + p;
+    }
+#ifdef _WIN32
+    std::replace(p.begin(), p.end(), '/', '\\');
+#endif
+    return p;
+}
+
 bool Run::PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::string* error) {
     std::vector<int64_t> ids;
     for (const auto& g : group) ids.push_back(g.first);
     Result r;
     // Per arch_out row: what nas-corpus knows of the file, and what skyrim holds for it. `current`: every extraction the
-    // content's kind has is at this version (true when its kind has none).
+    // content's kind has is at this version and current (true when its kind has none). For a BSA listed at this version:
+    // whether a file in it of the kinds asked for (memberKinds_) has facts that are not current (`members`).
     const char* sql =
         "SELECT o.id, coalesce(o.rel_path, ''), o.filename, o.size, o.crc, fc.content_id IS NOT NULL, "
         "  coalesce(fc.size_bytes = o.size AND fc.mtime IS NOT DISTINCT FROM o.mtime AND (o.crc IS NULL OR fc.crc = o.crc), false), "
         "  p.path, coalesce(fc.option, ''), "
         "  (k.extractor_id IS NULL OR EXISTS (SELECT 1 FROM skyrim.extraction e WHERE e.content_id = fc.content_id "
-        "     AND e.extractor_id = k.extractor_id)), fc.content_id "
+        "     AND e.extractor_id = k.extractor_id AND e.is_current)), fc.content_id, "
+        "  (c.kind IN ('bsa', 'ba2') AND EXISTS (SELECT 1 FROM skyrim.bsa_file bf JOIN skyrim.content mc ON mc.content_id = bf.content_id "
+        "     JOIN unnest($2::text[], $3::smallint[]) AS k2(kind, extractor_id) ON k2.kind = mc.kind "
+        "     WHERE bf.bsa_id = fc.content_id AND mc.kind = ANY($4::text[]) AND NOT EXISTS (SELECT 1 FROM skyrim.extraction e2 "
+        "     WHERE e2.content_id = mc.content_id AND e2.extractor_id = k2.extractor_id AND e2.is_current))), coalesce(c.kind, '') "
         "FROM (SELECT DISTINCT unnest($1::bigint[]) AS id) i "
         "JOIN public.arch_out o ON o.id = i.id "
         "LEFT JOIN skyrim.file_content fc ON fc.arch_out_id = o.id "
         "LEFT JOIN skyrim.content c ON c.content_id = fc.content_id "
         "LEFT JOIN skyrim.path p ON p.path_id = fc.data_path_id "
         "LEFT JOIN unnest($2::text[], $3::smallint[]) AS k(kind, extractor_id) ON k.kind = c.kind";
-    if (!plan_.Query(sql, {IntArray(ids), kindArray_, extArray_}, &r, error)) return false;
+    if (!plan_.Query(sql, {IntArray(ids), kindArray_, extArray_, memberKinds_}, &r, error)) return false;
     struct Row {
         std::string rel, name;
         int64_t size;
         bool hasCrc;
         int32_t crc;
-        bool skip, relink;
+        bool known, relink, members;
         int64_t contentId;
+        std::string kind;  // the stored content's ('' when none)
     };
     std::unordered_map<int64_t, Row> rows;
+    std::vector<int64_t> memberBsas;
     for (int i = 0; i < r.Rows(); ++i) {
         Row row;
         row.rel = r.Text(i, 1);
@@ -786,11 +823,34 @@ bool Run::PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::st
         const bool have = r.Text(i, 5) == "t", same = r.Text(i, 6) == "t", current = r.Text(i, 9) == "t";
         const bool pathSame = game ? (!r.Null(i, 7) && r.Text(i, 7) == PgText(dataPath) && r.Text(i, 8) == PgText(option))
                                    : (r.Null(i, 7) && r.Text(i, 8).empty());
-        row.skip = have && same && current && pathSame;
+        // Stored as it is now, at this version: nothing to read (but see relink and members).
+        row.known = have && same && current;
         // Only the rules for the path changed: the row is updated, the file is not read again.
-        row.relink = have && same && current && !pathSame;
+        row.relink = row.known && !pathSame;
         row.contentId = have ? r.Int(i, 10) : 0;
+        row.members = row.known && r.Text(i, 11) == "t";
+        row.kind = r.Text(i, 12);
+        if (row.members) memberBsas.push_back(row.contentId);
         rows.emplace(r.Int(i, 0), std::move(row));
+    }
+    // The files of those BSAs to read again (as bsa_file names them: the path as the archive spells it).
+    std::unordered_map<int64_t, std::shared_ptr<std::unordered_set<std::string>>> memberPaths;
+    if (!memberBsas.empty()) {
+        std::sort(memberBsas.begin(), memberBsas.end());
+        memberBsas.erase(std::unique(memberBsas.begin(), memberBsas.end()), memberBsas.end());
+        Result m;
+        if (!plan_.Query("SELECT bf.bsa_id, p.path FROM skyrim.bsa_file bf JOIN skyrim.path p ON p.path_id = bf.path_id "
+                         "JOIN skyrim.content mc ON mc.content_id = bf.content_id "
+                         "JOIN unnest($2::text[], $3::smallint[]) AS k2(kind, extractor_id) ON k2.kind = mc.kind "
+                         "WHERE bf.bsa_id = ANY($1::bigint[]) AND mc.kind = ANY($4::text[]) AND NOT EXISTS (SELECT 1 FROM "
+                         "skyrim.extraction e2 WHERE e2.content_id = mc.content_id AND e2.extractor_id = k2.extractor_id AND e2.is_current)",
+                         {IntArray(memberBsas), kindArray_, extArray_, memberKinds_}, &m, error))
+            return false;
+        for (int i = 0; i < m.Rows(); ++i) {
+            auto& set = memberPaths[m.Int(i, 0)];
+            if (!set) set = std::make_shared<std::unordered_set<std::string>>();
+            set->insert(m.Text(i, 1));
+        }
     }
     for (auto& g : group) {
         auto it = rows.find(g.first);
@@ -799,34 +859,43 @@ bool Run::PlanGroup(std::vector<std::pair<int64_t, std::string>>& group, std::st
             FileDone();
             continue;
         }
-        if (it->second.skip) {
-            ++already_;
+        const Row& row = it->second;
+        // A BSA that came in only for its files (--kinds without bsa): nothing else of it is done.
+        const std::string kind = row.kind.empty() ? CorpusKindOfName(row.name) : row.kind;
+        const bool forMembers = !opt_.kinds.empty() && !opt_.kinds.count(kind);
+        if (forMembers && !(row.members && (kind == "bsa" || kind == "ba2"))) {
+            ++skipKind_;
             FileDone();
             continue;
         }
-        if (it->second.relink) {
-            WriteItem w;
-            w.relink = std::make_unique<Relink>();
-            w.relink->archOutId = g.first;
-            w.relink->contentId = it->second.contentId;
-            w.relink->gameData = CorpusDataPath(it->second.rel, it->second.name, &w.relink->dataPath, &w.relink->option);
-            writes_.Push(std::move(w));
+        if (row.known) {
+            if (row.relink && !forMembers) {
+                WriteItem w;
+                w.relink = std::make_unique<Relink>();
+                w.relink->archOutId = g.first;
+                w.relink->contentId = row.contentId;
+                w.relink->gameData = CorpusDataPath(row.rel, row.name, &w.relink->dataPath, &w.relink->option);
+                writes_.Push(std::move(w));
+            }
+            auto mp = row.members ? memberPaths.find(row.contentId) : memberPaths.end();
+            if (mp != memberPaths.end()) {  // its files of other kinds: read again, nothing else
+                Task t;
+                t.file.archOutId = g.first;
+                t.file.path = SharePath(g.second);
+                t.file.fileName = row.name;
+                t.file.bsaContentId = row.contentId;
+                t.file.memberPaths = mp->second;
+                work_.PushBack(std::move(t));
+                if (fatal_) return true;
+                continue;  // (FileDone when the reader has started it)
+            }
+            if (!row.relink) ++already_;
             FileDone();
             continue;
         }
         Task t;
         t.file.archOutId = g.first;
-        std::string p = g.second;
-        const bool absolute = (!p.empty() && (p[0] == '/' || p[0] == '\\')) || (p.size() > 1 && p[1] == ':');
-        if (!absolute) {
-            std::string root = opt_.shareRoot;
-            while (!root.empty() && (root.back() == '/' || root.back() == '\\')) root.pop_back();
-            p = root + "/" + p;
-        }
-#ifdef _WIN32
-        std::replace(p.begin(), p.end(), '/', '\\');
-#endif
-        t.file.path = p;
+        t.file.path = SharePath(g.second);
         t.file.fileName = it->second.name;
         t.file.gameData = CorpusDataPath(it->second.rel, it->second.name, &t.file.dataPath, &t.file.option);
         t.file.aoSize = it->second.size;
@@ -873,6 +942,11 @@ void Run::Reader() {
 }
 
 void Run::ProcessFile(const FileTask& t, std::vector<uint8_t>* buf, std::vector<uint8_t>* keep) {
+    if (t.bsaContentId) {  // a BSA's files only: the archive itself is not hashed again (it is stored as it is now)
+        StartBsaMembers(t);
+        FileDone();
+        return;
+    }
     const std::string guess = CorpusKindOfName(t.fileName);
     // How much to keep: what the readers of its kind may need (a kind from the bytes may ask for more: read again).
     size_t want = guess == "bsa" || guess == "ba2" ? 64 : std::max(kKeepMin, assets::FactMaxBytes(guess));
@@ -979,7 +1053,7 @@ bool Run::BsaListed(const std::string& sha, bool* listed, std::string* error) {
     Result r;
     const std::string kind = "bsa";
     if (!lookup_.Query("SELECT 1 FROM skyrim.content c JOIN skyrim.extraction e ON e.content_id = c.content_id "
-                       "WHERE c.sha256 = $1 AND e.extractor_id = $2",
+                       "WHERE c.sha256 = $1 AND e.extractor_id = $2 AND e.is_current",
                        {Param::Bytes(sha), Param::Int(extractorOfKind_.at(kind))}, &r, error))
         return false;
     *listed = r.Rows() > 0;
@@ -1007,6 +1081,7 @@ void Run::StartBsa(const FileTask& t, const Content& c) {
     auto out = std::make_unique<BsaOut>();
     out->archOutId = t.archOutId;
     out->content = c;
+    out->claimKey = c.sha;
     if (c.kind == "ba2") {
         out->status = "unsupported";
         out->message = "a BA2 archive (bsa-reader reads BSA versions 103, 104 and 105)";
@@ -1015,6 +1090,33 @@ void Run::StartBsa(const FileTask& t, const Content& c) {
         writes_.Push(std::move(w));
         return;
     }
+    OpenBsa(t, std::move(out), nullptr);
+}
+
+void Run::StartBsaMembers(const FileTask& t) {
+    // Once per BSA content and run, as a listing.
+    const std::string key = "content " + std::to_string(t.bsaContentId);
+    {
+        std::lock_guard<std::mutex> lk(claimM_);
+        if (!bsaClaimed_.insert(key).second) return;
+    }
+    ++bsaMemberJobs_;
+    auto out = std::make_unique<BsaOut>();
+    out->archOutId = t.archOutId;
+    out->membersOnly = true;
+    out->contentId = t.bsaContentId;
+    out->content.kind = "bsa";
+    out->claimKey = key;
+    if (CorpusKindOfName(t.fileName) == "ba2" || !t.memberPaths || t.memberPaths->empty()) return;  // (a BA2 lists no files)
+    OpenBsa(t, std::move(out), t.memberPaths);
+}
+
+void Run::OpenBsa(const FileTask& t, std::unique_ptr<BsaOut> out, std::shared_ptr<const std::unordered_set<std::string>> only) {
+    const std::string claimKey = out->claimKey;
+    auto unclaim = [&] {
+        std::lock_guard<std::mutex> lk(claimM_);
+        bsaClaimed_.erase(claimKey);
+    };
     auto reader = std::make_unique<bsa::Reader>();
     bsa::Status s = bsa::Status::IoError;
     if (!MappedCall([&] { s = reader->open(std::filesystem::path(platform::LongPath(platform::FromUtf8(t.path), platform::kMaxPath))); }))
@@ -1023,6 +1125,11 @@ void Run::StartBsa(const FileTask& t, const Content& c) {
     if (s == bsa::Status::CannotOpen || s == bsa::Status::IoError || s == bsa::Status::OutOfMemory) {
         unclaim();
         ErrorLine(t.archOutId, std::string("cannot open the BSA ") + t.path + ": " + bsa::to_string(s));
+        return;
+    }
+    if (s != bsa::Status::Ok && out->membersOnly) {  // it opened when it was listed: its bytes are not what was stored
+        unclaim();
+        ErrorLine(t.archOutId, std::string("the BSA ") + t.path + " no longer opens (" + bsa::to_string(s) + "): add it again without --kinds");
         return;
     }
     if (s != bsa::Status::Ok) {
@@ -1043,6 +1150,7 @@ void Run::StartBsa(const FileTask& t, const Content& c) {
     auto job = std::make_shared<BsaJob>();
     job->out = std::move(out);
     job->reader = std::move(reader);
+    job->only = std::move(only);
     if (hd.fileCount == 0) {
         job->chunksLeft = 1;
         FinishBsa(job);  // (chunksLeft is ignored by FinishBsa)
@@ -1087,6 +1195,10 @@ void Run::ProcessChunk(const std::shared_ptr<BsaJob>& job, uint32_t from, uint32
             })) {
             transient("a page of the BSA could not be read (its file is damaged or changed while it was read)");
             return;
+        }
+        if (job->only && !job->only->count(PgText(m.path))) {  // members-only: not one of the files asked for
+            m.path.clear();
+            continue;
         }
         if (m.path.empty() || !sized) continue;
         m.size = usize;
@@ -1140,6 +1252,7 @@ void Run::ProcessChunk(const std::shared_ptr<BsaJob>& job, uint32_t from, uint32
                     m.content.hasFacts = true;
                 }
                 m.read = true;
+                if (job->only) ++bsaMembersRead_;
                 if (m.content.facts.oom) transient("out of memory while reading the " + m.content.kind + " header of " + m.path);
             }
         }
@@ -1160,9 +1273,15 @@ void Run::FinishBsa(const std::shared_ptr<BsaJob>& job) {
     if (job->transient) {
         {
             std::lock_guard<std::mutex> lk(claimM_);
-            bsaClaimed_.erase(out->content.sha);
+            bsaClaimed_.erase(out->claimKey);
         }
-        ErrorLine(out->archOutId, job->transientWhy + " (nothing of the BSA's listing stored)");
+        ErrorLine(out->archOutId, job->transientWhy + (out->membersOnly ? " (nothing of its files stored)" : " (nothing of the BSA's listing stored)"));
+        return;
+    }
+    if (out->membersOnly) {
+        WriteItem w;
+        w.bsa = std::move(out);
+        writes_.Push(std::move(w));
         return;
     }
     int64_t failed = 0;
@@ -1409,8 +1528,10 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
     std::vector<const Content*> contents;
     std::vector<std::string> paths;
     auto texturePaths = [&](const Content& c) {
-        for (const auto& r : c.facts.rows)
+        for (const auto& r : c.facts.rows) {
             if (r.table == "nif_textures" && r.cells.size() > 4) paths.push_back(r.cells[4].s);
+            if (r.table == "nif_refs" && r.cells.size() > 6) paths.push_back(r.cells[6].s);
+        }
     };
     for (const auto& w : *items) {
         if (w.relink && w.relink->gameData) paths.push_back(w.relink->dataPath);
@@ -1420,7 +1541,7 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
             texturePaths(w.file->content);
         }
         if (w.bsa) {
-            contents.push_back(&w.bsa->content);
+            if (!w.bsa->membersOnly) contents.push_back(&w.bsa->content);
             for (const auto& m : w.bsa->members) {
                 if (!m.path.empty()) paths.push_back(m.path);
                 if (m.read) {
@@ -1458,8 +1579,8 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
         buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
         if (!write_.Query("SELECT count(pg_advisory_xact_lock($1::int4, k::int4)) FROM (SELECT k FROM unnest($2::bigint[]) k ORDER BY k) s",
                           {Param::Int(kLockClass), IntArray(buckets)}, nullptr, error) ||
-            !write_.Query("SELECT x.content_id, x.extractor_id, e.version = $3 FROM skyrim.extraction x JOIN skyrim.extractor e USING "
-                          "(extractor_id) WHERE x.content_id = ANY($1::bigint[]) AND e.name = ANY($2::text[])",
+            !write_.Query("SELECT x.content_id, x.extractor_id, e.version = $3 AND x.is_current FROM skyrim.extraction x JOIN "
+                          "skyrim.extractor e USING (extractor_id) WHERE x.content_id = ANY($1::bigint[]) AND e.name = ANY($2::text[])",
                           {IntArray(all), extractorNames_, version_}, &r, error))
             return failed();
         for (int i = 0; i < r.Rows(); ++i) {
@@ -1510,6 +1631,23 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
                 o.Int(content);
                 for (size_t i : {1, 2, 3}) Cell2Copy(&o, cell(i));
                 o.Int(pid[PgText(cell(4).s)]);
+                o.End();
+            } else if (row.table == "nif_refs") {  // id, idx, block, field, kind, raw, path, name, path_id
+                CopyRows& o = facts["nif_ref"];
+                o.Int(content);
+                for (size_t i : {1, 2, 3, 4, 5, 7}) Cell2Copy(&o, cell(i));
+                o.Int(pid[PgText(cell(6).s)]);
+                o.End();
+            } else if (row.table == "hkx_refs") {  // id, idx, kind, raw, path, name, path_id, project_file_id
+                CopyRows& o = facts["hkx_ref"];
+                o.Int(content);
+                for (size_t i : {1, 2, 3, 5}) Cell2Copy(&o, cell(i));
+                o.End();
+            } else if (row.table == "pex_form_refs" || row.table == "pex_lookups") {  // the columns of assets.db, in order
+                const bool refs = row.table == "pex_form_refs";
+                CopyRows& o = facts[refs ? "pex_form_ref" : "pex_lookup"];
+                o.Int(content);
+                for (size_t i = 1; i < (refs ? 14u : 9u); ++i) Cell2Copy(&o, cell(i), refs && (i == 8 || i == 9));  // raw_id, form_id: bigint
                 o.End();
             } else if (row.table == "pex") {
                 CopyRows& o = facts["pex"];
@@ -1572,22 +1710,26 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
     if (!redo.empty()) {
         std::sort(redo.begin(), redo.end());
         const std::string arr = IntArray(redo);
-        for (const char* t : {"asset_nif_texture", "asset_hkx_name", "asset_tri_morph", "asset_dds", "asset_nif", "asset_hkx", "asset_audio",
-                              "asset_lip", "asset_tri", "asset_tga", "asset_pex"})
+        for (const char* t : {"asset_nif_texture", "nif_ref", "asset_hkx_name", "hkx_ref", "asset_tri_morph", "pex_form_ref", "pex_lookup",
+                              "asset_dds", "asset_nif", "asset_hkx", "asset_audio", "asset_lip", "asset_tri", "asset_tga", "asset_pex"})
             if (!write_.Query(std::string("DELETE FROM skyrim.") + t + " WHERE content_id = ANY($1::bigint[])", {arr}, nullptr, error))
                 return failed();
         if (!write_.Query("DELETE FROM skyrim.extraction x USING skyrim.extractor e WHERE x.content_id = ANY($1::bigint[]) AND "
-                          "e.extractor_id = x.extractor_id AND e.name LIKE 'asset-%' AND e.version <> $2",
+                          "e.extractor_id = x.extractor_id AND e.name LIKE 'asset-%' AND (e.version <> $2 OR NOT x.is_current)",
                           {arr, version_}, nullptr, error))
             return failed();
     }
     // Parents before children (asset_nif before asset_nif_texture, ...).
-    for (const char* t : {"dds", "nif", "nif_texture", "hkx", "hkx_name", "audio", "lip", "tri", "tri_morph", "tga", "pex"}) {
+    for (const char* t : {"dds", "nif", "nif_texture", "nif_ref", "hkx", "hkx_name", "hkx_ref", "audio", "lip", "tri", "tri_morph", "tga",
+                          "pex", "pex_form_ref", "pex_lookup"}) {
         auto it = facts.find(t);
         if (it == facts.end() || it->second.rows() == 0) continue;
         const std::string tmp = std::string("skqe_af_") + t;
+        const std::string table = std::string(t).find("_ref") != std::string::npos || std::string(t) == "pex_lookup"
+                                      ? std::string(t)
+                                      : "asset_" + std::string(t);
         if (!write_.Copy("COPY " + tmp + " FROM STDIN", it->second.data(), error) ||
-            !write_.Exec("INSERT INTO skyrim.asset_" + std::string(t) + " SELECT * FROM " + tmp + " ORDER BY 1, 2 ON CONFLICT DO NOTHING", error))
+            !write_.Exec("INSERT INTO skyrim." + table + " SELECT * FROM " + tmp + " ORDER BY 1, 2 ON CONFLICT DO NOTHING", error))
             return failed();
     }
     int64_t relinks = 0;
@@ -1621,7 +1763,7 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
     // In content order, so two runs writing the same archives lock their rows in the same order.
     std::vector<const BsaOut*> bsas;
     for (const auto& w : *items)
-        if (w.bsa) bsas.push_back(w.bsa.get());
+        if (w.bsa && !w.bsa->membersOnly) bsas.push_back(w.bsa.get());
     std::sort(bsas.begin(), bsas.end(), [&](const BsaOut* a, const BsaOut* b) { return cid[a->content.sha].first < cid[b->content.sha].first; });
     for (const BsaOut* bp : bsas) {
         const BsaOut& b = *bp;
@@ -1649,7 +1791,7 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
             !write_.Query("DELETE FROM skyrim.bsa_file WHERE bsa_id = $1", {Param::Int(id.first)}, nullptr, error) ||
             // A listing of another version is not kept: after A, B, A the archive is listed again (as corpus add's plugins).
             !write_.Query("DELETE FROM skyrim.extraction x USING skyrim.extractor e WHERE x.content_id = $1 AND e.extractor_id = "
-                          "x.extractor_id AND e.name = 'bsa-list' AND e.version <> $2",
+                          "x.extractor_id AND e.name = 'bsa-list' AND (e.version <> $2 OR NOT x.is_current)",
                           {Param::Int(id.first), version_}, nullptr, error))
             return failed();
         bf.Clear();
@@ -1680,8 +1822,8 @@ bool Run::Flush(std::vector<WriteItem>* items, std::string* error, std::string* 
     }
     if (ex.rows() &&
         (!write_.Copy("COPY skqe_af_ex FROM STDIN", ex.data(), error) ||
-         !write_.Query("INSERT INTO skyrim.extraction (content_id, extractor_id, run_id, status, message) "
-                       "SELECT content_id, extractor_id, $1, status, message FROM skqe_af_ex ORDER BY content_id, extractor_id "
+         !write_.Query("INSERT INTO skyrim.extraction (content_id, extractor_id, run_id, status, message, is_current) "
+                       "SELECT content_id, extractor_id, $1, status, message, true FROM skqe_af_ex ORDER BY content_id, extractor_id "
                        "ON CONFLICT (content_id, extractor_id) DO NOTHING",
                        {Param::Int(runId_)}, nullptr, error)))
         return failed();
