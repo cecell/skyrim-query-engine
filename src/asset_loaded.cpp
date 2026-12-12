@@ -1638,7 +1638,7 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
             out->findings.push_back(std::move(f));
         }
     }
-    std::sort(out->findings.begin(), out->findings.end(), [](const LoadedFinding& a, const LoadedFinding& b) {
+    std::stable_sort(out->findings.begin(), out->findings.end(), [](const LoadedFinding& a, const LoadedFinding& b) {  // (stable: the call sites of one script stay in call order)
         if (a.tier != b.tier) return a.tier > b.tier;
         if (a.rule != b.rule) return a.rule < b.rule;
         if (a.loaded != b.loaded) return a.loaded < b.loaded;
