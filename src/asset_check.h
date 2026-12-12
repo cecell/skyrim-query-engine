@@ -45,6 +45,7 @@ struct AssetFacts {
     std::string path;    // the file's path (a tint mask folder is expected to hold 24-bit textures)
     uint64_t size = 0;   // the file's size (unpacked)
     bool haveRow = false;  // the type's row exists (the file was read)
+    std::string error;     // files.error as build-assets wrote it ("nif body: truncated", "dds: truncated"); empty when the read was clean
     // nif
     std::string game;    // le | se | both | unknown
     bool skinStrips = false;

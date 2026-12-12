@@ -279,12 +279,45 @@ FactFormat FormatOfName(const std::string& f) {
 
 }  // namespace
 
+namespace {
+
+// What files.error says after its "<type>: " prefix, without the "(content is X)" tail ("truncated (empty file)" gives
+// "truncated", with *empty set); the empty string when the error does not start with the prefix.
+std::string ErrorStatus(const std::string& error, const char* prefix, bool* empty = nullptr, std::string* content = nullptr) {
+    const std::string p = std::string(prefix) + ": ";
+    if (empty) *empty = false;
+    if (content) content->clear();
+    if (error.compare(0, p.size(), p) != 0) return std::string();
+    std::string s = error.substr(p.size());
+    static const char kEmpty[] = " (empty file)";
+    static const char kContent[] = " (content is ";
+    const size_t e = s.find(kEmpty);
+    if (e != std::string::npos) {
+        if (empty) *empty = true;
+        s.erase(e);
+    }
+    const size_t c = s.find(kContent);
+    if (c != std::string::npos) {
+        if (content) {
+            *content = s.substr(c + sizeof(kContent) - 1);
+            if (!content->empty() && content->back() == ')') content->pop_back();
+        }
+        s.erase(c);
+    }
+    return s;
+}
+
+}  // namespace
+
 FactVerdict CheckFromFacts(const AssetFacts& f) {
     FactVerdict v;
     std::vector<AssetProblem>* out = &v.problems;
     if (f.ext == "nif") {
         if (!f.haveRow) {
-            Add(out, kNifBad, "no readable header");
+            // CheckNif's wording, from what the build recorded.
+            bool empty = false;
+            const std::string status = ErrorStatus(f.error, "nif", &empty);
+            Add(out, kNifBad, empty ? "empty file" : status.empty() ? "no readable header" : "header: " + status);
             v.needsRead = true;
         } else if (f.game == "le") {
             Add(out, kNifLe, f.skinStrips ? "strips in a skin partition" : "LE geometry");
@@ -294,6 +327,12 @@ FactVerdict CheckFromFacts(const AssetFacts& f) {
             v.needsRead = true;
         } else if (f.game == "both") {
             v.mayHideMore = true;
+        }
+        // The header reads but the blocks do not (a truncated body): the mesh is damaged whatever its version (CheckNif's last
+        // check). A mesh of an unknown version is only reported as that.
+        if (f.haveRow && f.game != "unknown") {
+            const std::string body = ErrorStatus(f.error, "nif body");
+            if (!body.empty()) Add(out, kNifBad, "blocks: " + body);
         }
     } else if (f.ext == "hkx") {
         if (!f.haveRow || !f.valid) {
@@ -309,7 +348,9 @@ FactVerdict CheckFromFacts(const AssetFacts& f) {
             return v;
         }
         if (!f.haveRow) {
-            Add(out, kDdsBad, "no readable header");
+            std::string content;
+            const std::string status = ErrorStatus(f.error, "dds", nullptr, &content);
+            Add(out, kDdsBad, status.empty() ? "no readable header" : status + (content == "PNG" ? " (it is a PNG)" : ""));
             v.needsRead = true;
             return v;
         }

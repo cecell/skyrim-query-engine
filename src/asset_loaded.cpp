@@ -315,6 +315,7 @@ struct World {
     std::vector<std::pair<uint32_t, uint32_t>> dialOfQuest, infoOfDial;  // sorted by the first
     // the used set (and the possible one)
     std::vector<uint8_t> used, possible;
+    std::vector<uint8_t> usedLate, possibleLate;  // script-fetched forms that start a chain of their own (reached no other way)
     std::vector<uint32_t> usedPred, possiblePred;
     std::vector<uint16_t> usedDepth;
     std::unordered_map<uint32_t, std::string> rootNote, possibleNote;
@@ -432,11 +433,16 @@ bool LoadEdges(sqlite3* h, World* w, std::string* error) {
 
 constexpr uint32_t kDeleted = 0x20;
 
-void BfsForms(World* w, const std::vector<uint32_t>& roots, std::vector<uint8_t>* seen, std::vector<uint32_t>* pred, std::vector<uint16_t>* depth) {
+// `lateRoots` (script-fetched forms) start the search only after everything the ordinary roots reach has been reached, so a form
+// that is also placed or referenced gets that chain, not "a script fetches it". `late` (optional) marks the late roots that did
+// start a chain (they were not reached otherwise).
+void BfsForms(World* w, const std::vector<uint32_t>& roots, const std::vector<uint32_t>& lateRoots, std::vector<uint8_t>* seen,
+              std::vector<uint32_t>* pred, std::vector<uint16_t>* depth, std::vector<uint8_t>* late) {
     const Forms& f = w->forms;
     seen->assign(f.size(), 0);
     pred->assign(f.size(), kNone);
     if (depth) depth->assign(f.size(), 0);
+    if (late) late->assign(f.size(), 0);
     std::vector<uint32_t> queue;
     queue.reserve(f.size() / 2);
     for (uint32_t r : roots)
@@ -445,6 +451,7 @@ void BfsForms(World* w, const std::vector<uint32_t>& roots, std::vector<uint8_t>
             (*pred)[r] = r;
             queue.push_back(r);
         }
+    size_t nextLate = 0;
     auto visit = [&](uint32_t from, uint32_t to) {
         if (to == kNone || (*seen)[to]) return;
         (*seen)[to] = 1;
@@ -453,7 +460,16 @@ void BfsForms(World* w, const std::vector<uint32_t>& roots, std::vector<uint8_t>
         queue.push_back(to);
     };
     const uint16_t dialType = f.TypeId("DIAL"), questType = f.TypeId("QUST");
-    for (size_t head = 0; head < queue.size(); ++head) {
+    for (size_t head = 0;; ++head) {
+        if (head == queue.size()) {
+            while (nextLate < lateRoots.size() && (*seen)[lateRoots[nextLate]]) ++nextLate;
+            if (nextLate == lateRoots.size()) break;
+            const uint32_t r = lateRoots[nextLate++];
+            (*seen)[r] = 1;
+            (*pred)[r] = r;
+            if (late) (*late)[r] = 1;
+            queue.push_back(r);
+        }
         const uint32_t n = queue[head];
         for (uint32_t e = w->graph.off[n]; e < w->graph.off[n + 1]; ++e) visit(n, w->graph.to[e]);
         visit(n, f.parent[n]);  // a used REFR keeps its CELL, a CELL its WRLD, an INFO its DIAL
@@ -503,8 +519,6 @@ bool FindRoots(sqlite3* h, World* w, std::vector<uint32_t>* roots, std::string* 
         return false;
     for (uint32_t o : flagged)
         if (!(f.flags[o] & kDeleted)) isRoot[o] = 1;
-    for (const auto& r : w->rootNote)
-        if (!(f.flags[r.first] & kDeleted)) isRoot[r.first] = 1;
     for (size_t i = 0; i < f.size(); ++i)
         if (isRoot[i]) roots->push_back(static_cast<uint32_t>(i));
     return true;
@@ -882,12 +896,13 @@ struct Namer {
     sqlite3* ah;
     const World* w;
     std::unordered_map<uint32_t, std::string> recs, files;
-    std::unique_ptr<Sql> edid, path, form;
+    std::unique_ptr<Sql> edid, path, form, owner;
 
     Namer(sqlite3* p, sqlite3* a, const World* world) : ph(p), ah(a), w(world) {
         std::string e;
         edid = std::make_unique<Sql>(ph, "SELECT edid FROM forms WHERE id = ?1", &e);
         form = std::make_unique<Sql>(ph, "SELECT type, form_key, plugin_no, edid FROM forms WHERE id = ?1", &e);
+        owner = std::make_unique<Sql>(ph, "SELECT plugin_no FROM forms WHERE id = ?1", &e);
         path = std::make_unique<Sql>(ah, "SELECT p.path FROM files f JOIN paths p ON p.path_id = f.path_id WHERE f.file_id = ?1", &e);
     }
     static std::string Key(const World& w, int64_t key) {
@@ -904,13 +919,21 @@ struct Namer {
         edid->Reset();
         return recs[ord] = s;
     }
-    // A version of a form another plugin overrides: its type, the form, the plugin that holds this version.
+    // A version of a form another plugin overrides: its type, the form, the plugin that holds this version and the plugin whose
+    // version wins.
     std::string Version(int64_t formId) {
         form->Int(1, formId);
         std::string s = "?";
-        if (form->Next())
+        if (form->Next()) {
             s = form->S(0) + " " + Key(*w, form->I(1)) + (!form->Null(3) && !form->S(3).empty() ? " (" + form->S(3) + ")" : "") + ", the version in " +
                 PluginName(*w, form->I(2));
+            const uint32_t win = w->forms.OfKey(form->I(1));
+            if (win != kNone) {
+                owner->Int(1, w->forms.id[win]);
+                if (owner->Next()) s += " is overridden by " + PluginName(*w, owner->I(0));
+                owner->Reset();
+            }
+        }
         form->Reset();
         return s;
     }
@@ -933,6 +956,25 @@ std::vector<uint32_t> RecordChain(const std::vector<uint32_t>& pred, uint32_t or
     }
     std::reverse(chain.begin(), chain.end());
     return chain;
+}
+
+// The script note of a chain's first form, when a script is what makes the form a root (a form the ordinary roots reach has none).
+std::vector<std::string> RootNote(const World& w, Loaded level, uint32_t first) {
+    std::vector<std::string> out;
+    if (level == Loaded::Proven) {
+        if (first < w.usedLate.size() && w.usedLate[first]) {
+            auto it = w.rootNote.find(first);
+            if (it != w.rootNote.end()) out.push_back(it->second);
+        }
+    } else if (level == Loaded::PossibleScript && first < w.possibleLate.size() && w.possibleLate[first]) {
+        auto it = w.possibleNote.find(first);
+        if (it != w.possibleNote.end()) {
+            out.push_back(it->second);
+        } else if ((it = w.rootNote.find(first)) != w.rootNote.end()) {
+            out.push_back(it->second);
+        }
+    }
+    return out;
 }
 
 std::string Via(const World& w, Namer* n, Loaded level, uint32_t file) {
@@ -962,10 +1004,9 @@ std::string Via(const World& w, Namer* n, Loaded level, uint32_t file) {
                 const std::vector<uint32_t>* up = level == Loaded::Proven ? &w.usedPred : level == Loaded::PossibleScript ? &w.possiblePred : nullptr;
                 if (up) {
                     const std::vector<uint32_t> chain = RecordChain(*up, rf.rec);
-                    const auto& notes = level == Loaded::Proven ? w.rootNote : w.possibleNote;
                     if (!chain.empty()) {
-                        auto nt = notes.find(chain.front());
-                        if (nt != notes.end()) head.push_back(nt->second);
+                        const std::vector<std::string> note = RootNote(w, level, chain.front());
+                        head.insert(head.end(), note.begin(), note.end());
                     }
                     for (size_t i = 0; i + 1 < chain.size(); ++i) head.push_back(n->Rec(chain[i]));
                     last = n->Rec(rf.rec);
@@ -982,6 +1023,10 @@ std::string Via(const World& w, Namer* n, Loaded level, uint32_t file) {
                 if (level == Loaded::Proven || level == Loaded::PossibleScript) {
                     const std::vector<uint32_t>& up = level == Loaded::Proven ? w.usedPred : w.possiblePred;
                     const std::vector<uint32_t> chain = RecordChain(up, c.rec);
+                    if (!chain.empty()) {
+                        const std::vector<std::string> note = RootNote(w, level, chain.front());
+                        head.insert(head.end(), note.begin(), note.end());
+                    }
                     for (size_t i = 0; i + 1 < chain.size(); ++i) head.push_back(n->Rec(chain[i]));
                 }
                 t += " " + n->Rec(c.rec);
@@ -1179,22 +1224,33 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
     std::vector<uint32_t> exact, possibleRoots, roots;
     ScriptSites sites;
     if (!ScriptRoots(pdb.h, adb.h, w.get(), &exact, &possibleRoots, &sites, error)) return false;
+    // Counts are of distinct forms (many scripts name the same form, many sites name the same plugin).
+    for (auto* v : {&exact, &possibleRoots}) {
+        std::sort(v->begin(), v->end());
+        v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
     if (!FindRoots(pdb.h, w.get(), &roots, error)) return false;
-    BfsForms(w.get(), roots, &w->used, &w->usedPred, &w->usedDepth);
+    BfsForms(w.get(), roots, exact, &w->used, &w->usedPred, &w->usedDepth, &w->usedLate);
     {
-        std::vector<uint32_t> pr = roots;  // what is used may as well be fetched
-        pr.insert(pr.end(), possibleRoots.begin(), possibleRoots.end());
-        BfsForms(w.get(), pr, &w->possible, &w->possiblePred, nullptr);
+        std::vector<uint32_t> late = exact;  // what is used may as well be fetched
+        late.insert(late.end(), possibleRoots.begin(), possibleRoots.end());
+        BfsForms(w.get(), roots, late, &w->possible, &w->possiblePred, nullptr, &w->possibleLate);
     }
     for (size_t i = 0; i < w->used.size(); ++i) out->usedForms += w->used[i];
     out->winnerForms = w->forms.size();
-    out->rootForms = roots.size();
+    {
+        // Roots: the ordinary ones and the forms only a script fetches (a form that is both counts once).
+        std::vector<uint32_t> all = roots;
+        all.insert(all.end(), exact.begin(), exact.end());
+        std::sort(all.begin(), all.end());
+        out->rootForms = static_cast<uint64_t>(std::unique(all.begin(), all.end()) - all.begin());
+    }
     out->edges = w->graph.to.size();
     out->scriptExact = exact.size();
     out->scriptPossibleRoots = possibleRoots.size();
     out->scriptUnresolved = sites.unresolved;
     out->secondsUsed = Since(t0);
-    say("used set: " + std::to_string(out->usedForms) + " of " + std::to_string(out->winnerForms) + " forms from " + std::to_string(roots.size()) + " roots");
+    say("used set: " + std::to_string(out->usedForms) + " of " + std::to_string(out->winnerForms) + " forms from " + std::to_string(out->rootForms) + " roots");
     const auto t1 = Clock::now();
     if (!LoadFileGraph(pdb.h, adb.h, w.get(), error)) return false;
     out->fileNodes = w->files.maxFile;
@@ -1248,6 +1304,7 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
             f.path = c.path;
             f.size = c.size;
             f.haveRow = !q.Null(6);
+            f.error = q.Null(type == 2 ? 15 : 9) ? std::string() : q.S(type == 2 ? 15 : 9);
             if (type == 0) {
                 f.game = q.Null(7) ? "" : q.S(7);
                 f.skinStrips = !q.Null(8) && q.I(8) != 0;
@@ -1273,13 +1330,13 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
         return true;
     };
     if (!addCands(0, "nif",
-                  "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, n.file_id, n.game, n.skin_strips FROM files f JOIN paths p ON p.path_id = f.path_id "
+                  "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, n.file_id, n.game, n.skin_strips, f.error FROM files f JOIN paths p ON p.path_id = f.path_id "
                   "LEFT JOIN nif n ON n.file_id = f.file_id WHERE p.ext = 'nif' AND f.in_data = 1") ||
         !addCands(1, "hkx",
-                  "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, h.file_id, h.pointer_size, h.is_valid FROM files f JOIN paths p ON p.path_id = f.path_id "
+                  "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, h.file_id, h.pointer_size, h.is_valid, f.error FROM files f JOIN paths p ON p.path_id = f.path_id "
                   "LEFT JOIN hkx h ON h.file_id = f.file_id WHERE p.ext = 'hkx' AND f.in_data = 1") ||
         !addCands(2, "dds",
-                  "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, d.file_id, d.width, d.height, d.format, d.dxgi, d.mips, d.is_cubemap, d.is_dx10, d.array_size "
+                  "SELECT f.file_id, f.is_winner, f.archive_id, f.root_id, f.size, p.path, d.file_id, d.width, d.height, d.format, d.dxgi, d.mips, d.is_cubemap, d.is_dx10, d.array_size, f.error "
                   "FROM files f JOIN paths p ON p.path_id = f.path_id LEFT JOIN dds d ON d.file_id = f.file_id WHERE p.ext = 'dds' AND f.in_data = 1"))
         return false;
     say("facts: " + std::to_string(cands.size()) + " files to look at (of " + std::to_string(out->checked[0] + out->checked[1] + out->checked[2]) + " winning nif, hkx, dds)");
@@ -1288,23 +1345,12 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
         return opt.show == LoadedFilter::All || l == Loaded::Proven || (opt.show == LoadedFilter::Possible && l == Loaded::PossibleScript);
     };
     auto shownAt = [&](Loaded l, int ruleTier) { return permitted(l) && checks::HasTier(opt.tiers, EffTier(l, ruleTier)); };
-    // Which winners are read again: the facts could not settle them, and what the read could say is wanted.
+    // Which winners are read again: the facts could not settle them (or a mesh the facts call "both" may hold a skinned shape).
+    // Not what --loaded and --tier ask for: those only choose what is shown, never what is found, so every run gives a file the
+    // same verdict and the same counts.
     std::vector<size_t> toRead;
-    {
-        std::vector<int> tiers[3];
-        for (const auto& r : AssetRules()) tiers[r.type[0] == 'n' ? 0 : r.type[0] == 'h' ? 1 : 2].push_back(r.tier);
-        for (size_t i = 0; i < cands.size(); ++i) {
-            const Cand& c = cands[i];
-            if (!c.winner) continue;
-            bool want = false;
-            if (c.verdict.needsRead) {
-                for (int t : tiers[c.type]) want = want || shownAt(c.level, t);
-            } else if (c.verdict.mayHideMore) {
-                want = shownAt(c.level, 3);
-            }
-            if (want) toRead.push_back(i);
-        }
-    }
+    for (size_t i = 0; i < cands.size(); ++i)
+        if (cands[i].winner && (cands[i].verdict.needsRead || cands[i].verdict.mayHideMore)) toRead.push_back(i);
     say("reading " + std::to_string(toRead.size()) + " files again");
     {
         // Groups: every file of one archive together (one open), loose files in runs.

@@ -1176,6 +1176,9 @@ CREATE TABLE plugin_facts(
 -- Extra asset_refs: every file a form names (models, textures, sounds,
 -- scripts), normalized like assets.db paths (lower case, backslashes,
 -- relative to Data), so the two join on path. field -> ref_paths.
+-- A file can have several rows for one form, none of them an error: two fields that name the same file (ARMA MOD2 and MOD3: different
+-- path_id), and a script named in both of a VMAD's lists (its scripts and its fragments: INFO, QUST, SCEN, PACK, PERK; the same
+-- path_id, idx and path; t_vmad_scripts.source tells them apart). Count DISTINCT (form_id, path) for "which files".
 CREATE TABLE asset_refs(
   form_key  INTEGER NOT NULL,
   plugin_no INTEGER NOT NULL REFERENCES plugins,

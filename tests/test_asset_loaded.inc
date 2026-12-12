@@ -17,7 +17,7 @@ inline std::string Sz(const std::string& s) {
 }
 
 // A Skyrim NIF: a node, optionally a NiTriStrips shape (Skyrim LE's geometry), and a texture set naming `textures`.
-inline std::string LoadedNif(const std::vector<std::string>& textures, bool le) {
+inline std::string LoadedNif(const std::vector<std::string>& textures, bool le, bool se = false) {
     Bytes set;
     set.u32(static_cast<uint32_t>(textures.size()));
     for (const auto& t : textures) {
@@ -30,6 +30,11 @@ inline std::string LoadedNif(const std::vector<std::string>& textures, bool le) 
     if (le) {
         types.push_back("NiTriStrips");
         bodies.push_back(Bytes().u32(0));
+        kinds.push_back(static_cast<uint16_t>(types.size() - 1));
+    }
+    if (se) {  // an SE shape: the header calls the mesh "se"
+        types.push_back("BSTriShape");
+        bodies.push_back(Bytes().u32(0).u32(0));
         kinds.push_back(static_cast<uint16_t>(types.size() - 1));
     }
     if (!textures.empty()) {
@@ -108,6 +113,7 @@ inline std::string FetchScript(const char* name) {
         nf.body.code.push_back(ins);
     };
     call({pex::Value::integer(0x803), pex::Value::string(str("Used.esp"))});               // a literal: ScriptStat
+    call({pex::Value::integer(0x807), pex::Value::string(str("Used.esp"))});               // a literal for a form that is also placed: BothStat
     call({pex::Value::identifier(str("::temp1")), pex::Value::string(str("Dyn.esp"))});   // a computed id of Dyn.esp
     st.functions.push_back(nf);
     o.states.push_back(st);
@@ -131,6 +137,12 @@ struct Found {
     int tier = 0;
     int64_t records = 0;
 };
+
+inline std::string DetailOf(const skqe::assets::LoadedReport& rep, const std::string& path, const char* id) {
+    for (const auto& f : rep.findings)
+        if (f.path == path && std::string(f.rule->id) == id) return f.detail;
+    return "MISSING";
+}
 
 // "path id" -> the finding.
 inline std::map<std::string, Found> Index(const skqe::assets::LoadedReport& rep) {
@@ -168,12 +180,14 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     stats.add(Stat(0x804, "LoadStat", "ref\\loadstat.nif"));
     stats.add(Stat(0x805, "DeletedRefStat", "ref\\deletedref.nif"));
     stats.add(Stat(0x806, "DisabledRefStat", "ref\\disabledref.nif"));
+    stats.add(Stat(0x807, "BothStat", "ref\\bothstat.nif"));
     used.add(Group("STAT", 0, stats));
     Bytes kids = Placed("REFR", 0x811, 0x800);
     kids.add(Placed("REFR", 0x812, 0x802));
     kids.add(Placed("ACHR", 0x813, 0x820));
     kids.add(Placed("REFR", 0x814, 0x805, 0x20));    // deleted: no root
     kids.add(Placed("REFR", 0x815, 0x806, 0x800));   // initially disabled: still placed
+    kids.add(Placed("REFR", 0x816, 0x807));          // placed, and a script fetches it too
     const std::string cl = Label(0x810);
     Bytes cell = Rec("CELL", 0x810, Sub("EDID", Zstring("UsedCell")).add(Sub("DATA", Bytes().u16(1))));
     cell.add(Group(cl.c_str(), 6, Group(cl.c_str(), 9, kids)));
@@ -208,10 +222,11 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     mesh("ref\\deletedref.nif", {"ref\\deletedref_d.dds"});
     mesh("ref\\disabledref.nif", {"ref\\disabledref_d.dds"});
     mesh("ref\\dynstat.nif", {"ref\\dynstat_d.dds"});
+    mesh("ref\\bothstat.nif", {"ref\\bothstat_d.dds"});
     mesh("ref\\headplay.nif", {"ref\\headplay_d.dds"});
     mesh("ref\\headno.nif", {"ref\\headno_d.dds"});
     mesh("ref\\orphan.nif", {}, true);  // LE geometry, named by nothing
-    for (const char* t : {"used", "unusedstat", "orig", "scriptstat", "loadstat", "deletedref", "disabledref", "dynstat", "headplay", "headno"})
+    for (const char* t : {"used", "unusedstat", "orig", "scriptstat", "loadstat", "deletedref", "disabledref", "dynstat", "headplay", "headno", "bothstat"})
         tex((std::string("ref\\") + t + "_d.dds").c_str(), DdsCut());
     tex("ref\\other_d.dds", Dds(64, 64));
     tex("ref\\shadow_d.dds", Dds(64, 64));  // the loose copy beats the archive's broken one
@@ -252,6 +267,19 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
         WriteFile(w->data + L"meshes\\actors\\character\\animations\\openanimationreplacer\\mymod\\b.hkx", "not a packfile");
     }
     WriteFile(w->data + L"scripts\\fixer.pex", FetchScript("Fixer"));
+    WriteFile(w->data + L"scripts\\fixer2.pex", FetchScript("Fixer2"));  // the same lookups again: the counts are of distinct forms
+    // A mesh whose header reads and whose body is cut off (build-assets: files.error "nif body: truncated"), and a Havok tagfile:
+    // nothing names them, so no filter shows them by default, yet every run must find them the same way.
+    {
+        std::string cut = LoadedNif({}, false, true);
+        cut.resize(cut.size() - 3);
+        WriteFile(w->data + L"meshes\\ref\\truncbody.nif", cut);
+        std::string tag(16, '\0');
+        const uint32_t m1 = 0xCAB00D1E, m2 = 0xD011FACE;
+        memcpy(&tag[0], &m1, 4);
+        memcpy(&tag[4], &m2, 4);
+        WriteFile(w->data + L"meshes\\actors\\z\\tagfile.hkx", tag);
+    }
 
     w->pluginDb = w->root + L"1_plugin.db";
     w->assetsDb = w->root + L"1_assets.db";
@@ -315,7 +343,7 @@ inline void RunLevels(const World& w) {
     CHECK(m.at("textures\\ref\\unusedstat_d.dds AS-DDS-002").tier == 1);  // not proven: tier 1
     // an override that changes MODL: the old mesh is named only by the version that lost; the new one is clean
     CHECK(level("textures\\ref\\orig_d.dds", "AS-DDS-002") == "overridden-only");
-    CHECK(Has(via("textures\\ref\\orig_d.dds", "AS-DDS-002"), "overridden: STAT Used.esp:000802 (OverStat), the version in Used.esp"));
+    CHECK(Has(via("textures\\ref\\orig_d.dds", "AS-DDS-002"), "overridden: STAT Used.esp:000802 (OverStat), the version in Used.esp is overridden by Over.esp"));
     CHECK(level("textures\\ref\\other_d.dds", "AS-DDS-002") == "MISSING");  // (it is a good texture)
     // deleted and initially disabled placed references
     CHECK(level("textures\\ref\\deletedref_d.dds", "AS-DDS-002") == "unused-records");
@@ -327,7 +355,24 @@ inline void RunLevels(const World& w) {
     CHECK(level("textures\\ref\\headno_d.dds", "AS-DDS-002") == "unused-records");
     // scripts: a literal GetFormFromFile fetches ScriptStat; a computed id of Dyn.esp may fetch any of its forms
     CHECK(level("textures\\ref\\scriptstat_d.dds", "AS-DDS-002") == "proven");
-    CHECK(Has(via("textures\\ref\\scriptstat_d.dds", "AS-DDS-002"), "script scripts\\fixer.pex (Game.GetFormFromFile in OnInit) fetches it by number -> STAT Used.esp:000803 (ScriptStat) MODL"));
+    CHECK(Has(via("textures\\ref\\scriptstat_d.dds", "AS-DDS-002"), "(Game.GetFormFromFile in OnInit) fetches it by number -> STAT Used.esp:000803 (ScriptStat) MODL"));
+    CHECK(Has(via("textures\\ref\\scriptstat_d.dds", "AS-DDS-002"), "script scripts\\fixer"));
+    // a form that is placed and also fetched by a script: the placement is the chain, not the script
+    CHECK(level("textures\\ref\\bothstat_d.dds", "AS-DDS-002") == "proven");
+    CHECK(via("textures\\ref\\bothstat_d.dds", "AS-DDS-002") == "REFR Used.esp:000816 -> STAT Used.esp:000807 (BothStat) MODL -> meshes\\ref\\bothstat.nif -> textures\\ref\\bothstat_d.dds");
+    // a mesh whose body is cut off is AS-NIF-002 whatever the filter, with the file mode's own detail
+    {
+        const std::string path = "meshes\\ref\\truncbody.nif";
+        CHECK(level(path.c_str(), "AS-NIF-002") == "unreferenced");
+        std::ifstream in(std::filesystem::path(w.data + skqe::platform::FromUtf8(path)), std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto probs = skqe::assets::CheckAsset("nif", reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), bytes.size(), path);
+        CHECK(probs.size() == 1 && std::string(probs[0].rule->id) == "AS-NIF-002" && Has(probs[0].detail, "blocks: truncated"));
+        auto it = m.find(path + " AS-NIF-002");
+        CHECK(it != m.end() && !probs.empty());
+        if (it != m.end() && !probs.empty()) CHECK(rep.findings.size() > 0 && Has(DetailOf(rep, path, "AS-NIF-002"), probs[0].detail));
+    }
+    CHECK(level("meshes\\actors\\z\\tagfile.hkx", "AS-HKX-003") == "unreferenced" && level("meshes\\actors\\z\\tagfile.hkx", "AS-HKX-002") == "MISSING");
     CHECK(level("textures\\ref\\dynstat_d.dds", "AS-DDS-002") == "possible-script");
     CHECK(Has(via("textures\\ref\\dynstat_d.dds", "AS-DDS-002"), "takes a computed id of Dyn.esp -> STAT Dyn.esp:000800 (DynStat) MODL"));
     // the Havok chain: IDLE.DNAM -> project -> character -> behaviour -> clip, and the ..\ in the character's animation list
@@ -364,7 +409,9 @@ inline void RunLevels(const World& w) {
     CHECK(rep.conventions[2] == 1);  // voice: one line
     CHECK(rep.conventions[3] == 1);  // terrain LOD of a worldspace that exists (the other folder has none)
     CHECK(rep.conventions[4] == 1 && rep.conventions[5] == 2);
-    CHECK(rep.scriptExact == 1 && rep.scriptPossibleRoots == 1);  // ScriptStat; Dyn.esp's one form
+    // distinct forms, however many scripts and call sites name them: ScriptStat and BothStat (two scripts each); Dyn.esp's one form
+    CHECK(rep.scriptExact == 2 && rep.scriptPossibleRoots == 1);
+    CHECK(rep.scriptPossibleRoots <= rep.winnerForms && rep.scriptExact <= rep.winnerForms);
     CHECK(rep.perLevel[static_cast<int>(skqe::assets::Loaded::NotWinner)] == 1);
     CHECK(rep.reread > 0 && rep.errors.empty());
     CHECK(rep.counts.size() == skqe::assets::AssetRules().size());
@@ -396,6 +443,52 @@ inline void RunDefaults(const World& w) {
     CHECK(m2.count("textures\\ref\\unusedstat_d.dds AS-DDS-002") == 0 && rep2.findings.size() == rep.findings.size() + 1);
     // the counts do not depend on what is shown
     CHECK(rep.counts == rep2.counts && rep.perLevel[0] == rep2.perLevel[0]);
+}
+
+// --loaded and --tier only choose what is shown: every run finds the same files with the same verdict, so the counts per check ID
+// and level are the same, and every finding a run shows is, field for field, the one the fullest run has.
+inline void RunFilters(const World& w) {
+    using skqe::assets::LoadedFilter;
+    struct Mode {
+        LoadedFilter show;
+        skqe::checks::TierSet tiers;
+    };
+    const skqe::checks::TierSet all = skqe::checks::kDefaultTiers | skqe::checks::TierBit(1);
+    std::vector<Mode> modes;
+    for (LoadedFilter f : {LoadedFilter::All, LoadedFilter::Possible, LoadedFilter::Proven})
+        for (skqe::checks::TierSet t : {all, skqe::checks::kDefaultTiers, skqe::checks::TierBit(4), skqe::checks::TierBit(3), skqe::checks::TierBit(1)})
+            modes.push_back({f, t});
+    skqe::assets::LoadedReport base;
+    std::map<std::string, Found> baseIndex;
+    std::map<std::string, std::string> baseDetail;
+    for (size_t i = 0; i < modes.size(); ++i) {
+        skqe::assets::LoadedOptions opt;
+        opt.pluginDb = w.pluginDb;
+        opt.assetsDb = w.assetsDb;
+        opt.show = modes[i].show;
+        opt.tiers = modes[i].tiers;
+        skqe::assets::LoadedReport rep;
+        std::string err;
+        CHECK(skqe::assets::CheckAssetsLoaded(opt, &rep, &err));
+        if (i == 0) {
+            base = rep;
+            baseIndex = Index(rep);
+            for (const auto& f : rep.findings) baseDetail[f.path + " " + f.rule->id] = f.detail;
+            CHECK(!base.findings.empty() && base.counts.size() == skqe::assets::AssetRules().size());
+            continue;
+        }
+        CHECK(rep.counts == base.counts && rep.byRuleLevel == base.byRuleLevel);
+        for (int l = 0; l < 7; ++l) CHECK(rep.perLevel[l] == base.perLevel[l]);
+        CHECK(rep.reread == base.reread);
+        for (const auto& f : rep.findings) {
+            const std::string key = f.path + " " + f.rule->id;
+            auto it = baseIndex.find(key);
+            CHECK(it != baseIndex.end());
+            if (it == baseIndex.end()) continue;
+            const Found& b = it->second;
+            CHECK(b.level == skqe::assets::LoadedName(f.loaded) && b.via == f.via && b.records == f.records && b.tier == f.tier && baseDetail[key] == f.detail);
+        }
+    }
 }
 
 inline void RunRefusals(const World& w) {
@@ -541,6 +634,7 @@ inline void Run() {
     Build(&w, "main");
     RunLevels(w);
     RunDefaults(w);
+    RunFilters(w);
     RunRefusals(w);
     RunCli(w);
     std::error_code ec;
