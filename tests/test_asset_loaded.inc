@@ -942,6 +942,23 @@ inline void Run() {
     RunCli(w);
     std::error_code ec;
     if (!getenv("SKQE_TEST_KEEP")) tfs::remove_all(w.dir, ec);
+    {
+        // A plugin whose path is over 260 characters (mod manager staging folders) is stat-ed by its plain path.
+        namespace fs = std::filesystem;
+        fs::path deep = fs::temp_directory_path() / L"skqe_statfile_long";
+        for (int i = 0; i < 6; ++i) deep /= std::wstring(50, L'a' + i);
+        std::error_code lec;
+        fs::create_directories(skqe::platform::LongFsPath(deep), lec);
+        const fs::path plug = deep / L"Long.esp";
+        CHECK(plug.wstring().size() > 280);
+        {
+            std::ofstream f(skqe::platform::LongFsPath(plug), std::ios::binary);
+            f << "abcdef";
+        }
+        skqe::platform::FileInfo fi;
+        CHECK(skqe::platform::StatFile(plug, &fi) && fi.size == 6 && !fi.isDir);
+        fs::remove_all(skqe::platform::LongFsPath(fs::temp_directory_path() / L"skqe_statfile_long"), lec);
+    }
     RunLinkedPlugin("hardlink", false);
     RunLinkedPlugin("symlink", true);
     // asset_refs left out: the pair is refused (the plugin database holds no record -> file names)

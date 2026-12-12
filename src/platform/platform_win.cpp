@@ -245,7 +245,9 @@ bool Stat(const std::filesystem::path& p, FileInfo* out) {
 bool StatFile(const std::filesystem::path& p, FileInfo* out) {
     // Attribute access only: no data is read, and no sharing rule of another process can refuse it. Without FILE_FLAG_OPEN_REPARSE_POINT
     // a symbolic link or junction on the way is followed to the file it names.
-    HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+    // The \\?\ form, so a path over 260 characters (a staging folder of a mod manager) opens too.
+    const std::filesystem::path longPath = p.empty() ? p : LongFsPath(p);
+    HANDLE h = CreateFileW(longPath.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     BY_HANDLE_FILE_INFORMATION bi{};
