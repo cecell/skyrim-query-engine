@@ -320,7 +320,7 @@ FactVerdict CheckFromFacts(const AssetFacts& f) {
             Add(out, kNifBad, empty ? "empty file" : status.empty() ? "no readable header" : "header: " + status);
             v.needsRead = true;
         } else if (f.game == "le") {
-            Add(out, kNifLe, f.skinStrips ? "strips in a skin partition" : "LE geometry");
+            Add(out, kNifLe, f.skinStrips ? "strips in a skin partition" : "NiTriStrips shape");  // (a read adds the other cause, if any)
             v.needsRead = true;
         } else if (f.game == "unknown") {
             Add(out, kNifOtherVersion, "not a Skyrim NIF version");

@@ -1674,7 +1674,8 @@ level (add `--tier 1-4` to see the tier 1 ones). `via`: one shortest chain from 
 The checks and their IDs are the file mode's. Findings come from the facts the assets database holds (nif game / skin strips, hkx
 pointer size and validity, dds header and size); a file the facts cannot settle (damaged or unlisted, or a mesh that may hold a
 skinned NiTriShape) is read again whatever `--loaded` and `--tier` ask for (they only choose what is shown), so every run gives a
-file the same verdict and the same counts per check ID and level. A mesh the build recorded as `nif body: truncated` is AS-NIF-002
+file the same verdict and the same counts per check ID and level. A copy of a path that does not win is read the same way (a mesh the facts call `both` may hold a skinned shape).
+A mesh the build recorded as `nif body: truncated` is AS-NIF-002
 from the facts alone. The numbers of script-fetched and possibly fetched forms count distinct forms. A chain starts at a script
 only for a form nothing else reaches; the chain of an overridden-only file names the plugin that holds the version and the one
 that overrides it. Known limits: the plugin's own script lookups through JSON, INI distributors (SPID, KID, BOS) and

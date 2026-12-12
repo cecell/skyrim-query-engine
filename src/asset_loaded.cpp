@@ -1345,12 +1345,12 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
         return opt.show == LoadedFilter::All || l == Loaded::Proven || (opt.show == LoadedFilter::Possible && l == Loaded::PossibleScript);
     };
     auto shownAt = [&](Loaded l, int ruleTier) { return permitted(l) && checks::HasTier(opt.tiers, EffTier(l, ruleTier)); };
-    // Which winners are read again: the facts could not settle them (or a mesh the facts call "both" may hold a skinned shape).
+    // Which files are read again: the facts could not settle them (or a mesh the facts call "both" may hold a skinned shape).
     // Not what --loaded and --tier ask for: those only choose what is shown, never what is found, so every run gives a file the
     // same verdict and the same counts.
     std::vector<size_t> toRead;
     for (size_t i = 0; i < cands.size(); ++i)
-        if (cands[i].winner && (cands[i].verdict.needsRead || cands[i].verdict.mayHideMore)) toRead.push_back(i);
+        if (cands[i].verdict.needsRead || cands[i].verdict.mayHideMore) toRead.push_back(i);  // (a copy another file hides is judged the way the file mode would)
     say("reading " + std::to_string(toRead.size()) + " files again");
     {
         // Groups: every file of one archive together (one open), loose files in runs.

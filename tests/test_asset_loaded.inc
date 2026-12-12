@@ -17,7 +17,7 @@ inline std::string Sz(const std::string& s) {
 }
 
 // A Skyrim NIF: a node, optionally a NiTriStrips shape (Skyrim LE's geometry), and a texture set naming `textures`.
-inline std::string LoadedNif(const std::vector<std::string>& textures, bool le, bool se = false) {
+inline std::string LoadedNif(const std::vector<std::string>& textures, bool le, bool se = false, bool skinned = false) {
     Bytes set;
     set.u32(static_cast<uint32_t>(textures.size()));
     for (const auto& t : textures) {
@@ -31,6 +31,13 @@ inline std::string LoadedNif(const std::vector<std::string>& textures, bool le, 
         types.push_back("NiTriStrips");
         bodies.push_back(Bytes().u32(0));
         kinds.push_back(static_cast<uint16_t>(types.size() - 1));
+    }
+    if (skinned) {  // a skinned NiTriShape: the layout AS-NIF-004 is about (the header says so; the file's version stays "both")
+        for (const char* t : {"NiTriShape", "NiSkinInstance"}) {
+            types.push_back(t);
+            bodies.push_back(Bytes().u32(0));
+            kinds.push_back(static_cast<uint16_t>(types.size() - 1));
+        }
     }
     if (se) {  // an SE shape: the header calls the mesh "se"
         types.push_back("BSTriShape");
@@ -267,6 +274,9 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
         WriteFile(w->data + L"meshes\\actors\\character\\animations\\openanimationreplacer\\mymod\\b.hkx", "not a packfile");
     }
     WriteFile(w->data + L"scripts\\fixer.pex", FetchScript("Fixer"));
+    // A skinned mesh in an archive that a loose copy beats: the copy does not win, but the file mode would report it
+    WriteFile(w->data + L"meshes\\ref\\skinshadow.nif", LoadedNif({}, false));
+    WriteFile(w->data + L"Over.bsa", Bsa("meshes\\ref", {{"skinshadow.nif", LoadedNif({}, false, false, true)}}));
     WriteFile(w->data + L"scripts\\fixer2.pex", FetchScript("Fixer2"));  // the same lookups again: the counts are of distinct forms
     // A mesh whose header reads and whose body is cut off (build-assets: files.error "nif body: truncated"), and a Havok tagfile:
     // nothing names them, so no filter shows them by default, yet every run must find them the same way.
@@ -372,6 +382,8 @@ inline void RunLevels(const World& w) {
         CHECK(it != m.end() && !probs.empty());
         if (it != m.end() && !probs.empty()) CHECK(rep.findings.size() > 0 && Has(DetailOf(rep, path, "AS-NIF-002"), probs[0].detail));
     }
+    // a copy that loses is judged like the file mode judges it (a skinned NiTriShape needs the file read)
+    CHECK(level("meshes\\ref\\skinshadow.nif", "AS-NIF-004") == "not-winner");
     CHECK(level("meshes\\actors\\z\\tagfile.hkx", "AS-HKX-003") == "unreferenced" && level("meshes\\actors\\z\\tagfile.hkx", "AS-HKX-002") == "MISSING");
     CHECK(level("textures\\ref\\dynstat_d.dds", "AS-DDS-002") == "possible-script");
     CHECK(Has(via("textures\\ref\\dynstat_d.dds", "AS-DDS-002"), "takes a computed id of Dyn.esp -> STAT Dyn.esp:000800 (DynStat) MODL"));
@@ -412,7 +424,7 @@ inline void RunLevels(const World& w) {
     // distinct forms, however many scripts and call sites name them: ScriptStat and BothStat (two scripts each); Dyn.esp's one form
     CHECK(rep.scriptExact == 2 && rep.scriptPossibleRoots == 1);
     CHECK(rep.scriptPossibleRoots <= rep.winnerForms && rep.scriptExact <= rep.winnerForms);
-    CHECK(rep.perLevel[static_cast<int>(skqe::assets::Loaded::NotWinner)] == 1);
+    CHECK(rep.perLevel[static_cast<int>(skqe::assets::Loaded::NotWinner)] == 2);
     CHECK(rep.reread > 0 && rep.errors.empty());
     CHECK(rep.counts.size() == skqe::assets::AssetRules().size());
 }
