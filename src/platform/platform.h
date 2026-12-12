@@ -200,6 +200,9 @@ bool ReadWholeFile(const std::filesystem::path& p, std::vector<uint8_t>* out, ui
                    int64_t* writeTime = nullptr);
 // Up to maxBytes from the start.
 bool ReadPrefix(const std::filesystem::path& p, uint64_t maxBytes, std::vector<uint8_t>* out, uint64_t* fileSize = nullptr);
+// The peak memory this process has used so far, in bytes: the peak working set on Windows, VmHWM (the peak resident set) on Linux.
+// 0 when it cannot be read, and always 0 on a system with neither (macOS, the BSDs): callers print "0" or leave the number out.
+uint64_t PeakMemoryBytes();
 // Replace `to` with `from` in one step (MoveFileExW(MOVEFILE_REPLACE_EXISTING) / rename).
 bool MoveReplacing(const std::filesystem::path& from, const std::filesystem::path& to);
 // Move or rename a file or folder; false when `to` exists (MoveFileW / rename after a check).

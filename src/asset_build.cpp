@@ -421,9 +421,12 @@ void NifNameRows(int64_t id, const asset::NifBody& body, std::vector<TableRow>* 
 //     name (wrappers in mods); not the getForm of JContainers' JMap / JArray / JFormDB, which read stored values.
 //   pex_lookups: Quest.GetQuest, Keyword.GetKeyword, any GetFormFromEditorID (editor_id), Game.GetModByName and
 //     GetLightModByName (mod_name), with the literal text when the call has one.
-void PexCallRows(int64_t id, const uint8_t* d, size_t n, std::vector<TableRow>* rows) {
+// Returns "" or, when the Papyrus reader refuses the script (its header was fine), "pex calls: <status>" for files.error: the script
+// then holds no form lookups here, and check-assets says how many scripts that is.
+std::string PexCallRows(int64_t id, const uint8_t* d, size_t n, std::vector<TableRow>* rows) {
     papyrus::pex::Script script;
-    if (papyrus::pex::read(d, n, script) != papyrus::pex::Status::Ok) return;
+    if (const papyrus::pex::Status ps = papyrus::pex::read(d, n, script); ps != papyrus::pex::Status::Ok)
+        return std::string("pex calls: ") + papyrus::pex::to_string(ps);
     int64_t idx = 0;
     for (const auto& r : papyrus::pex::find_form_refs(script)) {
         const size_t dot = r.callee.rfind('.');
@@ -470,6 +473,7 @@ void PexCallRows(int64_t id, const uint8_t* d, size_t n, std::vector<TableRow>* 
             if (pr.setter) scan(*pr.setter, object, "", std::string(script.str(pr.name)) + ".set");
         }
     }
+    return std::string();
 }
 
 // `full`: every table of build-assets (nif_refs, and the textures of the sky shaders, NiSourceTexture and the .btr / .bto LOD
@@ -580,7 +584,7 @@ std::string ReadFacts(int64_t id, const std::string& ext, const uint8_t* d, size
         if (!assets::ReadPex(d, n, &i, &err)) return err;
         rows->push_back({kPex, {Cell::Int(id), Cell::Text(i.scriptName), OptText(i.parentScript),
                                 i.parentScript.empty() ? Cell() : Cell::Text("scripts\\" + Lower(NameText(i.parentScript)) + ".pex")}});
-        if (full) PexCallRows(id, d, n, rows);
+        if (full && err.empty()) err = PexCallRows(id, d, n, rows);
         return err;
     } else if (ext == "hkx") {
         asset::HkxInfo i;
@@ -1471,6 +1475,7 @@ struct Scan {
     std::vector<Loose> files;  // root order; dbId not set
     std::unordered_map<size_t, ArchivePlanEntry> plan;
     size_t order = 0;          // plugins in the load order
+    std::string orderPlugins;  // the plugin files of the load order, one "name|size|mtime" line each (skqe_meta.load_order_plugins)
     size_t archivesInData = 0;
     std::string iniSource;
 };
@@ -1686,6 +1691,20 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
         return 1;
     }
     s->order = order.size();
+    {
+        // What check-assets compares with the plugin database's own plugins table: the same plugins, in the same order, as the
+        // same files (size and write time in unix seconds, as build-db stores them). "-" for a plugin with no file in Data.
+        std::unordered_map<std::string, const Loose*> byName;
+        for (const Loose& f : files) {
+            if (!f.inData || f.topName.empty()) continue;
+            const std::string ext = assets::SplitPath(f.path).ext;
+            if (ext == "esm" || ext == "esp" || ext == "esl") byName[Lower(f.topName)] = &f;
+        }
+        for (const std::string& name : order) {
+            auto it = byName.find(Lower(name));
+            s->orderPlugins += Lower(name) + "|" + (it == byName.end() ? std::string("-|-") : std::to_string(it->second->size) + "|" + std::to_string(it->second->mtime)) + "\n";
+        }
+    }
     std::vector<std::wstring> iniDirs;
     if (isMo2) iniDirs.push_back(mo2.profileDir);
     const std::wstring docs = DocumentsDir();
@@ -1984,6 +2003,7 @@ std::vector<std::pair<std::string, std::string>> InputMeta(const AssetOptions& o
         {"load_order_option", opt.loadOrderFile.empty() ? "" : Utf8(opt.loadOrderFile)},
         {"load_order_source", !s.loadOrderFile.empty() ? Utf8(s.loadOrderFile) : "every plugin in Data"},
         {"load_order_count", std::to_string(s.order)},
+        {"load_order_plugins", s.orderPlugins},
         {"archive_list_source", s.iniSource},
         {"hashed", opt.hash ? "1" : "0"},
         {"hardlink_matches", std::to_string(s.hardlinks)},
@@ -2123,6 +2143,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
             v.Text(1, by).Text(2, at).Text(3, by).Text(4, at).Int(5, kAssetSchemaVersion).Int(6, kAssetDmlVersion).Run();
         }
         putMeta("built_at", NowIso());
+        putMeta("build_stamp", opt.stamp);
         for (const auto& kv : InputMeta(opt, s)) putMeta(kv.first, kv.second);
         putMeta("count_files", std::to_string(w.fileRows));
         putMeta("count_paths", std::to_string(pathCount));

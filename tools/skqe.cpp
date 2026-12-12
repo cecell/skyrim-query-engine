@@ -2037,6 +2037,7 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     }
     SnapshotRun run;
     if (int rc = BeginSnapshot("build-db", "plugin", snap, opt.quiet, &opt.out, &run)) return rc;
+    if (run.standardName) opt.stamp = run.stamp;
     if (run.diagnostic) opt.phaseLog = &run.phases;
     // A first build (no --out yet) gets the early database unless --no-early.
     opt.early = early == 1 || (early == -1 && !platform::Exists(opt.out));
@@ -2394,6 +2395,7 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
     }
     SnapshotRun run;
     if (int rc = BeginSnapshot("build-assets", "assets", snap, opt.quiet, &opt.out, &run)) return rc;
+    if (run.standardName) opt.stamp = run.stamp;
     if (run.diagnostic) opt.phaseLog = &run.phases;
     std::string err;
     if (opt.staging == L"auto") {

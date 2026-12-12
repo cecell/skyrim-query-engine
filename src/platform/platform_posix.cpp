@@ -528,6 +528,21 @@ bool ReadPrefix(const fs::path& p, uint64_t maxBytes, std::vector<uint8_t>* out,
     return true;
 }
 
+uint64_t PeakMemoryBytes() {
+#ifdef __linux__
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    uint64_t kb = 0;
+    while (fgets(line, sizeof line, f))
+        if (strncmp(line, "VmHWM:", 6) == 0) kb = strtoull(line + 6, nullptr, 10);
+    fclose(f);
+    return kb * 1024;
+#else
+    return 0;  // macOS and the BSDs: no cheap peak-RSS source here (getrusage's unit differs); callers treat 0 as "unknown"
+#endif
+}
+
 bool MoveReplacing(const fs::path& from, const fs::path& to) { return rename(Native(from).c_str(), Native(to).c_str()) == 0; }
 
 bool MoveNoCopy(const fs::path& from, const fs::path& to) {

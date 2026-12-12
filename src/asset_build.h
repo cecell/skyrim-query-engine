@@ -31,6 +31,7 @@ struct AssetOptions {
     bool hash = false;           // SHA-256 of every file (packed: of its unpacked bytes)
     int threads = 0;             // 0 = one per logical core, minus the writer
     bool quiet = false;
+    std::string stamp;           // the snapshot stamp of the file name (skqe_meta.build_stamp); empty when the file has no standard name
     // When set, every progress line ("[  1.23s] committed") is also appended here, quiet or not (the stats file's phases).
     std::vector<std::string>* phaseLog = nullptr;
 };

@@ -24,12 +24,6 @@
 #include "platform/sqlite_open.h"
 #include "sqlite3.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#include <psapi.h>
-#pragma comment(lib, "psapi.lib")
-#endif
-
 namespace skqe {
 namespace assets {
 
@@ -223,6 +217,43 @@ bool CheckLoadedPair(const std::wstring& pluginDb, const std::wstring& assetsDb,
             return false;
         }
     }
+    // The same plugin files: the assets database recorded the load order's plugins (name, size, write time) when it was built, the
+    // plugin database holds them in its plugins table (and db sync keeps that current). Two builds of one snapshot agree line for line.
+    {
+        const std::string recorded = Meta(b.h, "load_order_plugins");
+        if (recorded.empty()) {
+            *error = aName + " does not record the plugin files of its load order (it was built by a skqe before the pair check), so it cannot be matched to a plugin database: rebuild it with skqe build-assets";
+            return false;
+        }
+        std::string now;
+        std::string e;
+        Sql q(a.h, "SELECT lower(name), size, mtime FROM plugins WHERE load_order IS NOT NULL AND load_order >= 0 ORDER BY load_order", &e);
+        if (!q.ok()) {
+            *error = pName + ": " + e;
+            return false;
+        }
+        while (q.Next()) now += q.S(0) + "|" + (q.Null(1) || q.Null(2) ? std::string("-|-") : std::to_string(q.I(1)) + "|" + std::to_string(q.I(2))) + "\n";
+        if (now != recorded) {
+            // Name the first line that differs.
+            size_t i = 0, j = 0, n = 0;
+            std::string line1, line2;
+            for (;; ++n) {
+                const size_t ei = now.find('\n', i), ej = recorded.find('\n', j);
+                line1 = ei == std::string::npos ? std::string() : now.substr(i, ei - i);
+                line2 = ej == std::string::npos ? std::string() : recorded.substr(j, ej - j);
+                if (ei == std::string::npos || ej == std::string::npos || line1 != line2) break;
+                i = ei + 1;
+                j = ej + 1;
+            }
+            auto show = [](const std::string& l) { return l.empty() ? std::string("(none)") : l; };
+            const std::string stamps = Meta(a.h, "build_stamp").empty() || Meta(b.h, "build_stamp").empty()
+                                           ? std::string()
+                                           : " (build stamps " + Meta(a.h, "build_stamp") + " and " + Meta(b.h, "build_stamp") + ")";
+            *error = "the two databases were not built from the same plugin files" + stamps + ": at position " + std::to_string(n + 1) + " of the load order the plugin database has " +
+                     show(line1) + " and the assets database " + show(line2) + " (name|size|write time)" + rebuildP;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -323,6 +354,7 @@ struct World {
     Files files;
     std::vector<RecFile> recFiles;
     std::vector<ConvSeed> convs;
+    std::vector<uint32_t> convOfFileOff, convOfFile;  // convs indexes by file (CSR), so a count looks only at the files it reached
     std::vector<uint32_t> fileOff, fileTo, revOff, revTo;  // file -> file, and back
     std::vector<uint32_t> recOfFile, recOfFileOff;         // recFiles indexes by file
     FileBfs proven, possibleBfs, unusedBfs, overriddenBfs;
@@ -397,7 +429,7 @@ bool LoadEdges(sqlite3* h, World* w, std::string* error) {
         if (p.Next()) qnamPath = p.I(0);
     }
     const uint16_t dialType = f.TypeId("DIAL");
-    Sql q(h, "SELECT form_id, ref_key, path_id FROM t_form_refs", error);
+    Sql q(h, "SELECT form_id, ref_key, path_id FROM t_form_refs ORDER BY form_id", error);
     if (!q.ok()) return false;
     g.to.reserve(f.size() * 2);
     size_t p = 0;
@@ -635,7 +667,8 @@ bool ScriptRoots(sqlite3* ph, sqlite3* ah, World* w, std::vector<uint32_t>* exac
     while (l.Next()) {
         const std::string script = l.S(0), callee = l.S(1), arg = l.Null(2) ? "" : l.S(2), archivePlugin = l.Null(3) ? "" : l.S(3);
         if (!arg.empty()) {
-            byEdid.Text(1, arg).Text(2, callee == "Quest.GetQuest" ? "QUST" : callee == "Keyword.GetKeyword" ? "KYWD" : "");
+            const std::string lc = Lower(callee);  // (the callee is the class and function as compiled: any spelling)
+            byEdid.Text(1, arg).Text(2, lc == "quest.getquest" ? "QUST" : lc == "keyword.getkeyword" ? "KYWD" : "");
             while (byEdid.Next()) {
                 const uint32_t o = f.OfKey(byEdid.I(0));
                 if (o == kNone || (f.flags[o] & kDeleted)) continue;
@@ -845,6 +878,12 @@ bool LoadFileGraph(sqlite3* ph, sqlite3* ah, World* w, std::string* error) {
             }
             w->convs.push_back(c);
         }
+        w->convOfFileOff.assign(fl.maxFile + 2, 0);
+        for (const ConvSeed& c : w->convs) ++w->convOfFileOff[c.file + 1];
+        for (size_t i = 1; i < w->convOfFileOff.size(); ++i) w->convOfFileOff[i] += w->convOfFileOff[i - 1];
+        w->convOfFile.resize(w->convs.size());
+        std::vector<uint32_t> fillC(w->convOfFileOff.begin(), w->convOfFileOff.end() - 1);
+        for (size_t i = 0; i < w->convs.size(); ++i) w->convOfFile[fillC[w->convs[i].file]++] = static_cast<uint32_t>(i);
     }
     // The four passes: what a used record reaches, what a possibly fetched one reaches, what any winning record names, what
     // only an overridden version names.
@@ -1083,10 +1122,13 @@ void CountRecords(const World& w, Loaded level, uint32_t file, int64_t* count, b
             stack.push_back(s);
         }
     }
-    for (const ConvSeed& c : w.convs) {
-        if (!seen.count(c.file)) continue;
-        if (c.rec == kNone ? (level == Loaded::Proven || level == Loaded::PossibleScript || level == Loaded::UnusedRecords) : relevant(c.rec))
-            recs.insert(c.rec == kNone ? ((static_cast<int64_t>(1) << 60) | c.kind) : static_cast<int64_t>(c.rec));
+    for (uint32_t sf : seen) {
+        if (sf + 1 >= w.convOfFileOff.size()) continue;
+        for (uint32_t e = w.convOfFileOff[sf]; e < w.convOfFileOff[sf + 1]; ++e) {
+            const ConvSeed& c = w.convs[w.convOfFile[e]];
+            if (c.rec == kNone ? (level == Loaded::Proven || level == Loaded::PossibleScript || level == Loaded::UnusedRecords) : relevant(c.rec))
+                recs.insert(c.rec == kNone ? ((static_cast<int64_t>(1) << 60) | c.kind) : static_cast<int64_t>(c.rec));
+        }
     }
     *count = static_cast<int64_t>(recs.size());
 }
@@ -1167,9 +1209,21 @@ void ReadCand(const Cand& c, const std::wstring& loosePath, const std::wstring& 
             return;
         }
     }
+    if (c.ext == "dds" && !e.compressed) {
+        // A stored texture is checked straight from the archive's mapping: the checks need the header and the file's size, not a
+        // copy of the pixels (a 16384 x 16384 texture is hundreds of MB, times 16 threads).
+        const uint8_t* data = nullptr;
+        size_t stored = 0;
+        const bsa::Status r = reader->raw(e, data, stored);
+        if (r == bsa::Status::Ok) {
+            *out = CheckAsset(c.ext, data, std::min<size_t>(stored, want), stored, c.path);
+            *ok = true;
+            return;
+        }
+    }
     uint32_t size = 0;
     bsa::Status s = reader->uncompressed_size(e, size);
-    const size_t cap = c.ext == "dds" ? (size_t{512} << 20) : want;
+    const size_t cap = c.ext == "dds" ? (size_t{512} << 20) : want;  // (a compressed texture is unpacked whole, as the file mode does)
     if (s == bsa::Status::Ok && size > cap) {
         *err = "not checked: " + std::to_string(size) + " bytes, over the " + std::to_string(cap) + " that are read";
         return;
@@ -1187,22 +1241,7 @@ void ReadCand(const Cand& c, const std::wstring& loosePath, const std::wstring& 
     *ok = true;
 }
 
-double PeakMegabytes() {
-#ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS pmc;
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
-    return 0;
-#else
-    FILE* f = fopen("/proc/self/status", "r");
-    if (!f) return 0;
-    char line[256];
-    double mb = 0;
-    while (fgets(line, sizeof line, f))
-        if (strncmp(line, "VmHWM:", 6) == 0) mb = atof(line + 6) / 1024.0;
-    fclose(f);
-    return mb;
-#endif
-}
+double PeakMegabytes() { return static_cast<double>(platform::PeakMemoryBytes()) / (1024.0 * 1024.0); }
 
 }  // namespace
 
@@ -1259,6 +1298,17 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
     for (const ConvSeed& c : w->convs) ++out->conventions[c.kind];
     say("file graph: " + std::to_string(w->recFiles.size()) + " record -> file names, " + std::to_string(w->fileTo.size()) + " file -> file names, " +
         std::to_string(w->convs.size()) + " by convention");
+    {
+        // Scripts the Papyrus reader refused (files.error 'pex calls: ...'): their GetFormFromFile / lookups are not in the database, so a
+        // form only they fetch is not rooted.
+        std::string e;
+        Sql q(adb.h, "SELECT count(*) FROM files WHERE is_winner = 1 AND error LIKE 'pex calls:%'", &e);
+        const int64_t bad = q.Next() ? q.I(0) : 0;
+        if (bad > 0)
+            out->notes.push_back(std::to_string(bad) +
+                                 " winning script(s) could not be read for their form lookups (files.error 'pex calls: ...'): a form only they fetch is not counted as loaded, "
+                                 "so some files may show as less than proven");
+    }
     if (sites.unresolved)
         out->notes.push_back(std::to_string(sites.unresolved) +
                              " script lookup(s) compute the plugin or the EditorID and sit in a script whose mod is not known (a loose script, or one in an archive no plugin "
@@ -1269,12 +1319,20 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
 
     // ---- the problem files ----
     const auto t2 = Clock::now();
-    std::unordered_map<int64_t, std::string> rootPath;
+    std::unordered_map<int64_t, std::string> rootPathMap;
     {
         Sql q(adb.h, "SELECT root_id, path FROM roots", error);
         if (!q.ok()) return false;
-        while (q.Next()) rootPath[q.I(0)] = q.S(1);
+        while (q.Next()) rootPathMap[q.I(0)] = q.S(1);
     }
+    // (The worker threads only read this map, through find(): operator[] would insert a missing root and race.)
+    const std::unordered_map<int64_t, std::string>& rootPath = rootPathMap;
+    auto fullPath = [&](int64_t root, const std::string& rel, std::wstring* out) {
+        auto r = rootPath.find(root);
+        if (r == rootPath.end()) return false;
+        *out = JoinRoot(r->second, rel);
+        return true;
+    };
     struct ArchiveRow {
         int64_t root;
         std::string path;
@@ -1382,12 +1440,20 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
                 for (size_t i : groups[g]) {
                     const Cand& c = cands[i];
                     std::wstring loose, arch;
+                    std::string missing;
                     if (c.archive) {
                         auto a = archives.find(c.archive);
-                        if (a == archives.end()) continue;
-                        arch = JoinRoot(rootPath[a->second.root], a->second.path);
-                    } else {
-                        loose = JoinRoot(rootPath[c.root], c.path);
+                        if (a == archives.end())
+                            missing = "its archive (file " + std::to_string(c.archive) + ") has no archives row in the assets database";
+                        else if (!fullPath(a->second.root, a->second.path, &arch))
+                            missing = "its archive's root (" + std::to_string(a->second.root) + ") has no roots row in the assets database";
+                    } else if (!fullPath(c.root, c.path, &loose)) {
+                        missing = "its root (" + std::to_string(c.root) + ") has no roots row in the assets database";
+                    }
+                    if (!missing.empty()) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        errs.push_back(c.path + ": " + missing);
+                        continue;
                     }
                     std::vector<AssetProblem> res;
                     bool ok = false;
@@ -1444,10 +1510,12 @@ bool CheckAssetsLoaded(const LoadedOptions& opt, LoadedReport* out, std::string*
             if (!f.shown) continue;
             if (c.archive) {
                 auto a = archives.find(c.archive);
-                f.file = a == archives.end() ? "?" : platform::ToUtf8(JoinRoot(rootPath[a->second.root], a->second.path));
+                std::wstring full;
+                f.file = a != archives.end() && fullPath(a->second.root, a->second.path, &full) ? platform::ToUtf8(full) : "?";
                 f.entry = c.path;
             } else {
-                f.file = platform::ToUtf8(JoinRoot(rootPath[c.root], c.path));
+                std::wstring full;
+                f.file = fullPath(c.root, c.path, &full) ? platform::ToUtf8(full) : "?";
             }
             f.via = Via(*w, &namer, c.level, c.file);
             CountRecords(*w, c.level, c.file, &f.records, &f.recordsCapped);

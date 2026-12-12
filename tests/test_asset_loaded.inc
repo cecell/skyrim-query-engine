@@ -88,13 +88,25 @@ inline std::string Hkx32() {
     return b;
 }
 
-// A compiled script whose OnInit makes the lookups the check is about.
-inline std::string FetchScript(const char* name) {
+// One static call of a compiled test script: Class.Function(arguments). A text argument is {kind 's', text}, a number {kind 'i', n}, a
+// variable {kind 'v', name}.
+struct CallArg {
+    char kind;
+    std::string text;
+    int32_t number = 0;
+};
+struct StaticCall {
+    std::string cls, fn;
+    std::vector<CallArg> args;
+};
+
+// A compiled script whose OnInit makes the given calls.
+inline std::string ScriptOf(const char* name, const std::vector<StaticCall>& calls) {
     namespace pex = papyrus::pex;
     pex::Script sc;
-    auto str = [&](const char* t) {
+    auto str = [&](const std::string& t) {
         pex::StrIdx i = 0;
-        sc.intern(t, i);
+        sc.intern(t.c_str(), i);
         return i;
     };
     const pex::StrIdx empty = str("");
@@ -112,16 +124,14 @@ inline std::string FetchScript(const char* name) {
     nf.name = str("OnInit");
     nf.body.returnType = str("None");
     nf.body.docString = empty;
-    auto call = [&](std::vector<pex::Value> args) {
+    for (const StaticCall& c : calls) {
         pex::Instruction ins;
         ins.op = pex::Opcode::CallStatic;
-        ins.args = {pex::Value::identifier(str("Game")), pex::Value::identifier(str("GetFormFromFile")), pex::Value::identifier(str("::temp0"))};
-        for (const auto& a : args) ins.args.push_back(a);
+        ins.args = {pex::Value::identifier(str(c.cls)), pex::Value::identifier(str(c.fn)), pex::Value::identifier(str("::temp0"))};
+        for (const CallArg& a : c.args)
+            ins.args.push_back(a.kind == 's' ? pex::Value::string(str(a.text)) : a.kind == 'i' ? pex::Value::integer(a.number) : pex::Value::identifier(str(a.text)));
         nf.body.code.push_back(ins);
-    };
-    call({pex::Value::integer(0x803), pex::Value::string(str("Used.esp"))});               // a literal: ScriptStat
-    call({pex::Value::integer(0x807), pex::Value::string(str("Used.esp"))});               // a literal for a form that is also placed: BothStat
-    call({pex::Value::identifier(str("::temp1")), pex::Value::string(str("Dyn.esp"))});   // a computed id of Dyn.esp
+    }
     st.functions.push_back(nf);
     o.states.push_back(st);
     sc.objects.push_back(o);
@@ -129,6 +139,17 @@ inline std::string FetchScript(const char* name) {
     std::string err;
     CHECK(pex::write(sc, bytes, &err) == pex::Status::Ok);
     return std::string(bytes.begin(), bytes.end());
+}
+
+inline CallArg S(const char* t) { return {'s', t, 0}; }
+inline CallArg N(uint32_t v) { return {'i', "", static_cast<int32_t>(v)}; }
+inline CallArg V(const char* t) { return {'v', t, 0}; }
+
+// The lookups of the plain script: a literal, a literal for a form that is also placed, a computed id of Dyn.esp.
+inline std::string FetchScript(const char* name) {
+    return ScriptOf(name, {{"Game", "GetFormFromFile", {N(0x803), S("Used.esp")}},
+                           {"Game", "GetFormFromFile", {N(0x807), S("Used.esp")}},
+                           {"Game", "GetFormFromFile", {V("::temp1"), S("Dyn.esp")}}});
 }
 
 inline Bytes Stat(uint32_t id, const char* edid, const char* model) {
@@ -188,7 +209,16 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     stats.add(Stat(0x805, "DeletedRefStat", "ref\\deletedref.nif"));
     stats.add(Stat(0x806, "DisabledRefStat", "ref\\disabledref.nif"));
     stats.add(Stat(0x807, "BothStat", "ref\\bothstat.nif"));
+    // the script roots: GetForm with a load order byte, a name two forms share (a quest / keyword and a static), a lookup of any type,
+    // a form only a loose script that computes its plugin names
+    stats.add(Stat(0x808, "LoadByteStat", "ref\\lbstat.nif"));
+    stats.add(Stat(0x809, "SharedName", "ref\\sharedstat.nif"));
+    stats.add(Stat(0x80A, "LooseStat", "ref\\loosestat.nif"));
+    stats.add(Stat(0x80B, "AnyStat", "ref\\anystat.nif"));
+    stats.add(Stat(0x80C, "SharedKw", "ref\\sharedkw.nif"));
     used.add(Group("STAT", 0, stats));
+    used.add(Group("QUST", 0, Rec("QUST", 0x870, Sub("EDID", Zstring("SharedName")))));
+    used.add(Group("KYWD", 0, Rec("KYWD", 0x872, Sub("EDID", Zstring("SharedKw")))));
     Bytes kids = Placed("REFR", 0x811, 0x800);
     kids.add(Placed("REFR", 0x812, 0x802));
     kids.add(Placed("ACHR", 0x813, 0x820));
@@ -217,7 +247,22 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     Bytes dyn = Header({});
     dyn.add(Group("STAT", 0, Stat(0x800, "DynStat", "ref\\dynstat.nif")));
     WriteFile(w->data + L"Dyn.esp", std::string(dyn.b.begin(), dyn.b.end()));
-    WriteFile(w->root + L"plugins.txt", "*Used.esp\r\n*Over.esp\r\n*Dyn.esp\r\n");
+    // Light.esl (a light plugin: 12-bit object IDs) and Own.esp (its archive holds a script that computes its plugin).
+    {
+        Bytes hedr;
+        hedr.f32(1.71f).u32(1).u32(0x801);
+        Bytes light = Rec("TES4", 0, Sub("HEDR", hedr), 0x200);
+        Bytes lstats = Stat(0x801, "LightStat", "ref\\lightstat.nif");
+        lstats.add(Stat(0x802, "LightMaskStat", "ref\\lightmask.nif"));
+        light.add(Group("STAT", 0, lstats));
+        WriteFile(w->data + L"Light.esl", std::string(light.b.begin(), light.b.end()));
+        Bytes own = Header({});
+        Bytes ostats = Stat(0x800, "OwnStat", "ref\\ownstat.nif");
+        ostats.add(Stat(0x801, "OwnOther", "ref\\ownother.nif"));
+        own.add(Group("STAT", 0, ostats));
+        WriteFile(w->data + L"Own.esp", std::string(own.b.begin(), own.b.end()));
+    }
+    WriteFile(w->root + L"plugins.txt", "*Used.esp\r\n*Over.esp\r\n*Dyn.esp\r\n*Light.esl\r\n*Own.esp\r\n");
 
     // Meshes and their textures (every texture is broken: DDS-002, tier 3).
     mesh("ref\\used.nif", {"ref\\used_d.dds", "ref\\inbsa_d.dds", "ref\\shadow_d.dds"});
@@ -230,6 +275,10 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     mesh("ref\\disabledref.nif", {"ref\\disabledref_d.dds"});
     mesh("ref\\dynstat.nif", {"ref\\dynstat_d.dds"});
     mesh("ref\\bothstat.nif", {"ref\\bothstat_d.dds"});
+    for (const char* t : {"lbstat", "sharedstat", "loosestat", "anystat", "sharedkw", "lightstat", "lightmask", "ownstat", "ownother"}) {
+        mesh((std::string("ref\\") + t + ".nif").c_str(), {std::string("ref\\") + t + "_d.dds"});
+        tex((std::string("ref\\") + t + "_d.dds").c_str(), DdsCut());
+    }
     mesh("ref\\headplay.nif", {"ref\\headplay_d.dds"});
     mesh("ref\\headno.nif", {"ref\\headno_d.dds"});
     mesh("ref\\orphan.nif", {}, true);  // LE geometry, named by nothing
@@ -300,12 +349,43 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     o.loadOrderFile = w->root + L"plugins.txt";
     o.quiet = true;
     if (skipAssetRefs) o.skip = {"asset_refs"};
+    o.stamp = "2026-01-01_000000";
     CHECK(BuildDb(o, &err) == 0);
+    // The scripts that need the load order bytes (the plugin database says them): GetForm / GetFormEx with the byte, a light plugin
+    // with the 0xFE slot, a 12-bit object id with junk above it, EditorID lookups (the callee in any spelling), a script that computes
+    // its plugin: one loose (its mod is unknown), one in Own.bsa (the mod is Own.esp).
+    {
+        sqlite3* h = nullptr;
+        int64_t usedByte = -1, lightSlot = -1;
+        CHECK(skqe::SqliteOpen16(w->pluginDb, &h) == SQLITE_OK);
+        if (h) {
+            sqlite3_stmt* st = nullptr;
+            CHECK(sqlite3_prepare_v2(h, "SELECT lower(name), mod_index FROM plugins", -1, &st, nullptr) == SQLITE_OK);
+            while (st && sqlite3_step(st) == SQLITE_ROW) {
+                const std::string n = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+                if (n == "used.esp") usedByte = sqlite3_column_int64(st, 1);
+                if (n == "light.esl") lightSlot = sqlite3_column_int64(st, 1);
+            }
+            sqlite3_finalize(st);
+            sqlite3_close(h);
+        }
+        CHECK(usedByte >= 0 && lightSlot >= 0);
+        WriteFile(w->data + L"scripts\\fixer3.pex",
+                  ScriptOf("Fixer3", {{"Game", "GetForm", {N(static_cast<uint32_t>(usedByte) << 24 | 0x808)}},
+                                      {"Game", "GetFormEx", {N(0xFE000000u | static_cast<uint32_t>(lightSlot) << 12 | 0x801)}},
+                                      {"Game", "GetFormFromFile", {N(0x00AB5802), S("Light.esl")}},
+                                      {"quest", "getQuest", {S("sharedname")}},
+                                      {"keyword", "getkeyword", {S("SharedKw")}},
+                                      {"Game", "GetFormFromEditorID", {S("AnyStat")}}}));
+        WriteFile(w->data + L"scripts\\loose.pex", ScriptOf("Loose", {{"Game", "GetFormFromFile", {N(0x80A), V("::pl")}}}));
+        WriteFile(w->data + L"Own.bsa", Bsa("scripts", {{"ownscript.pex", ScriptOf("OwnScript", {{"Game", "GetFormFromFile", {N(0x800), V("::pl")}}})}}));
+    }
     AssetOptions a;
     a.out = w->assetsDb;
     a.data = w->data;
     a.loadOrderFile = w->root + L"plugins.txt";
     a.quiet = true;
+    a.stamp = "2026-01-01_000000";
     CHECK(BuildAssets(a, &err) == 0);
     return true;
 }
@@ -387,6 +467,31 @@ inline void RunLevels(const World& w) {
     CHECK(level("meshes\\actors\\z\\tagfile.hkx", "AS-HKX-003") == "unreferenced" && level("meshes\\actors\\z\\tagfile.hkx", "AS-HKX-002") == "MISSING");
     CHECK(level("textures\\ref\\dynstat_d.dds", "AS-DDS-002") == "possible-script");
     CHECK(Has(via("textures\\ref\\dynstat_d.dds", "AS-DDS-002"), "takes a computed id of Dyn.esp -> STAT Dyn.esp:000800 (DynStat) MODL"));
+    // GetForm / GetFormEx: the load order byte names the plugin (Used.esp's byte; a light plugin's 0xFE slot)
+    CHECK(level("textures\\ref\\lbstat_d.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\ref\\lbstat_d.dds", "AS-DDS-002"), "(Game.GetForm in OnInit) fetches it by load order number -> STAT Used.esp:000808 (LoadByteStat) MODL -> meshes\\ref\\lbstat.nif"));
+    CHECK(level("textures\\ref\\lightstat_d.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\ref\\lightstat_d.dds", "AS-DDS-002"), "(Game.GetFormEx in OnInit) fetches it by load order number -> STAT Light.esl:000801 (LightStat) MODL"));
+    // a light plugin keeps 12 bits of the id a script names (0x00AB5802 is Light.esl:000802)
+    CHECK(level("textures\\ref\\lightmask_d.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\ref\\lightmask_d.dds", "AS-DDS-002"), "(Game.GetFormFromFile in OnInit) fetches it by number -> STAT Light.esl:000802 (LightMaskStat) MODL"));
+    // EditorID lookups: the callee in any spelling, Quest.GetQuest / Keyword.GetKeyword only find their own type (the static of the same
+    // name stays unrooted), any other lookup finds any type
+    CHECK(level("textures\\ref\\sharedstat_d.dds", "AS-DDS-002") == "unused-records");
+    CHECK(level("textures\\ref\\sharedkw_d.dds", "AS-DDS-002") == "unused-records");
+    CHECK(level("textures\\ref\\anystat_d.dds", "AS-DDS-002") == "proven");
+    CHECK(Has(via("textures\\ref\\anystat_d.dds", "AS-DDS-002"), "(Game.GetFormFromEditorID) looks it up by EditorID \"AnyStat\" -> STAT Used.esp:00080B (AnyStat) MODL"));
+    // a script that computes its plugin counts for the plugin of its own mod (the one whose archive holds it), not for the others
+    CHECK(level("textures\\ref\\ownstat_d.dds", "AS-DDS-002") == "possible-script");
+    CHECK(Has(via("textures\\ref\\ownstat_d.dds", "AS-DDS-002"), "script scripts\\ownscript.pex (Game.GetFormFromFile in OnInit) names its id and a computed plugin; its own mod's Own.esp -> STAT Own.esp:000800 (OwnStat) MODL"));
+    CHECK(level("textures\\ref\\ownother_d.dds", "AS-DDS-002") == "unused-records");
+    // a loose script has no known mod: nothing is rooted, and the note says how many lookups that is
+    CHECK(level("textures\\ref\\loosestat_d.dds", "AS-DDS-002") == "unused-records");
+    {
+        bool note = false;
+        for (const auto& n : rep.notes) note = note || n.rfind("1 script lookup(s) compute the plugin or the EditorID and sit in a script whose mod is not known", 0) == 0;
+        CHECK(note);
+    }
     // the Havok chain: IDLE.DNAM -> project -> character -> behaviour -> clip, and the ..\ in the character's animation list
     CHECK(level("meshes\\actors\\x\\animations\\clip.hkx", "AS-HKX-001") == "proven");
     CHECK(via("meshes\\actors\\x\\animations\\clip.hkx", "AS-HKX-001") ==
@@ -422,7 +527,8 @@ inline void RunLevels(const World& w) {
     CHECK(rep.conventions[3] == 1);  // terrain LOD of a worldspace that exists (the other folder has none)
     CHECK(rep.conventions[4] == 1 && rep.conventions[5] == 2);
     // distinct forms, however many scripts and call sites name them: ScriptStat and BothStat (two scripts each); Dyn.esp's one form
-    CHECK(rep.scriptExact == 2 && rep.scriptPossibleRoots == 1);
+    // (ScriptStat, BothStat, LoadByteStat, LightStat, LightMaskStat, AnyStat, the quest and the keyword; Dyn.esp's form and OwnStat)
+    CHECK(rep.scriptExact == 8 && rep.scriptPossibleRoots == 2);
     CHECK(rep.scriptPossibleRoots <= rep.winnerForms && rep.scriptExact <= rep.winnerForms);
     CHECK(rep.perLevel[static_cast<int>(skqe::assets::Loaded::NotWinner)] == 2);
     CHECK(rep.reread > 0 && rep.errors.empty());
@@ -452,7 +558,7 @@ inline void RunDefaults(const World& w) {
     CHECK(skqe::assets::CheckAssetsLoaded(opt, &rep2, &err));
     const auto m2 = Index(rep2);
     CHECK(m2.count("textures\\ref\\dynstat_d.dds AS-DDS-002") == 1 && m2.at("textures\\ref\\dynstat_d.dds AS-DDS-002").tier == 3);
-    CHECK(m2.count("textures\\ref\\unusedstat_d.dds AS-DDS-002") == 0 && rep2.findings.size() == rep.findings.size() + 1);
+    CHECK(m2.count("textures\\ref\\unusedstat_d.dds AS-DDS-002") == 0 && rep2.findings.size() == rep.findings.size() + 2);  // (DynStat and OwnStat)
     // the counts do not depend on what is shown
     CHECK(rep.counts == rep2.counts && rep.perLevel[0] == rep2.perLevel[0]);
 }
@@ -532,6 +638,54 @@ inline void RunRefusals(const World& w) {
     CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"early.db", "INSERT OR REPLACE INTO skqe_meta VALUES('build_state', 'early')"), w.assetsDb, &err) && Has(err, "early database"));
     CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"noref.db", "UPDATE skqe_meta SET value = 'itm,asset_refs' WHERE key = 'modules_not_built'"), w.assetsDb, &err) && Has(err, "--skip asset_refs"));
     CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, patched(w.assetsDb, L"notex.db", "UPDATE skqe_meta SET value = 'nif_textures' WHERE key = 'modules_not_built'"), &err) && Has(err, "--skip nif_textures"));
+    // Two snapshots of one Data folder: both databases record the plugin files of the load order (name, size, write time), and a pair
+    // whose plugin files differ is refused, whatever the load order file and the plugin count say.
+    {
+        sqlite3* h = nullptr;
+        CHECK(skqe::SqliteOpen16(w.assetsDb, &h) == SQLITE_OK);
+        std::string recorded, stamp;
+        auto one = [&](const char* sql) {
+            std::string v;
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(h, sql, -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) v = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+            sqlite3_finalize(st);
+            return v;
+        };
+        recorded = one("SELECT value FROM skqe_meta WHERE key = 'load_order_plugins'");
+        sqlite3_close(h);
+        CHECK(Has(recorded, "used.esp|") && Has(recorded, "light.esl|") && Has(recorded, "own.esp|") && Has(recorded, "\nover.esp|"));
+        CHECK(recorded.back() == '\n');
+    }
+    CHECK(!skqe::assets::CheckLoadedPair(w.pluginDb, patched(w.assetsDb, L"norec.db", "DELETE FROM skqe_meta WHERE key = 'load_order_plugins'"), &err) &&
+          Has(err, "does not record the plugin files") && Has(err, "rebuild it with skqe build-assets"));
+    CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"size.db", "UPDATE plugins SET size = size + 1 WHERE name = 'Over.esp'"), w.assetsDb, &err) &&
+          Has(err, "not built from the same plugin files") && Has(err, "over.esp|"));
+    CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"time.db", "UPDATE plugins SET mtime = mtime + 60 WHERE name = 'Dyn.esp'"), w.assetsDb, &err) &&
+          Has(err, "not built from the same plugin files") && Has(err, "dyn.esp|"));
+    CHECK(!skqe::assets::CheckLoadedPair(patched(w.pluginDb, L"order.db",
+                                                 "UPDATE plugins SET load_order = load_order + CASE name WHEN 'Over.esp' THEN 1 WHEN 'Dyn.esp' THEN -1 ELSE 0 END"),
+                                         w.assetsDb, &err) &&
+          Has(err, "not built from the same plugin files") && Has(err, "position 3"));
+    // The real thing: a mod update between the two builds (same plugins.txt, same count, same names).
+    {
+        const std::wstring over = w.data + L"Over.esp";
+        std::vector<uint8_t> keep;
+        CHECK(skqe::platform::ReadWholeFile(over, &keep));
+        Bytes upd = Header({"Used.esp"});
+        upd.add(Group("STAT", 0, Stat(0x00000802, "OverStat", "ref\\other_updated.nif")));
+        WriteFile(over, std::string(upd.b.begin(), upd.b.end()));
+        BuildOptions o;
+        o.out = w.root + L"2_plugin.db";
+        o.data = w.data;
+        o.loadOrderFile = w.root + L"plugins.txt";
+        o.quiet = true;
+        o.stamp = "2026-01-02_030405";
+        std::string berr;
+        CHECK(BuildDb(o, &berr) == 0);
+        CHECK(!skqe::assets::CheckLoadedPair(o.out, w.assetsDb, &err) && Has(err, "not built from the same plugin files") && Has(err, "over.esp|"));
+        CHECK(Has(err, "build stamps 2026-01-02_030405 and 2026-01-01_000000"));  // the stamps are in the message when both databases have one
+        WriteFile(over, std::string(keep.begin(), keep.end()));
+    }
 }
 
 inline void RunCli(const World& w) {
@@ -594,6 +748,19 @@ inline void RunCli(const World& w) {
     rc = run(pair, &out, &err);
     CHECK(rc == 1 && Has(out, "tier 4 critical  AS-HKX-001") && Has(out, "loaded: proven, 1 record(s)") && Has(out, "via: IDLE Used.esp:000850"));
     CHECK(Has(out, "loaded: proven") && Has(out, "not shown because the game does not provably load the file"));
+    // one header per check, however the findings split by level: AS-DDS-002 has proven (tier 3) and not-proven (tier 1) findings
+    rc = run(pair + L" --loaded all --tier 1-4", &out, &err);
+    CHECK(rc == 1);
+    {
+        int headers = 0, proven = 0, notProven = 0;
+        std::stringstream ss(out);
+        for (std::string line; std::getline(ss, line);) {
+            if (line.rfind("tier ", 0) == 0 && Has(line, "  AS-DDS-002  ")) ++headers;
+            proven += Has(line, "loaded: proven");
+            notProven += Has(line, "loaded: unused-records");
+        }
+        CHECK(headers == 1 && proven > 0 && notProven > 0);
+    }
     // CSV: the new columns
     const fs::path csv = w.dir / "report.csv";
     rc = run(pair + L" --csv \"" + csv.wstring() + L"\"", &out, &err);
@@ -631,6 +798,15 @@ inline void RunCli(const World& w) {
         CHECK(rc == 2 && Has(err, "--out-dir"));
         rc = run(L"--build --load-order \"" + w.root + L"plugins.txt\" --out-dir \"" + outDir.wstring() + L"\"", &out, &err);  // no Data folder anywhere
         CHECK(rc == 2 && Has(err, "--data"));
+    }
+    // the Data folder is never written: not by --build's output folder, not by the report
+    {
+        rc = run(L"--build --data \"" + dataArg + L"\" --load-order \"" + w.root + L"plugins.txt\" --out-dir \"" + dataArg + L"\\dbs\"", &out, &err);
+        CHECK(rc == 2 && Has(err, "inside the Data folder") && !tfs::exists(w.dir / "Data" / "dbs"));
+        rc = run(L"--build --data \"" + dataArg + L"\" --load-order \"" + w.root + L"plugins.txt\" --out-dir \"" + (w.dir / "built2").wstring() + L"\" --csv \"" + dataArg + L"\\r.csv\"", &out, &err);
+        CHECK(rc == 2 && Has(err, "inside --data") && !tfs::exists(w.dir / "Data" / "r.csv") && !tfs::exists(w.dir / "built2"));
+        rc = run(pair + L" --csv \"" + dataArg + L"\\r.csv\"", &out, &err);  // the pair's own Data folder, which --data would not have named
+        CHECK(rc == 2 && Has(err, "inside the Data folder the databases were built from") && !tfs::exists(w.dir / "Data" / "r.csv"));
     }
     // file mode is unchanged, but says `loaded: unknown`
     rc = run(L"\"" + w.data + L"textures\\ref\\used_d.dds\" --json", &out, &err);

@@ -172,8 +172,8 @@ std::string LoadedReportJson(const skqe::assets::LoadedReport& rep, const skqe::
 void LoadedProgress(const std::string& line) { fprintf(stderr, "check-assets: %s\n", line.c_str()); }
 
 // Builds the pair of databases a load order needs, with one stamp: the settings' Data folder and load order unless given.
-bool BuildPair(const std::wstring& data, const std::wstring& loadOrder, const std::wstring& outDir, int threads, std::wstring* pluginDb,
-               std::wstring* assetsDb) {
+bool BuildPair(const std::wstring& data, const std::wstring& loadOrder, const std::wstring& outDir, const std::wstring& csvPath, int threads,
+               std::wstring* pluginDb, std::wstring* assetsDb) {
     std::string err;
     std::string stamp;
     if (!skqe::ResolveStamp("", &stamp, &err)) {
@@ -192,6 +192,15 @@ bool BuildPair(const std::wstring& data, const std::wstring& loadOrder, const st
         return false;
     }
     if (!GuardedOutputFolder("check-assets --out-dir", dir)) return false;
+    // The Data folder itself is never written, whether or not a game folder sits above it (a copied or test Data has no exe).
+    if (eslify::InsideOrSame(fs::path(dir), fs::path(dataDir))) {
+        fprintf(stderr, "check-assets --build: --out-dir %ls is inside the Data folder (%ls), which is never written\n", PW(dir), PW(dataDir));
+        return false;
+    }
+    if (!csvPath.empty() && eslify::InsideOrSame(fs::path(csvPath), fs::path(dataDir))) {
+        fprintf(stderr, "check-assets --csv %ls: refused: it is inside the Data folder (%ls), which is never written\n", PW(csvPath), PW(dataDir));
+        return false;
+    }
     bool standard = false;
     if (!skqe::ResolveOutPath(std::wstring(), dir, "plugin", stamp, "", pluginDb, &standard, &err) || !skqe::ResolveOutPath(std::wstring(), dir, "assets", stamp, "", assetsDb, &standard, &err)) {
         fprintf(stderr, "check-assets --build: %s\n", err.c_str());
@@ -203,6 +212,7 @@ bool BuildPair(const std::wstring& data, const std::wstring& loadOrder, const st
     b.loadOrderFile = order;
     b.threads = threads;
     b.early = false;
+    b.stamp = stamp;
     fprintf(stderr, "check-assets --build: building %ls\n", PW(*pluginDb));
     if (skqe::BuildDb(b, &err) != 0) {
         fprintf(stderr, "check-assets --build: build-db failed: %s\n", err.c_str());
@@ -213,6 +223,7 @@ bool BuildPair(const std::wstring& data, const std::wstring& loadOrder, const st
     a.data = dataDir;
     a.loadOrderFile = order;
     a.threads = threads;
+    a.stamp = stamp;
     fprintf(stderr, "check-assets --build: building %ls\n", PW(*assetsDb));
     if (skqe::BuildAssets(a, &err) != 0) {
         fprintf(stderr, "check-assets --build: build-assets failed: %s\n", err.c_str());
@@ -232,6 +243,12 @@ int CmdCheckAssetsLoaded(skqe::assets::LoadedOptions opt, const std::wstring& cs
         return 2;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!csvPath.empty() && !rep.dataDir.empty() && eslify::InsideOrSame(fs::path(csvPath), fs::path(skqe::platform::FromUtf8(rep.dataDir)))) {
+        // (The Data folder the pair was built from: only known once the pair is read.)
+        fprintf(stderr, "check-assets --csv %ls: refused: it is inside the Data folder the databases were built from (%s), which is never written\n", PW(csvPath),
+                rep.dataDir.c_str());
+        return 2;
+    }
     if (!csvPath.empty()) {
         FILE* csv = skqe::platform::OpenFile(skqe::platform::LongFsPath(csvPath), "wb");
         if (!csv) {
@@ -256,8 +273,17 @@ int CmdCheckAssetsLoaded(skqe::assets::LoadedOptions opt, const std::wstring& cs
     } else {
         const auto& rules = skqe::assets::AssetRules();
         if (!summary) {
+            // One header per check: the findings come sorted by their effective tier first, so a check with proven (its own tier) and
+            // not-proven (tier 1) findings would otherwise get two headers. Group them by check, highest check tier first.
+            std::vector<const skqe::assets::LoadedFinding*> ordered;
+            for (const auto& f : rep.findings) ordered.push_back(&f);
+            std::stable_sort(ordered.begin(), ordered.end(), [](const skqe::assets::LoadedFinding* a, const skqe::assets::LoadedFinding* b) {
+                if (a->rule->tier != b->rule->tier) return a->rule->tier > b->rule->tier;
+                return a->rule < b->rule;
+            });
             const skqe::assets::AssetRule* last = nullptr;
-            for (const auto& f : rep.findings) {
+            for (const auto* fp : ordered) {
+                const auto& f = *fp;
                 if (f.rule != last) {
                     last = f.rule;
                     printf("tier %d %s  %s  %s (%" PRIu64 ")\n    %s\n", f.rule->tier, skqe::checks::TierName(f.rule->tier), last->id, last->what,
@@ -423,7 +449,7 @@ int CmdCheckAssets(const std::vector<std::wstring>& args) {
     if (dbMode) {
         lopt.tiers = opt.tiers;
         lopt.threads = opt.threads;
-        if (build && !BuildPair(opt.data, loadOrder, outDir, opt.threads, &pluginDb, &assetsDb)) return 2;
+        if (build && !BuildPair(opt.data, loadOrder, outDir, csvPath, opt.threads, &pluginDb, &assetsDb)) return 2;
         lopt.pluginDb = pluginDb;
         lopt.assetsDb = assetsDb;
         return CmdCheckAssetsLoaded(lopt, csvPath, json, summary, strict);

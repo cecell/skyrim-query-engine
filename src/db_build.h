@@ -27,6 +27,7 @@ struct BuildOptions {
     // A virtual Data's plugins (file name, the file it is): MO2's, see Mo2VirtualPlugins
     // (asset_build.h). Replaces the listing of `data`; plugins are read from these files.
     std::vector<std::pair<std::string, std::wstring>> present;
+    std::string stamp;                 // the snapshot stamp of the file name (skqe_meta.build_stamp); empty without a standard name
     std::string dataSource;            // for skqe_meta.data_source, e.g. "MO2 <instance>, profile <p>"
     // The MO2 instance and profile `present` came from. Recorded in skqe_meta (mo2_instance, mo2_profile) so that
     // db sync can rebuild the virtual Data; empty for a database not built from an MO2 setup.

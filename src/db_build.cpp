@@ -1660,11 +1660,16 @@ bool FillAssetColumns(Db& db, const Schema& schema, std::string* error) {
             const char* root = nullptr;
             bool vmad = false;
             if (!AssetColumn(t, col, &field, &root, &vmad, true) || vmad || col.kind != "text") continue;
-            ins.Text(1, t.PhysicalName() + "." + col.name).Text(2, AssetColumnType(t.rt, field, root)).Run();
+            if (!ins.Text(1, t.PhysicalName() + "." + col.name).Text(2, AssetColumnType(t.rt, field, root)).Run()) {
+                *error = std::string("st_asset_columns: ") + db.Message();
+                return false;
+            }
         }
     // The plain tables of the two fields a type table holds as JSON (FillAssetNameTables).
-    ins.Text(1, "t_stat_mnam.mnam").Text(2, "mesh").Run();
-    ins.Text(1, "t_vmad_scripts.name").Text(2, "script").Run();
+    if (!ins.Text(1, "t_stat_mnam.mnam").Text(2, "mesh").Run() || !ins.Text(1, "t_vmad_scripts.name").Text(2, "script").Run()) {
+        *error = std::string("st_asset_columns: ") + db.Message();
+        return false;
+    }
     return true;
 }
 
@@ -1684,6 +1689,10 @@ struct AssetName {
     int64_t idx;
     std::string raw, path;
 };
+
+// A child table's idx is rowIdx * kChildIdxStride + the position inside the row's JSON list, so two names never share an idx
+// unless a single cell holds more than 65,536 names.
+constexpr int64_t kChildIdxStride = 65536;
 
 // The names of one cell of an asset column (the text of the cell, `rowIdx` = the child row's idx, 0 in a type table), in
 // order: what asset_refs and the plain tables of STAT.MNAM and the VMAD script names (FillAssetNameTables) are both made
@@ -1715,7 +1724,7 @@ void CellAssetNames(const char* text, const TableDef& t, const ColumnDef& col, c
         } else if (vmad) {
             p += ".pex";
         }
-        out->push_back({listed ? (t.fs.empty() ? 0 : rowIdx * 1000) + static_cast<int64_t>(k) : rowIdx, n, p});
+        out->push_back({listed ? (t.fs.empty() ? 0 : rowIdx * kChildIdxStride) + static_cast<int64_t>(k) : rowIdx, n, p});
     }
 }
 
@@ -1736,7 +1745,10 @@ bool BuildAssetRefs(ExtraContext& c, std::string* error) {
             const char* root = nullptr;
             bool vmad = false;
             if (!AssetColumn(t, col, &field, &root, &vmad, true)) continue;
-            addPath.Text(1, t.rt).Text(2, field).Run();
+            if (!addPath.Text(1, t.rt).Text(2, field).Run()) {
+                *error = std::string("ref_paths: ") + c.db.Message();
+                return false;
+            }
             getPath.Text(1, t.rt).Text(2, field);
             int64_t pathId = sqlite3_step(getPath.st) == SQLITE_ROW ? sqlite3_column_int64(getPath.st, 0) : 0;
             sqlite3_reset(getPath.st);
@@ -1755,11 +1767,14 @@ bool BuildAssetRefs(ExtraContext& c, std::string* error) {
                         ins.Int(1, sqlite3_column_int64(q.st, 0)).Int(2, sqlite3_column_int64(q.st, 1)).Text(3, path).Int(4, pathId);
                         if (hasForm) ins.Int(5, formId);
                         else ins.Null(5);
-                        ins.Int(6, an.idx).Text(7, kind).Text(8, an.raw).Text(9, AssetBaseName(path)).Int(10, alt).Run();
+                        if (ins.Int(6, an.idx).Text(7, kind).Text(8, an.raw).Text(9, AssetBaseName(path)).Int(10, alt).Run()) return true;
+                        *error = std::string("asset_refs: ") + c.db.Message();
+                        return false;
                     };
-                    put(an.path, 0);
-                    if (!strcmp(kind, "sound") && an.path.size() > 4 && an.path.compare(an.path.size() - 4, 4, ".wav") == 0)
-                        put(an.path.substr(0, an.path.size() - 4) + ".xwm", 1);
+                    if (!put(an.path, 0)) return false;
+                    if (!strcmp(kind, "sound") && an.path.size() > 4 && an.path.compare(an.path.size() - 4, 4, ".wav") == 0 &&
+                        !put(an.path.substr(0, an.path.size() - 4) + ".xwm", 1))
+                        return false;
                 }
             }
         }
@@ -1798,8 +1813,12 @@ bool FillAssetNameTables(Db& db, const Schema& schema, bool partial, std::string
                 const int64_t formId = sqlite3_column_int64(q.st, 3);
                 CellAssetNames(text, t, col, root, vmad, sqlite3_column_int64(q.st, 4), &names);
                 for (const AssetName& an : names) {
-                    if (isMnam) mnam.Int(1, formId).Int(2, an.idx).Text(3, an.raw).Run();
-                    else vmadIns.Int(1, formId).Text(2, source).Int(3, an.idx).Text(4, an.raw).Run();
+                    const bool ok = isMnam ? mnam.Int(1, formId).Int(2, an.idx).Text(3, an.raw).Run()
+                                           : vmadIns.Int(1, formId).Text(2, source).Int(3, an.idx).Text(4, an.raw).Run();
+                    if (!ok) {
+                        *error = std::string(isMnam ? "t_stat_mnam: " : "t_vmad_scripts: ") + db.Message();
+                        return false;
+                    }
                 }
             }
         }
@@ -3057,6 +3076,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
         putMeta("schema_version", std::to_string(kSchemaVersion));
         putMeta("built_by", "skqe build-db");
         putMeta("built_at", NowIso());
+        putMeta("build_stamp", opt.stamp);
         putMeta("data_dir", Utf8(data));
         putMeta("load_order_source", !opt.plugins.empty()       ? "--plugins"
                                      : !opt.loadOrderFile.empty() ? Utf8(opt.loadOrderFile)
@@ -3406,6 +3426,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         putMeta("schema_version", std::to_string(kSchemaVersion));
         putMeta("built_by", "skqe build-db");
         putMeta("built_at", NowIso());
+        putMeta("build_stamp", opt.stamp);
         putMeta("sqlite_version", sqlite3_libversion());
         putMeta("data_dir", Utf8(data));
         putMeta("data_source", opt.dataSource.empty() ? "the Data folder" : opt.dataSource);

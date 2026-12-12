@@ -8,6 +8,7 @@
 #include <io.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -287,6 +288,12 @@ bool ReadPrefix(const std::filesystem::path& p, uint64_t maxBytes, std::vector<u
     out->resize(got);
     CloseHandle(h);
     return true;
+}
+
+uint64_t PeakMemoryBytes() {
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return 0;
+    return static_cast<uint64_t>(pmc.PeakWorkingSetSize);
 }
 
 bool MoveReplacing(const std::filesystem::path& from, const std::filesystem::path& to) {
