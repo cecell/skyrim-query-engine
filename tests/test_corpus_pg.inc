@@ -100,7 +100,7 @@ inline void Run(const std::wstring& patterns) {
         CHECK(b.exitCode == 0 && b.message.find("up to date") != std::string::npos);
         int version = 0;
         const std::string text = CorpusPgSchemaText(&version);
-        CHECK(version == 8 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "8");
+        CHECK(version == 9 && db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "9");
         // The per-type tables come from the catalog (component rec), registered in the data dictionary.
         CHECK(a.message.find("per-type tables: ") != std::string::npos && b.message.find("per-type tables up to date") != std::string::npos);
         CHECK(db.One("SELECT note FROM skyrim.schema_version WHERE component = 'rec'").rfind("layout 1; catalog ", 0) == 0);
@@ -125,16 +125,16 @@ inline void Run(const std::wstring& patterns) {
                                          "WHERE component = 'core'",
                             nullptr, &err));
         const CorpusPgSchemaResult up = CorpusPgSchema(db.conninfo, patterns);
-        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 8") == 0);
+        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 3 to 9") == 0);
         CHECK(up.message.find("stop the workers") != std::string::npos || up.message.find("Stop the workers") != std::string::npos);
-        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "8");
+        CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "9");
         CHECK(db.One(shape) == fresh);  // the upgrade steps end where schema.sql does
         CHECK(db.One("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'skyrim' AND table_name = 'file_content' "
                      "AND column_name = 'crc'") == "1");
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 9 WHERE component = 'core'", nullptr, &err));
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 10 WHERE component = 'core'", nullptr, &err));
         const CorpusPgSchemaResult newer = CorpusPgSchema(db.conninfo, patterns);
-        CHECK(newer.exitCode != 0 && newer.error.find("newer than this skqe's 8") != std::string::npos);
-        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 8 WHERE component = 'core'", nullptr, &err));
+        CHECK(newer.exitCode != 0 && newer.error.find("newer than this skqe's 9") != std::string::npos);
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.schema_version SET version = 9 WHERE component = 'core'", nullptr, &err));
         // Stopped half way (REVIEW-3): a partitioned table left with 1 of its 16 partitions is completed by the next run,
         // whether the per-type tables are recorded as up to date or not.
         const auto parts = [&](const char* t) {

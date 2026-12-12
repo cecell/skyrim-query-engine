@@ -1,5 +1,5 @@
 -- Skyrim plugin and asset data inside the NAS `corpus` database (PostgreSQL 18), schema `skyrim`.
--- Draft 3, 2026-12-09; core version 8, 2026-12-12. Design and reasons: DESIGN.md next to this file. Upgrades: SCHEMA_UPGRADE.md.
+-- Draft 3, 2026-12-09; core version 9, 2026-12-12. Design and reasons: DESIGN.md next to this file. Upgrades: SCHEMA_UPGRADE.md.
 --
 -- The `corpus` database already holds the archives and their files (schema `public`, owned by role `corpus`,
 -- kept by the nas-corpus tool): public.paths, public.archives, public.arch_out, public.nexus_dl, public.runs.
@@ -200,19 +200,29 @@ CREATE TABLE IF NOT EXISTS skyrim.file_content_gone (
     arch_id      bigint,
     data_path_id bigint,
     option       text,
+    size_bytes   bigint,                            -- the size and CRC-32 the link had: prune-orphans matches unlinked arch_out
+    crc          integer,                           -- rows against them (the same bytes re-listed under a new id)
     gone_at      timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS file_content_gone_content ON skyrim.file_content_gone (content_id);
 CREATE OR REPLACE FUNCTION skyrim.file_content_gone_log() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = skyrim, pg_temp AS $f$
 BEGIN
   IF TG_OP = 'DELETE' OR OLD.content_id IS DISTINCT FROM NEW.content_id THEN
-    INSERT INTO skyrim.file_content_gone (arch_out_id, content_id, arch_id, data_path_id, option)
-    VALUES (OLD.arch_out_id, OLD.content_id, OLD.arch_id, OLD.data_path_id, OLD.option);
+    INSERT INTO skyrim.file_content_gone (arch_out_id, content_id, arch_id, data_path_id, option, size_bytes, crc)
+    VALUES (OLD.arch_out_id, OLD.content_id, OLD.arch_id, OLD.data_path_id, OLD.option, OLD.size_bytes, OLD.crc);
   END IF;
   RETURN NULL;
 END $f$;
+REVOKE EXECUTE ON FUNCTION skyrim.file_content_gone_log() FROM PUBLIC;
 CREATE OR REPLACE TRIGGER file_content_gone_log AFTER DELETE OR UPDATE OF content_id ON skyrim.file_content
     FOR EACH ROW EXECUTE FUNCTION skyrim.file_content_gone_log();
+-- A SECURITY DEFINER function runs as its owner: never a superuser when role skyrim (the schema's owner) exists.
+DO $o$
+BEGIN
+  IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skyrim') THEN
+    ALTER FUNCTION skyrim.file_content_gone_log() OWNER TO skyrim;
+  END IF;
+END $o$;
 
 -- A BSA or BA2 (a content of kind 'bsa' / 'ba2') and its own facts.
 CREATE TABLE skyrim.bsa (
@@ -754,4 +764,4 @@ CREATE OR REPLACE VIEW skyrim.db_version AS
            (SELECT max(applied_at) FROM skyrim.schema_version) AS schema_changed_at;
 
 INSERT INTO skyrim.schema_version (component, version, note) VALUES ('docs', 1, 'skyrim.docs: task -> doc index') ON CONFLICT (component) DO NOTHING;
-INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 8, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec); 7: plugin.rec_tables; 8: plugin.is_current, extraction.is_current, extractor.note, data_version, table_status, docs, db_version, stat_mnam, vmad_scripts, nif_ref, hkx_ref, pex_form_ref, pex_lookup');
+INSERT INTO skyrim.schema_version (component, version, note) VALUES ('core', 9, 'draft 3, 2026-12-09: schema skyrim in database corpus; 4: file_content.crc; 5: plugin.decoder_version, string_table and string_entry, md5 keys, integer copy_no, tsv up to 200,000 bytes; 6: plugin_strings, t_subrecord_overflow / t_subrecord_raw (the per-type tables come from skqe: component rec); 7: plugin.rec_tables; 8: plugin.is_current, extraction.is_current, extractor.note, data_version, table_status, docs, db_version, stat_mnam, vmad_scripts, nif_ref, hkx_ref, pex_form_ref, pex_lookup; 9: removed, file_content.arch_id, file_content_gone and its trigger (prune-orphans)');

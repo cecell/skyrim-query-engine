@@ -884,45 +884,6 @@ CREATE TABLE IF NOT EXISTS skyrim.table_status (
     row_count         bigint,
     state             text CHECK (state IN ('current', 'upgrading', 'unknown'))
 );
-CREATE TABLE IF NOT EXISTS skyrim.removed (
-    removed_id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    content_id    bigint NOT NULL,
-    sha256        bytea NOT NULL,
-    kind          text NOT NULL,
-    size_bytes    bigint,
-    what          text,
-    rows_removed  bigint NOT NULL,
-    texts_removed integer NOT NULL,
-    removed_at    timestamptz NOT NULL DEFAULT now(),
-    reason        text NOT NULL,
-    source_archive text,
-    source_mod_id integer,
-    source_file_id bigint,
-    source_version text,
-    source_deleted_at timestamptz,
-    source_reason text
-);
-ALTER TABLE skyrim.file_content ADD COLUMN IF NOT EXISTS arch_id bigint;
-CREATE TABLE IF NOT EXISTS skyrim.file_content_gone (
-    arch_out_id  bigint NOT NULL,
-    content_id   bigint NOT NULL,
-    arch_id      bigint,
-    data_path_id bigint,
-    option       text,
-    gone_at      timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS file_content_gone_content ON skyrim.file_content_gone (content_id);
-CREATE OR REPLACE FUNCTION skyrim.file_content_gone_log() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = skyrim, pg_temp AS $f$
-BEGIN
-  IF TG_OP = 'DELETE' OR OLD.content_id IS DISTINCT FROM NEW.content_id THEN
-    INSERT INTO skyrim.file_content_gone (arch_out_id, content_id, arch_id, data_path_id, option)
-    VALUES (OLD.arch_out_id, OLD.content_id, OLD.arch_id, OLD.data_path_id, OLD.option);
-  END IF;
-  RETURN NULL;
-END $f$;
-CREATE OR REPLACE TRIGGER file_content_gone_log AFTER DELETE OR UPDATE OF content_id ON skyrim.file_content
-    FOR EACH ROW EXECUTE FUNCTION skyrim.file_content_gone_log();
-CREATE INDEX IF NOT EXISTS removed_sha256 ON skyrim.removed (sha256);
 CREATE TABLE IF NOT EXISTS skyrim.docs (
     task        text PRIMARY KEY,
     path        text NOT NULL,
@@ -1039,6 +1000,60 @@ CREATE OR REPLACE VIEW skyrim.db_version AS
            (SELECT version FROM skyrim.data_version WHERE component = 'strings') AS strings_reader,
            (SELECT max(applied_at) FROM skyrim.schema_version) AS schema_changed_at;
 )SQL"},
+    // 8 -> 9: what prune-orphans needs (user, 2026-12-12: orphaned rows are removed and logged): skyrim.removed, the archive of
+    // each link (file_content.arch_id: one ADD COLUMN, filled later in short batches by PgSchemaData), and the log of links
+    // that went (file_content_gone, by a trigger). A database already at core 8 (af18b93) gets them here too.
+    {8, R"SQL(
+CREATE TABLE IF NOT EXISTS skyrim.removed (
+    removed_id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    content_id    bigint NOT NULL,
+    sha256        bytea NOT NULL,
+    kind          text NOT NULL,
+    size_bytes    bigint,
+    what          text,
+    rows_removed  bigint NOT NULL,
+    texts_removed integer NOT NULL,
+    removed_at    timestamptz NOT NULL DEFAULT now(),
+    reason        text NOT NULL,
+    source_archive text,
+    source_mod_id integer,
+    source_file_id bigint,
+    source_version text,
+    source_deleted_at timestamptz,
+    source_reason text
+);
+CREATE INDEX IF NOT EXISTS removed_sha256 ON skyrim.removed (sha256);
+ALTER TABLE skyrim.file_content ADD COLUMN IF NOT EXISTS arch_id bigint;
+CREATE TABLE IF NOT EXISTS skyrim.file_content_gone (
+    arch_out_id  bigint NOT NULL,
+    content_id   bigint NOT NULL,
+    arch_id      bigint,
+    data_path_id bigint,
+    option       text,
+    size_bytes   bigint,
+    crc          integer,
+    gone_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS file_content_gone_content ON skyrim.file_content_gone (content_id);
+CREATE OR REPLACE FUNCTION skyrim.file_content_gone_log() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = skyrim, pg_temp AS $f$
+BEGIN
+  IF TG_OP = 'DELETE' OR OLD.content_id IS DISTINCT FROM NEW.content_id THEN
+    INSERT INTO skyrim.file_content_gone (arch_out_id, content_id, arch_id, data_path_id, option, size_bytes, crc)
+    VALUES (OLD.arch_out_id, OLD.content_id, OLD.arch_id, OLD.data_path_id, OLD.option, OLD.size_bytes, OLD.crc);
+  END IF;
+  RETURN NULL;
+END $f$;
+REVOKE EXECUTE ON FUNCTION skyrim.file_content_gone_log() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER file_content_gone_log AFTER DELETE OR UPDATE OF content_id ON skyrim.file_content
+    FOR EACH ROW EXECUTE FUNCTION skyrim.file_content_gone_log();
+-- A SECURITY DEFINER function runs as its owner: never a superuser when role skyrim (the schema's owner) exists.
+DO $o$
+BEGIN
+  IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skyrim') THEN
+    ALTER FUNCTION skyrim.file_content_gone_log() OWNER TO skyrim;
+  END IF;
+END $o$;
+)SQL"},
 };
 
 }  // namespace
@@ -1072,13 +1087,25 @@ bool PgSchemaData(Pg& db, const std::wstring& patterns, const CorpusPgSchemaOpti
         !RegisterVersions(db, versions, options.setDataVersions, &verMessage, error) || !FillTableStatus(db, &lines, error))
         return false;
     *message = recMessage + "\n" + verMessage;
-    // file_content.arch_id (core 8) for links made before it: the archive of each link, so a link that goes later still
-    // names it. One statement of its own (no other lock held); after the first run only links nas-corpus cannot place.
+    // file_content.arch_id (core 9) for links made before it: the archive of each link, so a link that goes later still
+    // names it. In short statements of 50,000 arch_out ids each (row locks held for well under a second, so a nas-corpus
+    // delete meets at most one batch; a lock wait past lock_timeout costs only that batch); a stopped run resumes where
+    // it was (only rows still NULL). After the first run only links whose arch_out row is gone stay NULL.
     PgResult r;
-    if (!db.Query("UPDATE skyrim.file_content fc SET arch_id = o.fk_arch FROM public.arch_out o WHERE o.id = fc.arch_out_id AND fc.arch_id IS NULL",
-                  {}, &r, error))
-        return false;
-    if (r.Affected()) *message += "\n" + std::to_string(r.Affected()) + " file_content rows got their archive (arch_id)";
+    if (!db.Query("SELECT min(arch_out_id), max(arch_out_id) FROM skyrim.file_content WHERE arch_id IS NULL", {}, &r, error)) return false;
+    if (r.Rows() && !r.Null(0, 0)) {
+        int64_t filled = 0;
+        const int64_t hi = r.Int(0, 1);
+        for (int64_t lo = r.Int(0, 0); lo <= hi; lo += 50000) {
+            PgResult u;
+            if (!db.Query("UPDATE skyrim.file_content fc SET arch_id = o.fk_arch FROM public.arch_out o WHERE o.id = fc.arch_out_id AND "
+                          "fc.arch_id IS NULL AND fc.arch_out_id >= $1 AND fc.arch_out_id < $2",
+                          {Param::Int(lo), Param::Int(lo + 50000)}, &u, error))
+                return false;
+            filled += u.Affected();
+        }
+        if (filled) *message += "\n" + std::to_string(filled) + " file_content rows got their archive (arch_id)";
+    }
     if (lines) *message += "\n" + std::to_string(lines) + " table_status lines added (state 'unknown')";
     return true;
 }
@@ -1108,7 +1135,7 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
         if (CorpusPgQuery(conninfo,
                           "SELECT a.pid::text, coalesce(a.usename, ''), coalesce(a.application_name, ''), coalesce(a.state, ''), "
                           "coalesce(a.xact_start::text, '-'), string_agg(DISTINCT c.relname || ' ' || l.mode, ', '), "
-                          "left(regexp_replace(coalesce(a.query, ''), '\s+', ' ', 'g'), 120) FROM pg_locks l JOIN pg_class c ON c.oid = "
+                          "left(regexp_replace(coalesce(a.query, ''), '\\s+', ' ', 'g'), 120) FROM pg_locks l JOIN pg_class c ON c.oid = "
                           "l.relation JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'skyrim' JOIN pg_stat_activity a ON a.pid = "
                           "l.pid WHERE l.granted AND l.pid <> pg_backend_pid() GROUP BY 1, 2, 3, 4, 5, 7 "
                           "ORDER BY 5 LIMIT 20",
@@ -2181,6 +2208,7 @@ CorpusAddResult CorpusAddImpl(const CorpusAddOptions& opt) {
     counts.Set("ref_field_new", Value::Int(fieldsNew));
     counts.Set("path_new", Value::Int(pathsNew));
     counts.Set("text_new", Value::Int(textsNew));
+    if (opt.beforeCommitForTest) opt.beforeCommitForTest();
     if (!db.Exec("COMMIT", &error)) return fail(error);
     inTx = false;
     finishStrings(static_cast<int64_t>(emitStrings.size()));

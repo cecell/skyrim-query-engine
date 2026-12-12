@@ -74,7 +74,8 @@ int CorpusUsage() {
             "  skqe corpus pg-schema [--db <conninfo>] [--set-data-versions] [--lock-timeout <seconds>]\n"
             "  skqe corpus status [--db <conninfo>] [--json] [--preflight]\n"
             "  skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact-counts] [--db <conninfo>]\n"
-            "  skqe corpus prune-orphans [--apply] [--reason <text>] [--db <conninfo>]\n"
+            "  skqe corpus prune-orphans [--apply] [--dry-run] [--reason <text>] [--grace <days>] [--max N] [--include-unlinked]\n"
+            "                            [--include-unlogged] [--db <conninfo>]\n"
             "  skqe help corpus      (full explanation)\n");
     return 2;
 }
@@ -86,7 +87,9 @@ int CorpusCommand(int argc, wchar_t** argv) {
     const std::string sub = U8(argv[2]);
     std::wstring in, out, db, reference, outPath, patterns;
     std::string target, types, kinds, format = "text", release, tableList;
-    bool exactCounts = false, preflight = false, setDataVersions = false, apply = false;
+    bool exactCounts = false, preflight = false, setDataVersions = false, apply = false, dryRun = false, includeUnlinked = false,
+         includeUnlogged = false;
+    int64_t graceDays = 7, maxContents = 1000;
     std::string reason;
     int lockTimeoutS = 5;
     std::string shareRoot = "/volume1/Games";
@@ -118,7 +121,17 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--preflight") preflight = true;
         else if (a == "--set-data-versions") setDataVersions = true;
         else if (a == "--apply") apply = true;
-        else if (a == "--dry-run") apply = false;
+        else if (a == "--dry-run") dryRun = true;
+        else if (a == "--include-unlinked") includeUnlinked = true;
+        else if (a == "--include-unlogged") includeUnlogged = true;
+        else if (a == "--grace" || a == "--max") {
+            if (!wnext(&tmp)) return CorpusUsage();
+            const std::string v = U8(tmp);
+            char* end = nullptr;
+            const long long n = strtoll(v.c_str(), &end, 10);
+            if (v.empty() || *end || n < 0) return CorpusUsage();
+            (a == "--grace" ? graceDays : maxContents) = n;
+        }
         else if (a == "--reason") { if (!wnext(&tmp)) return CorpusUsage(); reason = U8(tmp); }
         else if (a == "--lock-timeout") {
             if (!wnext(&tmp)) return CorpusUsage();
@@ -200,7 +213,12 @@ int CorpusCommand(int argc, wchar_t** argv) {
             CorpusPruneOptions po;
             po.conninfo = conninfo;
             po.apply = apply;
+            po.dryRun = dryRun;
             po.reason = reason;
+            po.graceSeconds = graceDays * 86400;
+            po.maxContents = maxContents;
+            po.includeUnlinked = includeUnlinked;
+            po.includeUnlogged = includeUnlogged;
             const CorpusPruneResult r = CorpusPgPruneOrphans(po);
             if (r.exitCode) {
                 fprintf(stderr, "corpus prune-orphans: %s\n", r.error.c_str());
@@ -504,10 +522,19 @@ skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact
   prune-orphans first). Tables with no feeders (dictionaries, bookkeeping)
   are declared for their structure only.
 
-skqe corpus prune-orphans [--apply] [--reason <text>] [--db <conninfo>]
-  Without --apply (the default; --dry-run says so too) it only counts the
+skqe corpus prune-orphans [--apply] [--dry-run] [--reason <text>] [--grace <days>] [--max N]
+                          [--include-unlinked] [--include-unlogged] [--db <conninfo>]
+  Without --apply, or with --dry-run (which always wins), it only counts the
   orphans: plugins and contents no file of the corpus holds any more (their
-  public.arch_out rows are gone). With --apply it removes each, one
+  public.arch_out rows are gone). Only what has evidence of being gone is
+  removed: a link that went (logged in file_content_gone) more than --grace
+  days ago (default 7), and no arch_out row without a link of the same size
+  and CRC (nas-corpus re-lists the same bytes under new ids; the watcher
+  links them later). --apply refuses while arch_out rows newer than the
+  grace period have no link (the watcher's backlog) unless
+  --include-unlinked. Orphans with no logged link at all are kept unless
+  --include-unlogged. At most --max contents per run (default 1000, 0 = no
+  limit). With --apply it removes each, one
   transaction per content under the writers' locks, checked again first:
   its plugins and every row they have (form, form_ref, asset_ref, text_use,
   stat_mnam, vmad_scripts, the per-type tables, masters, problems, string
@@ -515,8 +542,10 @@ skqe corpus prune-orphans [--apply] [--reason <text>] [--db <conninfo>]
   and the texts nothing else refers to (their text_embedding rows go with
   them; a text another plugin or string file uses stays). Each removal is
   logged in skyrim.removed (sha256, kind, plugin names / paths it had in
-  BSAs, rows and texts removed, --reason, removed_at). Stop the writers
-  first (SCHEMA_UPGRADE.md step 10).
+  BSAs, rows and texts removed, --reason, removed_at, and the archive's
+  entry in nas-corpus's public.archive_deleted). A removed BSA's files that
+  nothing else holds go with it. Run until it removes nothing. Stop the
+  writers and the embedding job first (SCHEMA_UPGRADE.md step 10).
 
 skqe corpus add-files [--db <conninfo>] [--share-root /volume1/Games] [--threads N] [--kinds dds,nif,..] < list.tsv
   Stores the non-plugin files of the corpus, many per call. stdin: one line

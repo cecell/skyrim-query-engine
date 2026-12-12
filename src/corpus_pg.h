@@ -33,6 +33,8 @@ struct CorpusAddOptions {
     // TEST ONLY: called on the connection's thread once the content's advisory lock is held, before anything is
     // checked or decoded (two parallel adds of one file).
     std::function<void()> afterLockForTest;
+    // TEST ONLY: called in the decode transaction after every row is written (its version row held FOR SHARE), before COMMIT.
+    std::function<void()> beforeCommitForTest;
 };
 
 struct CorpusAddResult {
@@ -122,20 +124,39 @@ CorpusDeclareResult CorpusPgDeclareCurrent(const CorpusDeclareOptions& opt);
 // skqe corpus prune-orphans: removes the plugins and contents no file of the corpus holds any more (no file_content row,
 // not in a BSA that has one, not a string file a held plugin reads), with every row that depends on them: the plugin
 // tables (form, form_ref, asset_ref, text_use, stat_mnam, vmad_scripts, t_..., plugin_master, plugin_problem,
-// plugin_strings), extraction rows, asset facts, BSA listings, string files (string_table, string_entry), and the texts
-// that nothing refers to any more (their text_embedding rows go with them, by its foreign key; no other text is
-// touched). One transaction per content, under the writers' locks, re-checking that it is still an orphan; each removal is
-// logged in skyrim.removed in that transaction. Without `apply` it only counts (a dry run, nothing written).
+// plugin_strings), extraction rows, asset facts, BSA listings (and the files of a removed BSA that nothing else holds, in
+// the same transaction), string files, and the texts that nothing refers to any more (their text_embedding rows go with
+// them by its foreign key; no other text is touched). One transaction per content, under the writers' locks, checked
+// again; each removal is logged in skyrim.removed in that transaction.
+// Only what has evidence of being gone is removed: a link that went (skyrim.file_content_gone) longer ago than `grace`,
+// and no public.arch_out row without a link of the same size (and CRC when both are known): nas-corpus deletes and
+// re-inserts arch_out rows for the same bytes (a re-listed archive, a rename), and the new row is linked only when the
+// watcher hashes it. The whole run refuses while arch_out rows newer than `grace` have no link (the watcher's backlog),
+// unless includeUnlinked. Orphans with no logged link at all (made before the log, or added from outside the share) are
+// counted apart and removed only with includeUnlogged. At most maxContents per run (BSA files removed with their BSA
+// count too). Without `apply`, or with dryRun, it only counts.
 struct CorpusPruneOptions {
     std::string conninfo;
-    bool apply = false;      // --apply: remove (default: count only)
-    std::string reason;      // skyrim.removed.reason ('' = "orphan: its files are gone from public.arch_out")
+    bool apply = false;              // --apply: remove (default: count only)
+    bool dryRun = false;             // --dry-run: count only, whatever else is given
+    std::string reason;              // skyrim.removed.reason ('' = "orphan: its files are gone from public.arch_out")
+    int64_t graceSeconds = 7 * 86400;  // --grace <days>
+    int64_t maxContents = 1000;      // --max N (0 = no limit)
+    bool includeUnlinked = false;    // --include-unlinked: run although recent arch_out rows have no link
+    bool includeUnlogged = false;    // --include-unlogged: also remove orphans with no logged link
 };
 struct CorpusPruneResult {
     int exitCode = 0;
     std::string error;
     std::string message;
-    int64_t plugins = 0, contents = 0, texts = 0, rows = 0, skipped = 0;  // removed (or, dry run, found); skipped = held again meanwhile
+    // removed (or, dry run, removable); members = files of removed BSAs removed with them
+    int64_t plugins = 0, contents = 0, members = 0, texts = 0, rows = 0;
+    int64_t skipped = 0;          // held again meanwhile, or a held plugin still reads it
+    int64_t tooRecent = 0;        // its link went less than `grace` ago
+    int64_t matched = 0;          // an unlinked arch_out row has its size (and CRC): probably the same file re-listed
+    int64_t unlogged = 0;         // no logged link (kept unless includeUnlogged)
+    int64_t unlinkedRecent = 0;   // arch_out rows newer than `grace` without a link (the watcher's backlog)
+    int64_t leftOver = 0;         // removable but past maxContents
 };
 CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt);
 

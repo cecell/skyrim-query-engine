@@ -229,6 +229,12 @@ bool RegisterVersions(Pg& db, const DataVersions& v, bool force, std::string* me
             return fail();
         }
     }
+    // A change waits, before it marks anything, for every writer that holds its version row FOR SHARE (lock_timeout bounds
+    // the wait, then pg-schema names them): the stale marks below are new statements, so they see what those writers
+    // committed; writers that start meanwhile wait for this transaction and then find the new version and stop.
+    if (have.size() < 3 || have["decoder"] != v.decoder || have["assets"] != v.assets || have["strings"] != v.strings) {
+        if (!db.Query("SELECT component FROM skyrim.data_version ORDER BY component FOR UPDATE", {}, nullptr, error)) return fail();
+    }
     std::vector<std::string> said;
     bool changed = false;
     auto record = [&](const char* component, const std::string& version, int number, const std::string& note) {
@@ -537,18 +543,33 @@ CorpusStatusResult CorpusPgPreflight(const std::string& conninfo) {
         // What the 7 -> 8 upgrade creates: there already on an older schema = made by hand; CREATE ... IF NOT EXISTS keeps it as it is.
         if (core < want) {
             for (const char* o : {"data_version", "table_status", "db_version", "stat_mnam", "vmad_scripts", "nif_ref", "hkx_ref", "pex_form_ref",
-                                  "pex_lookup"}) {
+                                  "pex_lookup", "removed", "file_content_gone"}) {
                 if (!db.Query(std::string("SELECT to_regclass('skyrim.") + o + "') IS NOT NULL", {}, &r, &error)) return fail(error);
                 if (r.Text(0, 0) == "t")
                     line("WARN", std::string("skyrim.") + o + " is there already (made by hand?): the upgrade keeps it as it is; compare it with "
                                                                "schema.sql before the upgrade");
             }
             if (!db.Query("SELECT table_name || '.' || column_name FROM information_schema.columns WHERE table_schema = 'skyrim' AND "
-                          "((table_name IN ('plugin', 'extraction') AND column_name = 'is_current') OR (table_name = 'extractor' AND column_name = 'note'))",
+                          "((table_name IN ('plugin', 'extraction') AND column_name = 'is_current') OR (table_name = 'extractor' AND column_name = 'note') "
+                          "OR (table_name = 'file_content' AND column_name = 'arch_id'))",
                           {}, &r, &error))
                 return fail(error);
             for (int i = 0; i < r.Rows(); ++i) line("WARN", "column skyrim." + r.Text(i, 0) + " is there already (made by hand?)");
+            if (!db.Query("SELECT (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace AND n.nspname = 'skyrim' WHERE "
+                          "p.proname = 'file_content_gone_log'), (SELECT count(*) FROM pg_trigger WHERE tgname = 'file_content_gone_log')",
+                          {}, &r, &error))
+                return fail(error);
+            if (r.Int(0, 0)) line("WARN", "function skyrim.file_content_gone_log is there already: the upgrade replaces it");
+            if (r.Int(0, 1)) line("WARN", "trigger file_content_gone_log is there already: the upgrade replaces it");
         }
+        // The tables the upgrade alters or puts a trigger on need their owner.
+        if (!db.Query("SELECT c.relname, pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = "
+                      "'skyrim' WHERE c.relname IN ('plugin', 'extraction', 'extractor', 'file_content', 'schema_version') ORDER BY 1",
+                      {}, &r, &error))
+            return fail(error);
+        for (int i = 0; i < r.Rows(); ++i)
+            if (r.Text(i, 1) != me)
+                line("STOP", "skyrim." + r.Text(i, 0) + " belongs to " + r.Text(i, 1) + ", not " + me + ": the upgrade alters it (run pg-schema as its owner)");
         // skyrim.docs: its definition and owner (the upgrade comments it only when it has no comment, which needs ownership).
         if (!db.Query("SELECT pg_get_userbyid(c.relowner), coalesce(obj_description(c.oid, 'pg_class'), ''), (SELECT string_agg(a.attname || ' ' || "
                       "format_type(a.atttypid, a.atttypmod) || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END, ', ' ORDER BY a.attnum) FROM "
@@ -586,15 +607,44 @@ CorpusStatusResult CorpusPgPreflight(const std::string& conninfo) {
                                  "): the carry treats them alike; a test or override build may have written some");
             }
     }
-    // Long-open transactions and sessions holding locks in schema skyrim: the upgrade's ALTERs would wait for them.
-    if (!db.Query("SELECT a.pid::text, coalesce(a.usename, ''), coalesce(a.application_name, ''), coalesce(a.state, ''), a.xact_start::text, "
-                  "left(regexp_replace(coalesce(a.query, ''), '\\s+', ' ', 'g'), 120) FROM pg_stat_activity a WHERE a.datname = current_database() "
-                  "AND a.pid <> pg_backend_pid() AND a.xact_start < now() - interval '1 minute' ORDER BY a.xact_start",
+    // The role: a SECURITY DEFINER function belongs to whoever runs pg-schema; a superuser hands it to role skyrim when that
+    // role exists.
+    if (!db.Query("SELECT rolsuper, EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skyrim') FROM pg_roles WHERE rolname = current_user", {}, &r,
+                  &error))
+        return fail(error);
+    if (r.Rows() && r.Text(0, 0) == "t")
+        line(r.Text(0, 1) == "t" ? "info" : "WARN", me + " is a superuser: " +
+                                                       (r.Text(0, 1) == "t" ? std::string("pg-schema gives the trigger function to role skyrim")
+                                                                            : std::string("the SECURITY DEFINER trigger function would belong to it (run as the schema's owner)")));
+    // nas-corpus's side: arch_out.fk_arch (file_content.arch_id comes from it), and its log of deleted archives.
+    if (!db.Query("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'arch_out' AND column_name = "
+                  "'fk_arch'), to_regclass('public.archive_deleted') IS NOT NULL, CASE WHEN to_regclass('public.archive_deleted') IS NULL THEN false "
+                  "ELSE has_table_privilege('public.archive_deleted', 'SELECT') END",
+                  {}, &r, &error))
+        return fail(error);
+    if (r.Text(0, 0) != "t") line("STOP", "public.arch_out has no column fk_arch (file_content.arch_id is filled from it)");
+    if (r.Text(0, 1) != "t") line("info", "public.archive_deleted is not there: prune-orphans leaves the source fields of skyrim.removed empty");
+    else if (r.Text(0, 2) != "t") line("WARN", me + " may not SELECT public.archive_deleted: prune-orphans would fail (GRANT SELECT)");
+    else line("info", "public.archive_deleted is readable");
+    // Writers of skqe still connected (stop them: SCHEMA_UPGRADE.md step 6), whatever their age.
+    if (!db.Query("SELECT a.pid::text, a.application_name, coalesce(a.state, ''), coalesce(a.xact_start::text, '-') FROM pg_stat_activity a WHERE "
+                  "a.datname = current_database() AND a.pid <> pg_backend_pid() AND a.application_name LIKE 'skqe%' ORDER BY 1",
                   {}, &r, &error))
         return fail(error);
     for (int i = 0; i < r.Rows(); ++i)
-        line("STOP", "transaction open since " + r.Text(i, 4) + ": pid " + r.Text(i, 0) + " (" + r.Text(i, 1) + ", " + r.Text(i, 2) + ", " +
-                         r.Text(i, 3) + "): " + r.Text(i, 5));
+        line("STOP", "a skqe session is connected: pid " + r.Text(i, 0) + " (" + r.Text(i, 1) + ", " + r.Text(i, 2) + ", transaction since " +
+                         r.Text(i, 3) + ")");
+    // Long-open transactions and sessions holding locks in schema skyrim: the upgrade's ALTERs would wait for them.
+    // (Autovacuum workers yield to the ALTERs: shown as information.)
+    if (!db.Query("SELECT a.pid::text, coalesce(a.usename, ''), coalesce(a.application_name, ''), coalesce(a.state, ''), a.xact_start::text, "
+                  "left(regexp_replace(coalesce(a.query, ''), '\\s+', ' ', 'g'), 120), coalesce(a.backend_type, '') FROM pg_stat_activity a WHERE "
+                  "a.datname = current_database() AND a.pid <> pg_backend_pid() AND a.xact_start < now() - interval '1 minute' ORDER BY a.xact_start",
+                  {}, &r, &error))
+        return fail(error);
+    for (int i = 0; i < r.Rows(); ++i)
+        line(r.Text(i, 6) == "client backend" ? "STOP" : "info", "transaction open since " + r.Text(i, 4) + ": pid " + r.Text(i, 0) + " (" +
+                                                                    r.Text(i, 6) + ", " + r.Text(i, 1) + ", " + r.Text(i, 2) + ", " + r.Text(i, 3) +
+                                                                    "): " + r.Text(i, 5));
     if (!db.Query("SELECT l.pid::text, string_agg(DISTINCT c.relname || ' ' || l.mode, ', ') FROM pg_locks l JOIN pg_class c ON c.oid = "
                   "l.relation JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'skyrim' WHERE l.granted AND l.pid <> "
                   "pg_backend_pid() GROUP BY 1 ORDER BY 1",
@@ -726,6 +776,160 @@ CorpusDeclareResult CorpusPgDeclareCurrent(const CorpusDeclareOptions& opt) {
     return res;
 }
 
+namespace {
+
+// What nas-corpus's log says about the archive a content's lost links were in (the newest entry), else NULLs.
+std::vector<Param> SourceOf(Pg& db, int64_t id, bool archiveLog, std::string* error, bool* ok) {
+    std::vector<Param> src(6, Param::Null());
+    *ok = true;
+    if (!archiveLog) return src;
+    PgResult d;
+    if (!db.Query("SELECT coalesce(d.path || '/', '') || coalesce(d.file_name, ''), d.mod_id, d.file_id, d.version, d.deleted_at, d.reason "
+                  "FROM skyrim.file_content_gone g JOIN public.archive_deleted d ON d.arch_id = g.arch_id WHERE g.content_id = $1 "
+                  "ORDER BY d.deleted_at DESC, d.id DESC LIMIT 1",
+                  {Param::Int(id)}, &d, error)) {
+        *ok = false;
+        return src;
+    }
+    if (d.Rows())
+        for (int c = 0; c < 6; ++c) src[static_cast<size_t>(c)] = d.Null(0, c) ? Param::Null() : Param(d.Text(0, c));
+    return src;
+}
+
+// Removes one orphan content inside the caller's transaction (its locks held, its orphan state checked): its plugins with
+// every row, its own rows, the texts only they used; logs it in skyrim.removed. False with *error on a database error;
+// *kept true when a held plugin still reads it as a string file (nothing removed).
+bool RemoveContent(Pg& db, int64_t id, const std::string& reason, const std::string& whatExtra, const std::vector<Param>& src, int64_t* plugins,
+                   int64_t* rowsOut, int64_t* textsOut, bool* kept, std::string* error) {
+    *kept = false;
+    PgResult r;
+    // A held plugin reading it as a string file (text_use or plugin_strings): kept, whatever OrphanSql said.
+    if (!db.Query("SELECT (SELECT count(*) FROM skyrim.text_use u JOIN skyrim.plugin p USING (plugin_id) WHERE u.strings_content_id = $1 AND " +
+                      HeldSql("p.content_id") + ") + (SELECT count(*) FROM skyrim.plugin_strings ps JOIN skyrim.plugin p USING (plugin_id) WHERE "
+                      "ps.content_id = $1 AND " + HeldSql("p.content_id") + ")",
+                  {Param::Int(id)}, &r, error))
+        return false;
+    if (r.Int(0, 0) > 0) {
+        *kept = true;
+        return true;
+    }
+    if (!db.Query("SELECT sha256, kind, size_bytes FROM skyrim.content WHERE content_id = $1", {Param::Int(id)}, &r, error)) return false;
+    if (r.Rows() == 0) {
+        *kept = true;
+        return true;
+    }
+    const std::string sha = r.Text(0, 0), kind = r.Text(0, 1);
+    const Param size = r.Null(0, 2) ? Param::Null() : Param(r.Text(0, 2));
+    int64_t rows = 0;
+    auto del = [&](const std::string& sql) -> bool {
+        PgResult d;
+        if (!db.Query(sql, {Param::Int(id)}, &d, error)) return false;
+        rows += d.Affected();
+        return true;
+    };
+    // What it was: its plugin names, the paths it had in BSAs, the files it was (the links that went).
+    PgResult w;
+    if (!db.Query("SELECT (SELECT string_agg(n.name, ', ' ORDER BY n.name) FROM skyrim.plugin p JOIN skyrim.plugin_name n USING (name_id) "
+                  "WHERE p.content_id = $1), (SELECT string_agg(x.path, '; ' ORDER BY x.path) FROM (SELECT DISTINCT pa.path FROM "
+                  "skyrim.bsa_file bf JOIN skyrim.path pa USING (path_id) WHERE bf.content_id = $1 LIMIT 20) x), "
+                  "(SELECT string_agg(x.f, '; ' ORDER BY x.f) FROM (SELECT DISTINCT coalesce(g.option || '/', '') || coalesce(pa.path, '(not game "
+                  "data)') || ' (arch_out ' || g.arch_out_id || ')' AS f FROM skyrim.file_content_gone g LEFT JOIN skyrim.path pa ON pa.path_id = "
+                  "g.data_path_id WHERE g.content_id = $1 LIMIT 20) x)",
+                  {Param::Int(id)}, &w, error))
+        return false;
+    std::string what;
+    if (!w.Null(0, 0)) what = "plugin " + w.Text(0, 0);
+    if (!w.Null(0, 1)) what += (what.empty() ? "" : "; ") + std::string("in a BSA as ") + w.Text(0, 1);
+    if (!w.Null(0, 2)) what += (what.empty() ? "" : "; ") + std::string("files ") + w.Text(0, 2);
+    if (!whatExtra.empty()) what += (what.empty() ? "" : "; ") + whatExtra;
+    if (!db.Exec("DELETE FROM skqe_prune_text", error)) return false;
+    // Its plugins, with every row they have (the per-type rows by the tables they recorded, else every t_ table).
+    PgResult ps;
+    if (!db.Query("SELECT plugin_id, rec_tables FROM skyrim.plugin WHERE content_id = $1 ORDER BY plugin_id", {Param::Int(id)}, &ps, error))
+        return false;
+    for (int i = 0; i < ps.Rows(); ++i) {
+        const int64_t pid = ps.Int(i, 0);
+        std::vector<std::string> tables;
+        if (!ps.Null(i, 1)) {
+            std::string a = ps.Text(i, 1), cur;
+            for (char ch : a.substr(1, a.size() >= 2 ? a.size() - 2 : 0)) {
+                if (ch == ',') {
+                    tables.push_back(cur);
+                    cur.clear();
+                } else if (ch != '"') {
+                    cur += ch;
+                }
+            }
+            if (!cur.empty()) tables.push_back(cur);
+        } else {
+            PgResult all;
+            if (!db.Query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'skyrim' WHERE "
+                          "c.relname LIKE 't\\_%' AND c.relkind IN ('r', 'p') AND NOT c.relispartition",
+                          {}, &all, error))
+                return false;
+            for (int k = 0; k < all.Rows(); ++k) tables.push_back(all.Text(k, 0));
+        }
+        PgResult d;
+        if (!db.Query("INSERT INTO skqe_prune_text SELECT DISTINCT text_id FROM skyrim.text_use WHERE plugin_id = $1", {Param::Int(pid)}, nullptr,
+                      error))
+            return false;
+        for (const auto& t : tables) {
+            if (t.empty() || t.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) continue;
+            if (!db.Query("DELETE FROM skyrim." + RecQ(t) + " WHERE plugin_id = $1", {Param::Int(pid)}, &d, error)) return false;
+            rows += d.Affected();
+        }
+        for (const char* t : {"form", "form_ref", "asset_ref", "text_use", "stat_mnam", "vmad_scripts", "plugin_master", "plugin_problem",
+                              "plugin_strings", "plugin"}) {
+            if (!db.Query(std::string("DELETE FROM skyrim.") + t + " WHERE plugin_id = $1", {Param::Int(pid)}, &d, error)) return false;
+            rows += d.Affected();
+        }
+        ++*plugins;
+    }
+    // As a string file: the links of orphan plugins only (a held one keeps its rows: checked above), and their texts.
+    const std::string orphanPlugins = "plugin_id IN (SELECT p.plugin_id FROM skyrim.plugin p WHERE NOT " + HeldSql("p.content_id") + ")";
+    if (!db.Query("INSERT INTO skqe_prune_text SELECT DISTINCT text_id FROM skyrim.text_use WHERE strings_content_id = $1 AND " + orphanPlugins,
+                  {Param::Int(id)}, nullptr, error) ||
+        !db.Query("INSERT INTO skqe_prune_text SELECT text_id FROM skyrim.string_entry WHERE content_id = $1", {Param::Int(id)}, nullptr, error) ||
+        !del("DELETE FROM skyrim.text_use WHERE strings_content_id = $1 AND " + orphanPlugins) ||
+        !del("DELETE FROM skyrim.plugin_strings WHERE content_id = $1 AND " + orphanPlugins))
+        return false;
+    for (const char* sql :
+         {"DELETE FROM skyrim.string_entry WHERE content_id = $1", "DELETE FROM skyrim.string_table WHERE content_id = $1",
+          "DELETE FROM skyrim.nif_ref WHERE content_id = $1", "DELETE FROM skyrim.asset_nif_texture WHERE content_id = $1",
+          "DELETE FROM skyrim.hkx_ref WHERE content_id = $1", "DELETE FROM skyrim.asset_hkx_name WHERE content_id = $1",
+          "DELETE FROM skyrim.asset_tri_morph WHERE content_id = $1", "DELETE FROM skyrim.pex_form_ref WHERE content_id = $1",
+          "DELETE FROM skyrim.pex_lookup WHERE content_id = $1", "DELETE FROM skyrim.asset_dds WHERE content_id = $1",
+          "DELETE FROM skyrim.asset_nif WHERE content_id = $1", "DELETE FROM skyrim.asset_hkx WHERE content_id = $1",
+          "DELETE FROM skyrim.asset_audio WHERE content_id = $1", "DELETE FROM skyrim.asset_lip WHERE content_id = $1",
+          "DELETE FROM skyrim.asset_tri WHERE content_id = $1", "DELETE FROM skyrim.asset_tga WHERE content_id = $1",
+          "DELETE FROM skyrim.asset_pex WHERE content_id = $1", "DELETE FROM skyrim.asset_fact WHERE content_id = $1",
+          "DELETE FROM skyrim.extraction WHERE content_id = $1", "DELETE FROM skyrim.bsa_file WHERE bsa_id = $1",
+          "DELETE FROM skyrim.bsa WHERE content_id = $1", "DELETE FROM skyrim.bsa_file WHERE content_id = $1"})
+        if (!del(sql)) return false;
+    // The texts only these rows referred to (a text another plugin or string file uses stays; text_embedding rows go with
+    // their text through its foreign key, and only those).
+    PgResult tx;
+    if (!db.Query("DELETE FROM skyrim.text t USING (SELECT DISTINCT text_id FROM skqe_prune_text) d WHERE t.text_id = d.text_id AND NOT EXISTS "
+                  "(SELECT 1 FROM skyrim.text_use u WHERE u.text_id = t.text_id) AND NOT EXISTS (SELECT 1 FROM skyrim.string_entry e WHERE "
+                  "e.text_id = t.text_id)",
+                  {}, &tx, error) ||
+        !del("DELETE FROM skyrim.content WHERE content_id = $1"))
+        return false;
+    std::vector<Param> ins = {Param::Int(id), sha, kind, size, what.empty() ? Param::Null() : Param(PgText(what)), Param::Int(rows),
+                              Param::Int(tx.Affected()), reason};
+    ins.insert(ins.end(), src.begin(), src.end());
+    if (!db.Query("INSERT INTO skyrim.removed (content_id, sha256, kind, size_bytes, what, rows_removed, texts_removed, reason, source_archive, "
+                  "source_mod_id, source_file_id, source_version, source_deleted_at, source_reason) VALUES ($1, decode(substr($2, 3), 'hex'), $3, "
+                  "$4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                  ins, nullptr, error))
+        return false;
+    *rowsOut += rows;
+    *textsOut += tx.Affected();
+    return true;
+}
+
+}  // namespace
+
 CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
     CorpusPruneResult res;
     Pg db;
@@ -740,20 +944,53 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
         res.error = e;
         return res;
     };
+    const bool apply = opt.apply && !opt.dryRun;  // --dry-run always wins
     if (!db.Connect(opt.conninfo, &error)) return fail(error);
     PgResult r;
-    if (!db.Query("SELECT to_regclass('skyrim.removed') IS NOT NULL", {}, &r, &error)) return fail(error);
-    if (r.Text(0, 0) != "t") return fail("schema skyrim has no table removed (core version 7 or older): run skqe corpus pg-schema");
-    // The orphans now (each is checked again under the writers' locks before it goes).
-    if (!db.Query("SELECT c.content_id, c.kind, (SELECT count(*) FROM skyrim.plugin p WHERE p.content_id = c.content_id) FROM skyrim.content c WHERE " +
-                      OrphanSql("c.content_id") + " ORDER BY c.content_id",
+    if (!db.Query("SELECT to_regclass('skyrim.removed') IS NOT NULL AND to_regclass('skyrim.file_content_gone') IS NOT NULL, "
+                  "to_regclass('public.archive_deleted') IS NOT NULL, EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
+                  "'public' AND table_name = 'arch_out' AND column_name = 'out')",
                   {}, &r, &error))
         return fail(error);
-    std::vector<int64_t> ids;
+    if (r.Text(0, 0) != "t") return fail("schema skyrim has no table removed / file_content_gone (core 8 or older): run skqe corpus pg-schema");
+    const bool archiveLog = r.Text(0, 1) == "t", hasOut = r.Text(0, 2) == "t";
+    const std::string grace = std::to_string(opt.graceSeconds < 0 ? 0 : opt.graceSeconds);
+    // The arch_out rows with no link yet: the watcher's backlog, maybe the same bytes under a new id. When arch_out has no
+    // extraction time, every one counts as recent.
+    if (!db.Exec("CREATE TEMP TABLE IF NOT EXISTS skqe_prune_text (text_id bigint); DROP TABLE IF EXISTS skqe_unlinked; CREATE TEMP TABLE "
+                 "skqe_unlinked AS SELECT o.id, o.size, o.crc, " +
+                     std::string(hasOut ? "(o.out IS NULL OR o.out > now() - interval '" + grace + " seconds')" : "true") +
+                     " AS recent FROM public.arch_out o WHERE o.filename NOT LIKE '.\\_%' AND NOT EXISTS (SELECT 1 FROM skyrim.file_content fc "
+                     "WHERE fc.arch_out_id = o.id); CREATE INDEX ON skqe_unlinked (size); ANALYZE skqe_unlinked",
+                 &error))
+        return fail(error);
+    if (!db.Query("SELECT count(*) FILTER (WHERE recent) FROM skqe_unlinked", {}, &r, &error)) return fail(error);
+    res.unlinkedRecent = r.Int(0, 0);
+    // The orphans and their evidence. A file of an orphan BSA goes with its BSA (not on its own).
+    if (!db.Query("SELECT c.content_id, c.kind, (SELECT count(*) FROM skyrim.plugin p WHERE p.content_id = c.content_id), "
+                  "(SELECT max(g.gone_at) < now() - interval '" + grace + " seconds' FROM skyrim.file_content_gone g WHERE g.content_id = "
+                  "c.content_id), EXISTS (SELECT 1 FROM skyrim.file_content_gone g JOIN skqe_unlinked u ON u.size = g.size_bytes AND (g.crc IS "
+                  "NULL OR u.crc IS NULL OR u.crc = g.crc) WHERE g.content_id = c.content_id) FROM skyrim.content c WHERE " +
+                      OrphanSql("c.content_id") + " AND NOT EXISTS (SELECT 1 FROM skyrim.bsa_file bf JOIN skyrim.content b ON b.content_id = "
+                      "bf.bsa_id WHERE bf.content_id = c.content_id) ORDER BY c.content_id",
+                  {}, &r, &error))
+        return fail(error);
+    std::vector<int64_t> removable;
     std::map<std::string, int64_t> byKind;
     int64_t plugins = 0;
     for (int i = 0; i < r.Rows(); ++i) {
-        ids.push_back(r.Int(i, 0));
+        if (r.Text(i, 4) == "t") {
+            ++res.matched;
+            continue;
+        }
+        if (r.Null(i, 3)) {  // no logged link
+            ++res.unlogged;
+            if (!opt.includeUnlogged) continue;
+        } else if (r.Text(i, 3) != "t") {
+            ++res.tooRecent;
+            continue;
+        }
+        removable.push_back(r.Int(i, 0));
         ++byKind[r.Text(i, 1)];
         plugins += r.Int(i, 2);
     }
@@ -762,19 +999,28 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
         for (const auto& [kind, n] : byKind) k += (k.empty() ? "" : ", ") + kind + " " + std::to_string(n);
         return k.empty() ? std::string("none") : k;
     };
-    if (!opt.apply) {
+    auto kept = [&] {
+        return std::to_string(res.tooRecent) + " lost their file less than the grace period ago, " + std::to_string(res.matched) +
+               " match an arch_out row with no link yet (probably the same file re-listed), " + std::to_string(res.unlogged) +
+               " have no logged link" + (opt.includeUnlogged ? " (included)" : " (kept: --include-unlogged)");
+    };
+    const std::string backlog = std::to_string(res.unlinkedRecent) + " arch_out rows newer than the grace period have no link yet (the watcher's "
+                                                                     "backlog: add them first, or --include-unlinked)";
+    if (!apply) {
         res.plugins = plugins;
-        res.contents = static_cast<int64_t>(ids.size());
-        res.message = "dry run (nothing changed): " + std::to_string(plugins) + " orphan plugins, " + std::to_string(ids.size()) +
-                      " orphan contents (" + kinds() + "); skqe corpus prune-orphans --apply --reason <why> removes them, logged in skyrim.removed";
+        res.contents = static_cast<int64_t>(removable.size());
+        res.message = "dry run (nothing changed): " + std::to_string(removable.size()) + " orphan contents to remove (" + kinds() + "; " +
+                      std::to_string(plugins) + " plugins; files of removed BSAs go with them); not removed: " + kept() +
+                      (res.unlinkedRecent ? "; --apply would refuse: " + backlog : std::string());
         return res;
     }
+    if (res.unlinkedRecent && !opt.includeUnlinked) return fail("refused (nothing changed): " + backlog);
     const std::string reason = opt.reason.empty() ? std::string("orphan: its files are gone from public.arch_out") : PgText(opt.reason);
-    // nas-corpus's log of deleted archives, when there is one (read only).
-    if (!db.Query("SELECT to_regclass('public.archive_deleted') IS NOT NULL", {}, &r, &error)) return fail(error);
-    const bool archiveLog = r.Text(0, 0) == "t";
-    if (!db.Exec("CREATE TEMP TABLE IF NOT EXISTS skqe_prune_text (text_id bigint) ON COMMIT DELETE ROWS", &error)) return fail(error);
-    for (const int64_t id : ids) {
+    for (const int64_t id : removable) {
+        if (opt.maxContents > 0 && res.contents + res.members >= opt.maxContents) {
+            ++res.leftOver;
+            continue;
+        }
         if (!db.Exec("BEGIN", &error)) return fail(error);
         inTx = true;
         // The writers' locks: add-files' bucket of this content, then corpus add's content lock (the order neither waits in
@@ -782,139 +1028,59 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
         if (!db.Query("SELECT pg_advisory_xact_lock($1::int4, (-1 - $2::bigint % 256)::int4), pg_advisory_xact_lock($1::int4, ($2::bigint % "
                       "2147483648)::int4)",
                       {Param::Int(kLockClass), Param::Int(id)}, nullptr, &error) ||
-            !db.Query("SELECT c.sha256, c.kind, c.size_bytes, " + OrphanSql("c.content_id") + " FROM skyrim.content c WHERE c.content_id = $1",
+            !db.Query("SELECT " + OrphanSql("c.content_id") + ", c.kind IN ('bsa', 'ba2') FROM skyrim.content c WHERE c.content_id = $1",
                       {Param::Int(id)}, &r, &error))
             return fail(error);
-        if (r.Rows() == 0 || r.Text(0, 3) != "t") {
+        if (r.Rows() == 0 || r.Text(0, 0) != "t") {
             ++res.skipped;
             if (!db.Exec("COMMIT", &error)) return fail(error);
             inTx = false;
             continue;
         }
-        const std::string sha = r.Text(0, 0), kind = r.Text(0, 1);
-        const Param size = r.Null(0, 2) ? Param::Null() : Param(r.Text(0, 2));
-        int64_t rows = 0;
-        auto del = [&](const std::string& sql) -> bool {
-            PgResult d;
-            if (!db.Query(sql, {Param::Int(id)}, &d, &error)) return false;
-            rows += d.Affected();
-            return true;
-        };
-        // What it was: its plugin names, the paths it had in BSAs.
-        PgResult w;
-        if (!db.Query("SELECT (SELECT string_agg(n.name, ', ' ORDER BY n.name) FROM skyrim.plugin p JOIN skyrim.plugin_name n USING (name_id) "
-                      "WHERE p.content_id = $1), (SELECT string_agg(x.path, '; ' ORDER BY x.path) FROM (SELECT DISTINCT pa.path FROM "
-                      "skyrim.bsa_file bf JOIN skyrim.path pa USING (path_id) WHERE bf.content_id = $1 LIMIT 20) x)",
-                      {Param::Int(id)}, &w, &error))
-            return fail(error);
-        std::string what;
-        if (!w.Null(0, 0)) what = "plugin " + w.Text(0, 0);
-        if (!w.Null(0, 1)) what += (what.empty() ? "" : "; ") + std::string("in a BSA as ") + w.Text(0, 1);
-        // The files it was (the links that went, file_content_gone), and the archive they were in, from nas-corpus's log.
-        PgResult g;
-        if (!db.Query("SELECT string_agg(x.f, '; ' ORDER BY x.f) FROM (SELECT DISTINCT coalesce(g.option || '/', '') || coalesce(pa.path, '(not game "
-                      "data)') || ' (arch_out ' || g.arch_out_id || ')' AS f FROM skyrim.file_content_gone g LEFT JOIN skyrim.path pa ON pa.path_id = "
-                      "g.data_path_id WHERE g.content_id = $1 LIMIT 20) x",
-                      {Param::Int(id)}, &g, &error))
-            return fail(error);
-        if (!g.Null(0, 0)) what += (what.empty() ? "" : "; ") + std::string("files ") + g.Text(0, 0);
-        std::vector<Param> src = {Param::Null(), Param::Null(), Param::Null(), Param::Null(), Param::Null(), Param::Null()};
-        if (archiveLog) {
-            PgResult d;
-            if (!db.Query("SELECT coalesce(d.path || '/', '') || coalesce(d.file_name, ''), d.mod_id, d.file_id, d.version, d.deleted_at, d.reason "
-                          "FROM skyrim.file_content_gone g JOIN public.archive_deleted d ON d.arch_id = g.arch_id WHERE g.content_id = $1 "
-                          "ORDER BY d.deleted_at DESC, d.id DESC LIMIT 1",
-                          {Param::Int(id)}, &d, &error))
+        const bool archive = r.Text(0, 1) == "t";
+        std::vector<int64_t> members;
+        if (archive) {
+            PgResult m;
+            if (!db.Query("SELECT DISTINCT content_id FROM skyrim.bsa_file WHERE bsa_id = $1 AND content_id IS NOT NULL ORDER BY 1", {Param::Int(id)},
+                          &m, &error))
                 return fail(error);
-            if (d.Rows())
-                for (int c = 0; c < 6; ++c) src[static_cast<size_t>(c)] = d.Null(0, c) ? Param::Null() : Param(d.Text(0, c));
+            for (int i = 0; i < m.Rows(); ++i) members.push_back(m.Int(i, 0));
         }
-        // Its plugins, with every row they have (the per-type rows by the tables they recorded, else every t_ table).
-        PgResult ps;
-        if (!db.Query("SELECT plugin_id, rec_tables, decoder_version FROM skyrim.plugin WHERE content_id = $1 ORDER BY plugin_id", {Param::Int(id)},
-                      &ps, &error))
-            return fail(error);
-        for (int i = 0; i < ps.Rows(); ++i) {
-            const int64_t pid = ps.Int(i, 0);
-            std::vector<std::string> tables;
-            if (!ps.Null(i, 1)) {
-                std::string a = ps.Text(i, 1), cur;
-                for (char ch : a.substr(1, a.size() >= 2 ? a.size() - 2 : 0)) {
-                    if (ch == ',') {
-                        tables.push_back(cur);
-                        cur.clear();
-                    } else if (ch != '"') {
-                        cur += ch;
-                    }
-                }
-                if (!cur.empty()) tables.push_back(cur);
-            } else {
-                PgResult all;
-                if (!db.Query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'skyrim' WHERE "
-                              "c.relname LIKE 't\\_%' AND c.relkind IN ('r', 'p') AND NOT c.relispartition",
-                              {}, &all, &error))
-                    return fail(error);
-                for (int k = 0; k < all.Rows(); ++k) tables.push_back(all.Text(k, 0));
-            }
-            PgResult d;
-            if (!db.Query("INSERT INTO skqe_prune_text SELECT DISTINCT text_id FROM skyrim.text_use WHERE plugin_id = $1", {Param::Int(pid)}, nullptr,
-                          &error))
-                return fail(error);
-            for (const auto& t : tables) {
-                if (t.empty() || t.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) continue;
-                if (!db.Query("DELETE FROM skyrim." + RecQ(t) + " WHERE plugin_id = $1", {Param::Int(pid)}, &d, &error)) return fail(error);
-                rows += d.Affected();
-            }
-            for (const char* t : {"form", "form_ref", "asset_ref", "text_use", "stat_mnam", "vmad_scripts", "plugin_master", "plugin_problem",
-                                  "plugin_strings", "plugin"}) {
-                if (!db.Query(std::string("DELETE FROM skyrim.") + t + " WHERE plugin_id = $1", {Param::Int(pid)}, &d, &error)) return fail(error);
-                rows += d.Affected();
-            }
-            ++res.plugins;
+        bool ok = true, keptIt = false;
+        const std::vector<Param> src = SourceOf(db, id, archiveLog, &error, &ok);
+        if (!ok) return fail(error);
+        if (!RemoveContent(db, id, reason, std::string(), src, &res.plugins, &res.rows, &res.texts, &keptIt, &error)) return fail(error);
+        if (keptIt) {
+            ++res.skipped;
+            if (!db.Exec("ROLLBACK", &error)) return fail(error);
+            inTx = false;
+            continue;
         }
-        // The content's own rows: as a string file, its facts, its BSA listing, its place in other orphan BSAs.
-        if (!db.Query("INSERT INTO skqe_prune_text SELECT text_id FROM skyrim.string_entry WHERE content_id = $1", {Param::Int(id)}, nullptr, &error))
-            return fail(error);
-        for (const char* sql :
-             {"DELETE FROM skyrim.text_use WHERE strings_content_id = $1", "DELETE FROM skyrim.plugin_strings WHERE content_id = $1",
-              "DELETE FROM skyrim.string_entry WHERE content_id = $1", "DELETE FROM skyrim.string_table WHERE content_id = $1",
-              "DELETE FROM skyrim.nif_ref WHERE content_id = $1", "DELETE FROM skyrim.asset_nif_texture WHERE content_id = $1",
-              "DELETE FROM skyrim.hkx_ref WHERE content_id = $1", "DELETE FROM skyrim.asset_hkx_name WHERE content_id = $1",
-              "DELETE FROM skyrim.asset_tri_morph WHERE content_id = $1", "DELETE FROM skyrim.pex_form_ref WHERE content_id = $1",
-              "DELETE FROM skyrim.pex_lookup WHERE content_id = $1", "DELETE FROM skyrim.asset_dds WHERE content_id = $1",
-              "DELETE FROM skyrim.asset_nif WHERE content_id = $1", "DELETE FROM skyrim.asset_hkx WHERE content_id = $1",
-              "DELETE FROM skyrim.asset_audio WHERE content_id = $1", "DELETE FROM skyrim.asset_lip WHERE content_id = $1",
-              "DELETE FROM skyrim.asset_tri WHERE content_id = $1", "DELETE FROM skyrim.asset_tga WHERE content_id = $1",
-              "DELETE FROM skyrim.asset_pex WHERE content_id = $1", "DELETE FROM skyrim.asset_fact WHERE content_id = $1",
-              "DELETE FROM skyrim.extraction WHERE content_id = $1", "DELETE FROM skyrim.bsa_file WHERE bsa_id = $1",
-              "DELETE FROM skyrim.bsa WHERE content_id = $1", "DELETE FROM skyrim.bsa_file WHERE content_id = $1"})
-            if (!del(sql)) return fail(error);
-        // The texts only these rows referred to (a text another plugin or string file uses stays; text_embedding rows go
-        // with their text through its foreign key, and only those).
-        PgResult tx;
-        if (!db.Query("DELETE FROM skyrim.text t USING (SELECT DISTINCT text_id FROM skqe_prune_text) d WHERE t.text_id = d.text_id AND NOT EXISTS "
-                      "(SELECT 1 FROM skyrim.text_use u WHERE u.text_id = t.text_id) AND NOT EXISTS (SELECT 1 FROM skyrim.string_entry e WHERE "
-                      "e.text_id = t.text_id)",
-                      {}, &tx, &error) ||
-            !del("DELETE FROM skyrim.content WHERE content_id = $1"))
-            return fail(error);
-        std::vector<Param> ins = {Param::Int(id), sha, kind, size, what.empty() ? Param::Null() : Param(PgText(what)), Param::Int(rows),
-                                  Param::Int(tx.Affected()), reason};
-        ins.insert(ins.end(), src.begin(), src.end());
-        if (!db.Query("INSERT INTO skyrim.removed (content_id, sha256, kind, size_bytes, what, rows_removed, texts_removed, reason, source_archive, "
-                      "source_mod_id, source_file_id, source_version, source_deleted_at, source_reason) VALUES ($1, decode(substr($2, 3), 'hex'), $3, "
-                      "$4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-                      ins, nullptr, &error) ||
-            !db.Exec("COMMIT", &error))
-            return fail(error);
-        inTx = false;
         ++res.contents;
-        res.texts += tx.Affected();
-        res.rows += rows;
+        // The files of a removed BSA that nothing else holds now: removed with it (their locks taken if free, else left for
+        // a later run).
+        for (const int64_t m : members) {
+            PgResult q;
+            if (!db.Query("SELECT pg_try_advisory_xact_lock($1::int4, (-1 - $2::bigint % 256)::int4) AND pg_try_advisory_xact_lock($1::int4, "
+                          "($2::bigint % 2147483648)::int4), " + OrphanSql("$2::bigint"),
+                          {Param::Int(kLockClass), Param::Int(m)}, &q, &error))
+                return fail(error);
+            if (q.Text(0, 0) != "t" || q.Text(0, 1) != "t") continue;
+            bool memberKept = false;
+            if (!RemoveContent(db, m, reason, "a file of removed BSA content " + std::to_string(id), src, &res.plugins, &res.rows, &res.texts,
+                               &memberKept, &error))
+                return fail(error);
+            if (!memberKept) ++res.members;
+        }
+        if (!db.Exec("COMMIT", &error)) return fail(error);
+        inTx = false;
     }
-    res.message = "removed " + std::to_string(res.plugins) + " orphan plugins and " + std::to_string(res.contents) + " orphan contents (" + kinds() +
-                  "), " + std::to_string(res.rows) + " rows, " + std::to_string(res.texts) + " texts nothing else used; logged in skyrim.removed" +
-                  (res.skipped ? "; " + std::to_string(res.skipped) + " were held again meanwhile and kept" : std::string());
+    res.message = "removed " + std::to_string(res.contents) + " orphan contents (" + kinds() + ") with " + std::to_string(res.plugins) +
+                  " plugins, and " + std::to_string(res.members) + " files of removed BSAs; " + std::to_string(res.rows) + " rows, " +
+                  std::to_string(res.texts) + " texts nothing else used; logged in skyrim.removed" +
+                  (res.skipped ? "; " + std::to_string(res.skipped) + " held again meanwhile and kept" : std::string()) +
+                  (res.leftOver ? "; " + std::to_string(res.leftOver) + " left for the next run (--max)" : std::string()) + "; not removed: " + kept() +
+                  ". Run again until it removes nothing.";
     return res;
 }
 

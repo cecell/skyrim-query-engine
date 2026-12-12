@@ -106,16 +106,16 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
         const CorpusStatusResult pf = CorpusPgPreflight(db.conninfo);
         CHECK(pf.exitCode == 0 && pf.text.find("nothing stops the upgrade") != std::string::npos &&
               pf.text.find("extraction rows of asset-dds 'assets 1; readers ") != std::string::npos &&
-              pf.text.find("schema skyrim is core version 7, this skqe's is 8") != std::string::npos);
+              pf.text.find("schema skyrim is core version 7, this skqe's is 9") != std::string::npos);
         if (pf.exitCode) fprintf(stderr, "%s", pf.text.c_str());
     }
 
     const CorpusPgSchemaResult up = Schema(db, patterns);
-    CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 8") == 0);
+    CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 9") == 0);
     CHECK(up.message.find("plugin decoder none -> 'decoder 3; catalog ") != std::string::npos);
     CHECK(up.message.find(std::to_string(plugins) + " of " + std::to_string(plugins) + " plugins not current") != std::string::npos);
     CHECK(up.message.find(std::to_string(extractions - changed) + " extractions kept") != std::string::npos);
-    CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "8");
+    CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'core'") == "9");
     // Nothing rewritten: every table that was there keeps its file (the flags are columns with a constant default).
     const auto filesAfter = Files(db);
     int64_t same = 0, moved = 0;
@@ -138,7 +138,7 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
                  "(schema->>'rec') FROM skyrim.db_version") ==
           "decoder " + std::to_string(kCorpusDecoderVersion) + db.One("SELECT substr(note, position(';' IN note)) FROM skyrim.schema_version "
                                                                          "WHERE component = 'rec'") +
-              "|assets 2|strings 1|8|8|1");
+              "|assets 2|strings 1|9|9|1");
     CHECK(db.One("SELECT note FROM skyrim.data_version WHERE component = 'assets'") == CorpusAssetReadersNote());
     CHECK(db.One("SELECT version FROM skyrim.schema_version WHERE component = 'docs'") == "1" &&
           db.N("SELECT count(*) FROM pg_constraint WHERE conname IN ('stat_mnam_plugin_fk', 'vmad_scripts_plugin_fk') AND convalidated") >= 2);
@@ -149,7 +149,7 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
     const std::string flags = db.One("SELECT (SELECT count(*) FILTER (WHERE is_current) FROM skyrim.plugin) || '/' || (SELECT count(*) FILTER "
                                      "(WHERE is_current) FROM skyrim.extraction) || '/' || (SELECT max(applied_at) FROM skyrim.data_version)");
     const CorpusPgSchemaResult again = Schema(db, patterns);
-    CHECK(again.exitCode == 0 && again.message.find("up to date (core version 8)") != std::string::npos &&
+    CHECK(again.exitCode == 0 && again.message.find("up to date (core version 9)") != std::string::npos &&
           again.message.find("data versions up to date") != std::string::npos);
     CHECK(Files(db) == filesAfter);
     CHECK(db.One("SELECT (SELECT count(*) FILTER (WHERE is_current) FROM skyrim.plugin) || '/' || (SELECT count(*) FILTER (WHERE is_current) "
@@ -169,6 +169,7 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
           blocked.error.find("prune-orphans") != std::string::npos);
     CorpusPruneOptions po;
     po.conninfo = db.conninfo;
+    po.includeUnlogged = true;  // (no link of theirs was ever logged)
     const CorpusPruneResult dry = CorpusPgPruneOrphans(po);
     CHECK(dry.exitCode == 0 && dry.plugins == plugins && dry.contents >= plugins && dry.message.find("dry run") == 0);
     CHECK(db.N("SELECT count(*) FROM skyrim.plugin") == plugins && db.N("SELECT count(*) FROM skyrim.removed") == 0);
@@ -187,7 +188,7 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
     CHECK(some.exitCode == 0 && some.declared == 5);
     CHECK(db.One("SELECT component || ' ' || component_version || ' ' || verified_release || ' ' || (row_count = (SELECT count(*) FROM "
                  "skyrim.asset_dds)) FROM skyrim.table_status WHERE table_name = 'asset_dds'") == "assets 2 testrelease true");
-    CHECK(db.One("SELECT component || ' ' || component_version FROM skyrim.table_status WHERE table_name = 'path'") == "core 8");
+    CHECK(db.One("SELECT component || ' ' || component_version FROM skyrim.table_status WHERE table_name = 'path'") == "core 9");
     std::string ignored;
     CorpusPgQuery(server, "DROP DATABASE IF EXISTS " + name + " WITH (FORCE)", nullptr, &ignored);
 }
@@ -270,7 +271,7 @@ inline void Run(const std::wstring& patterns) {
                   db.One("SELECT to_regclass('skyrim.data_version') IS NULL") == "t");
         }
         const CorpusPgSchemaResult up = Schema(db, patterns, 0, 1);
-        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 8") == 0);
+        CHECK(up.exitCode == 0 && up.message.find("upgraded schema skyrim from core version 7 to 9") == 0);
         CHECK(db.One(shape) == fresh);
         if (db.One(shape) != fresh) fprintf(stderr, "  fresh:    %s\n  upgraded: %s\n", fresh.c_str(), db.One(shape).c_str());
         CHECK(db.One("SELECT obj_description('skyrim.docs'::regclass, 'pg_class') || '|' || (SELECT note FROM skyrim.schema_version WHERE "
@@ -281,6 +282,16 @@ inline void Run(const std::wstring& patterns) {
         CHECK(again.exitCode == 0 && again.message.find("up to date") != std::string::npos && Files(db) == after && db.One(shape) == fresh);
         // db_version: one row, whatever the tables hold.
         CHECK(db.N("SELECT count(*) FROM skyrim.db_version") == 1 && db.One("SELECT asset_extractor FROM skyrim.db_version") == "assets 1");
+        // A database at core 8 (af18b93: no removed, arch_id, file_content_gone, trigger) gets them: 8 -> 9.
+        CHECK(CorpusPgQuery(db.conninfo,
+                            "DROP TABLE skyrim.removed, skyrim.file_content_gone; DROP TRIGGER file_content_gone_log ON skyrim.file_content; "
+                            "DROP FUNCTION skyrim.file_content_gone_log(); ALTER TABLE skyrim.file_content DROP COLUMN arch_id; "
+                            "UPDATE skyrim.schema_version SET version = 8 WHERE component = 'core'",
+                            nullptr, &err));
+        const CorpusPgSchemaResult up9 = Schema(db, patterns, 0, 1);
+        CHECK(up9.exitCode == 0 && up9.message.find("upgraded schema skyrim from core version 8 to 9") == 0 && db.One(shape) == fresh);
+        CHECK(db.N("SELECT count(*) FROM pg_trigger WHERE tgname = 'file_content_gone_log'") == 1 &&
+              db.One("SELECT has_function_privilege('public', 'skyrim.file_content_gone_log()', 'EXECUTE')") == "f");
     }
 
     const fs::path dir = tfs::temp_directory_path() / ("skqe_tests_corpusv2_" + std::to_string(skqe::platform::ProcessId()));
@@ -580,6 +591,31 @@ inline void Run(const std::wstring& patterns) {
         }
     }
 
+    // R2-M1: a writer that already holds its version row FOR SHARE and has written its rows (is_current) when pg-schema starts
+    // recording another version: pg-schema waits for it before it marks anything, so its rows end stale.
+    {
+        CorpusAddOptions w;
+        w.plugin = (dir / "Data" / "Refs.esm").wstring();
+        w.conninfo = db.conninfo;
+        w.patterns = patterns;
+        w.hasArchOut = true;
+        w.archOutId = 900;
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.plugin SET is_current = false", nullptr, &err));  // so it decodes
+        std::thread registrar;
+        CorpusPgSchemaResult rec;
+        w.beforeCommitForTest = [&] {
+            registrar = std::thread([&] { rec = Schema(db, patterns, kCorpusDecoderVersion + 1, 2); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // pg-schema is waiting on the version row by now
+        };
+        const CorpusAddResult wr = CorpusAdd(w);
+        if (registrar.joinable()) registrar.join();
+        CHECK(wr.exitCode == 0 && wr.decoded && rec.exitCode == 0);
+        CHECK(db.One("SELECT is_current FROM skyrim.plugin WHERE plugin_id = " + std::to_string(wr.pluginId)) == "f");
+        CHECK(Schema(db, patterns, 0, 2).exitCode == 0);
+        w.beforeCommitForTest = nullptr;
+        CHECK(CorpusAdd(w).decoded && db.N("SELECT count(*) FROM skyrim.plugin WHERE NOT is_current") == 0);
+    }
+
     // G (S4). A string reader version change: the string files read again replace their entries and their old extraction
     // rows, so string_entry becomes current.
     {
@@ -656,46 +692,91 @@ inline void Run(const std::wstring& patterns) {
         const CorpusAddResult orr = CorpusAdd(a);
         CHECK(lr.exitCode == 0 && orr.exitCode == 0);
         CHECK(CorpusPgQuery(db.conninfo, "INSERT INTO skyrim.text_embedding SELECT text_id, 1, ARRAY[1.0]::real[] FROM skyrim.text", nullptr, &err));
+        // The BSA of D goes too (its arch_out row 5 removed): its two files are held only through it.
+        CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id = 5", nullptr, &err));
         const Value st = Status(db);
-        CHECK(st.Find("orphans")->Find("plugins")->AsInt() == 3 && st.Find("orphans")->Find("contents")->AsInt() == 4);  // Orph, Gone, Loc2 + its strings
+        CHECK(st.Find("orphans")->Find("plugins")->AsInt() == 3 && st.Find("orphans")->Find("contents")->AsInt() == 7);  // Orph, Gone, Loc2 + its strings, the BSA + 2 files
         const CorpusDeclareResult blocked = Declare(db, patterns, {"path"}, false, 0, 2, 2);
-        CHECK(blocked.exitCode == 1 && blocked.error.find("3 plugins and 4 contents are orphans") != std::string::npos &&
+        CHECK(blocked.exitCode == 1 && blocked.error.find("3 plugins and 7 contents are orphans") != std::string::npos &&
               blocked.error.find("prune-orphans --apply") != std::string::npos);
         const std::string counts = "SELECT (SELECT count(*) FROM skyrim.plugin) || '/' || (SELECT count(*) FROM skyrim.content) || '/' || (SELECT "
                                    "count(*) FROM skyrim.text) || '/' || (SELECT count(*) FROM skyrim.text_embedding) || '/' || (SELECT count(*) FROM "
                                    "skyrim.form) || '/' || (SELECT count(*) FROM skyrim.removed)";
         const std::string before = db.One(counts);
-        CorpusPruneOptions po;
-        po.conninfo = db.conninfo;
-        const CorpusPruneResult dry = CorpusPgPruneOrphans(po);
-        CHECK(dry.exitCode == 0 && dry.plugins == 3 && dry.contents == 4 && db.One(counts) == before);  // a dry run changes nothing
-        po.apply = true;
-        po.reason = "test prune";
-        const CorpusPruneResult pr = CorpusPgPruneOrphans(po);
-        CHECK(pr.exitCode == 0 && pr.plugins == 3 && pr.contents == 4 && pr.texts == 3);  // "Only Orphan Text", "Second Sword", "Gone Text"
-        if (pr.exitCode) fprintf(stderr, "prune: %s\n", pr.error.c_str());
+        auto prune = [&](bool apply, int64_t grace, int64_t max, bool unlinked, bool unlogged, bool dryRun = false) {
+            CorpusPruneOptions po;
+            po.conninfo = db.conninfo;
+            po.apply = apply;
+            po.dryRun = dryRun;
+            po.reason = "test prune";
+            po.graceSeconds = grace;
+            po.maxContents = max;
+            po.includeUnlinked = unlinked;
+            po.includeUnlogged = unlogged;
+            const CorpusPruneResult r = CorpusPgPruneOrphans(po);
+            if (r.exitCode && !apply) fprintf(stderr, "prune: %s\n", r.error.c_str());
+            return r;
+        };
+        // (a) Evidence: the BSA and Gone.esp lost their links just now (too recent for the 7-day grace); Orph, Loc2 and its
+        // strings have no logged link (kept unless --include-unlogged). A dry run changes nothing.
+        CorpusPruneResult d = prune(false, 7 * 86400, 1000, false, false);
+        CHECK(d.exitCode == 0 && d.contents == 0 && d.tooRecent == 2 && d.unlogged == 3 && db.One(counts) == before);
+        CHECK(prune(true, 7 * 86400, 1000, false, false).contents == 0 && db.One(counts) == before);
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE skyrim.file_content_gone SET gone_at = now() - interval '8 days'", nullptr, &err));
+        d = prune(false, 7 * 86400, 1000, false, false);
+        CHECK(d.contents == 2 && d.tooRecent == 0 && d.unlogged == 3 && d.plugins == 1);
+        // (b) An arch_out row with no link and Gone.esp's size: probably the same file re-listed under a new id: kept.
+        // (c) It is also the watcher's backlog (newer than the grace period): --apply refuses the whole run.
+        CHECK(CorpusPgQuery(db.conninfo, "INSERT INTO arch_out (id, fk_arch, rel_path, filename, size) VALUES (903, 1, 'Data', 'GoneAgain.esp', " +
+                                             std::to_string(gone.b.size()) + ")",
+                            nullptr, &err));
+        d = prune(false, 7 * 86400, 1000, false, false);
+        CHECK(d.matched == 1 && d.contents == 1 && d.unlinkedRecent == 1 && d.message.find("--apply would refuse") != std::string::npos);
+        const CorpusPruneResult refused = prune(true, 7 * 86400, 1000, false, false);
+        CHECK(refused.exitCode == 1 && refused.error.find("1 arch_out rows newer than the grace period have no link") != std::string::npos &&
+              db.One(counts) == before);
+        // (e) --dry-run wins over --apply.
+        CHECK(prune(true, 7 * 86400, 1000, true, true, true).exitCode == 0 && db.One(counts) == before);
+        // (d) --max: at most 1 content (the BSA, with its 2 files) with --include-unlinked: Gone.esp stays (matched).
+        CorpusPruneResult one = prune(true, 7 * 86400, 1, true, false);
+        CHECK(one.exitCode == 0 && one.contents == 1 && one.members == 2 && one.plugins == 0 && one.leftOver == 0);
+        if (one.exitCode) fprintf(stderr, "prune: %s\n", one.error.c_str());
+        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE what LIKE 'a file of removed BSA content %'") == 2 &&
+              db.N("SELECT count(*) FROM skyrim.bsa") == 0);
+        CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id = 903", nullptr, &err));
+        // Then the rest, unlogged ones included, one at a time (--max 1): Loc2.esp, its string file, Gone.esp, Orph.esp.
+        int64_t texts = 0, plugins = 0, contents = 0;
+        for (int i = 0; i < 6; ++i) {
+            const CorpusPruneResult r = prune(true, 7 * 86400, 1, false, true);
+            CHECK(r.exitCode == 0);
+            texts += r.texts;
+            plugins += r.plugins;
+            contents += r.contents;
+            if (r.contents == 0) break;
+            CHECK(r.contents == 1 && (r.leftOver == 3 - i || i >= 3));
+        }
+        CHECK(contents == 4 && plugins == 3 && texts == 3);  // "Only Orphan Text", "Second Sword", "Gone Text"
         // The shared text and its embedding stay (the held plugin uses it); the orphan-only texts and their embeddings go.
         CHECK(db.N("SELECT count(*) FROM skyrim.text t JOIN skyrim.text_embedding e USING (text_id) WHERE t.body = 'Shared Name'") == 1);
         CHECK(db.N("SELECT count(*) FROM skyrim.text WHERE body IN ('Only Orphan Text', 'Second Sword', 'Gone Text')") == 0);
-        CHECK(db.N("SELECT count(*) FROM skyrim.text_embedding e WHERE NOT EXISTS (SELECT 1 FROM skyrim.text t WHERE t.text_id = e.text_id)") == 0);
         CHECK(db.N("SELECT count(*) FROM skyrim.text_embedding") == db.N("SELECT count(*) FROM skyrim.text"));
         CHECK(db.N("SELECT count(*) FROM skyrim.form WHERE plugin_id = " + std::to_string(lr.pluginId)) == 1 &&
-              db.N("SELECT count(*) FROM skyrim.plugin WHERE plugin_id IN (" + std::to_string(orr.pluginId) + ")") == 0 &&
+              db.N("SELECT count(*) FROM skyrim.plugin WHERE plugin_id = " + std::to_string(orr.pluginId)) == 0 &&
               db.N("SELECT count(*) FROM skyrim.t_weap WHERE plugin_id = " + std::to_string(orr.pluginId)) == 0 &&
               db.N("SELECT count(*) FROM skyrim.text_use WHERE plugin_id = " + std::to_string(orr.pluginId)) == 0);
         CHECK(db.N("SELECT count(*) FROM skyrim.string_entry") == 0 && db.N("SELECT count(*) FROM skyrim.string_table") == 0);
-        CHECK(db.One("SELECT string_agg(kind || ':' || coalesce(what, '-') || ':' || reason, ', ' ORDER BY removed_id) FROM skyrim.removed") ==
-              "plugin:plugin Loc2.esp:test prune, strings:-:test prune, plugin:plugin Gone.esp; files Gone.esp (arch_out 902):test prune, "
-              "plugin:plugin Orph.esp:test prune");
-        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE sha256 IS NOT NULL AND rows_removed > 0") == 4);
-        // Gone.esp's archive from nas-corpus's log; the others had none.
+        CHECK(db.One("SELECT string_agg(what, ' | ' ORDER BY removed_id) FROM skyrim.removed WHERE kind = 'plugin'") ==
+              "plugin Loc2.esp | plugin Gone.esp; files Gone.esp (arch_out 902) | plugin Orph.esp");
+        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE reason = 'test prune' AND sha256 IS NOT NULL AND rows_removed > 0") == 7);
+        // Gone.esp's archive from nas-corpus's log (the BSA's and its files' too: the same archive); the unlogged ones none.
         CHECK(db.One("SELECT source_archive || '|' || source_mod_id || '|' || source_file_id || '|' || source_version || '|' || source_reason || '|' || "
                      "(source_deleted_at = '2026-12-12 10:00:00+00') FROM skyrim.removed WHERE what LIKE 'plugin Gone.esp%'") ==
               "mods/ModV.7z|77|88|1.0|test removal|true");
         CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE source_reason IS NULL") == 3);
         const std::string after = db.One(counts);
-        CHECK(CorpusPgPruneOrphans(po).contents == 0 && db.One(counts) == after);  // again: nothing left, nothing changed
-        CHECK(Status(db).Find("orphans")->Find("plugins")->AsInt() == 0 && Declare(db, patterns, {"path", "form"}, false, 0, 2, 2).exitCode == 0);
+        CHECK(prune(true, 7 * 86400, 0, false, true).contents == 0 && db.One(counts) == after);  // again: nothing left, nothing changed
+        CHECK(Status(db).Find("orphans")->Find("contents")->AsInt() == 0 &&
+              Declare(db, patterns, {"path", "form"}, false, 0, 2, 2).exitCode == 0);
     }
 
     tfs::remove_all(dir, ec);
