@@ -202,9 +202,10 @@ add_library(skqe STATIC
     src/corpus_pg_common.cpp
     src/corpus_assets_common.cpp)
 target_include_directories(skqe PUBLIC src)
-# macOS: folder watching uses FSEvents (CoreServices); iconv is its own library there.
+# macOS: folder watching uses FSEvents (CoreServices); the Trash is NSFileManager's (Foundation, called through the Objective-C
+# runtime, libobjc); iconv is its own library there.
 if(APPLE)
-    target_link_libraries(skqe PUBLIC "-framework CoreServices" iconv)
+    target_link_libraries(skqe PUBLIC "-framework CoreServices" "-framework Foundation" objc iconv)
 endif()
 # The reader pins name skqe corpus add-files' extractor version.
 set_source_files_properties(src/corpus_assets_common.cpp PROPERTIES COMPILE_DEFINITIONS
@@ -432,7 +433,8 @@ if(SKQE_EDIT)
     #   git clone <SKQE_NIF_FFI_REPO> <SKQE_NIF_FFI_DIR> && git -C <SKQE_NIF_FFI_DIR> checkout <commit>
     # Default checkout: Windows C:/projects/nif-rs-<short>; elsewhere $HOME/build/nif-rs-<short>.
     # Windows: target x86_64-pc-windows-msvc built for the static CRT (like this project, /MT): the exe imports no
-    # CRT DLL (a test checks). Linux: target x86_64-unknown-linux-gnu without crt-static (glibc stays dynamic).
+    # CRT DLL (a test checks). Linux: target x86_64- or aarch64-unknown-linux-gnu without crt-static (glibc stays dynamic).
+    # macOS: aarch64-apple-darwin.
     set(SKQE_NIF_FFI_REPO "https://github.com/cecell/nif-rs" CACHE STRING "Repository holding the nif-ffi crate")
     set(SKQE_NIF_FFI_COMMIT 3581248c7fb994d00cfff0f1453f3a6db9336c4d)  # nif-rs v1.5.0 (nif-ffi 1.5.0): the one place the pin lives
     string(SUBSTRING ${SKQE_NIF_FFI_COMMIT} 0 7 SKQE_NIF_FFI_SHORT)
@@ -447,14 +449,32 @@ if(SKQE_EDIT)
         # only (kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib, and /defaultlib:libcmt, which the exe's
         # own static CRT already is).
         set(SKQE_NIF_NATIVE_LIBS kernel32 ntdll userenv ws2_32 dbghelp)
-    else()
+    elseif(APPLE)
+        # macOS: Apple silicon only (aarch64-apple-darwin); an Intel Mac build would need x86_64-apple-darwin here.
         set(SKQE_NIF_FFI_DIR_DEFAULT "$ENV{HOME}/build/nif-rs-${SKQE_NIF_FFI_SHORT}")
-        set(SKQE_NIF_TARGET x86_64-unknown-linux-gnu)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+            set(SKQE_NIF_TARGET aarch64-apple-darwin)
+        else()
+            set(SKQE_NIF_TARGET x86_64-apple-darwin)
+        endif()
         set(SKQE_NIF_LIBNAME libnif_ffi.a)
         set(SKQE_NIF_RUSTFLAGS "")
-        # The same print on Linux: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc. They are listed here, not detected:
-        # the set only changes with the Rust version or the crate's dependencies, and the pin fixes both (a change
-        # that needs another library shows as an undefined symbol at link time). -lc is the compiler's own.
+        # The print on macOS (Rust 1.92.0): -lSystem -lc -lm, all three libSystem, which clang links into every
+        # program already: no framework and nothing else to add.
+        set(SKQE_NIF_NATIVE_LIBS "")
+    else()
+        set(SKQE_NIF_FFI_DIR_DEFAULT "$ENV{HOME}/build/nif-rs-${SKQE_NIF_FFI_SHORT}")
+        # Linux on x86-64 or ARM64 (aarch64): the target follows the processor the build is for.
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            set(SKQE_NIF_TARGET aarch64-unknown-linux-gnu)
+        else()
+            set(SKQE_NIF_TARGET x86_64-unknown-linux-gnu)
+        endif()
+        set(SKQE_NIF_LIBNAME libnif_ffi.a)
+        set(SKQE_NIF_RUSTFLAGS "")
+        # The same print on Linux (x86-64 and aarch64 alike): -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc. They are listed
+        # here, not detected: the set only changes with the Rust version or the crate's dependencies, and the pin fixes both
+        # (a change that needs another library shows as an undefined symbol at link time). -lc is the compiler's own.
         set(SKQE_NIF_NATIVE_LIBS gcc_s util rt pthread m dl)
     endif()
     set(SKQE_NIF_FFI_DIR "${SKQE_NIF_FFI_DIR_DEFAULT}" CACHE PATH

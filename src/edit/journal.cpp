@@ -206,7 +206,8 @@ std::wstring JournalFolder() {
     // Windows-style value inherited through WSLENV, Wine or Proton is no folder here)
     const std::wstring local = skqe::platform::UserDataDir();
     if (!local.empty()) {
-        // %LOCALAPPDATA%\skqe-w\journal (Linux: $XDG_DATA_HOME or ~/.local/share, then skqe-w/journal); a journal kept under the old name
+        // %LOCALAPPDATA%\skqe-w\journal (Linux: $XDG_DATA_HOME or ~/.local/share, macOS: $XDG_DATA_HOME or ~/Library/Application Support,
+        // then skqe-w/journal); a journal kept under the old name
         // (skqeedit/journal) is used as it is while there is no new folder: the user's data is never moved.
         const std::filesystem::path base(local);
         std::error_code ec;

@@ -90,10 +90,14 @@ std::string NameOf(const std::string& path) {
     return k == std::string::npos ? path : path.substr(k + 1);
 }
 
-// A path as one spelling: made absolute against the current folder, normalised, lower case.
+// A path as one spelling: made absolute against the current folder, normalised, lower case. On Linux and macOS a symbolic link on the
+// way is replaced by its target (KernelPath), so a file named through a linked folder and through the folder itself is one file: the
+// current folder is the physical one there (getcwd), and macOS's temporary and /tmp folders are links into /private. On Windows
+// KernelPath is GetFullPathName, the same absolute, normalised path as before.
 std::string Canon(const std::string& p) {
+    const std::wstring w = p.empty() ? std::wstring() : skqe::platform::KernelPath(WideOf(p));
     std::error_code ec;
-    fs::path a = fs::absolute(fs::path(WideOf(p)), ec);
+    fs::path a = fs::absolute(fs::path(w.empty() ? WideOf(p) : w), ec);
     return Lower(Utf8Of((ec ? fs::path(WideOf(p)) : a).lexically_normal().wstring()));
 }
 

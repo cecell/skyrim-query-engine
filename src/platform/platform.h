@@ -1,10 +1,11 @@
 // The operating system, behind one interface: every Win32 / POSIX call skqe makes goes through here
 // (platform_win.cpp, platform_posix.cpp; what both share is in platform_common.cpp).
 //
-// Paths: the rest of skqe keeps its paths as std::wstring (UTF-16 on Windows, UTF-32 on Linux) and
-// std::filesystem::path. Every function here takes a path; on Linux it is converted to UTF-8 at this
+// Paths: the rest of skqe keeps its paths as std::wstring (UTF-16 on Windows, UTF-32 on Linux and macOS) and
+// std::filesystem::path. Every function here takes a path; on Linux and macOS it is converted to UTF-8 at this
 // boundary, '\' becomes '/', and a name that does not exist as spelled is looked up case-insensitively
-// (see ResolveCase), because Skyrim's paths are case-insensitive and use '\'.
+// (see ResolveCase), because Skyrim's paths are case-insensitive and use '\'. Whether a volume itself ignores case
+// (Windows, macOS by default) or not (Linux) is NamesIgnoreCase.
 #pragma once
 
 #include <cstdint>
@@ -62,8 +63,13 @@ inline double WToF(const wchar_t* s) { return std::wcstod(s, nullptr); }
 std::filesystem::path ResolveCase(const std::filesystem::path& p);
 // ResolveCase of a path held as a wide string: for opening it with the standard streams (std::ifstream(FsPath(w))).
 inline std::filesystem::path FsPath(const std::wstring& w) { return ResolveCase(std::filesystem::path(w)); }
-// The path's last component as it is on disk (FindFirstFileW's cFileName); empty when it does not exist.
+// The path's last component as it is on disk (FindFirstFileW's cFileName; macOS: the name the volume stores, getattrlist, which
+// differs from the spelling given on a case-insensitive volume); empty when it does not exist.
 std::wstring NameOnDisk(const std::filesystem::path& p);
+// Whether the volume holding the path (or the nearest folder above it that exists) treats names that differ only in case as one
+// name. Windows: true. macOS: asked per volume (pathconf _PC_CASE_SENSITIVE: APFS and HFS+ ignore case by default, a
+// case-sensitive APFS volume does not). Linux: false (ResolveCase still finds a name spelled differently).
+bool NamesIgnoreCase(const std::filesystem::path& p);
 // The last part of a path, after its last '\' or '/' (both are separators in Skyrim's paths, on every system).
 inline std::wstring FileNameOf(const std::wstring& p) {
     const size_t k = p.find_last_of(L"\\/");
@@ -142,8 +148,9 @@ inline std::filesystem::path JoinRel(const std::filesystem::path& base, std::wst
 std::wstring ExePath();
 // The folder for temporary files, with a trailing separator.
 std::wstring TempDir();
-// Per-user folders. LocalAppData: %LOCALAPPDATA% (Linux: $XDG_DATA_HOME or ~/.local/share). Config: %LOCALAPPDATA%
-// (Linux: $XDG_CONFIG_HOME or ~/.config). Documents: the Documents folder (Linux: $XDG_DOCUMENTS_DIR or ~/Documents).
+// Per-user folders. LocalAppData: %LOCALAPPDATA% (Linux: $XDG_DATA_HOME or ~/.local/share; macOS: $XDG_DATA_HOME or
+// ~/Library/Application Support). Config: %LOCALAPPDATA% (Linux: $XDG_CONFIG_HOME or ~/.config; macOS: $XDG_CONFIG_HOME or
+// ~/Library/Application Support). Documents: the Documents folder (elsewhere: $XDG_DOCUMENTS_DIR or ~/Documents).
 // Empty when unknown.
 std::wstring LocalAppDataDir();
 // The per-user data folder for the tools' own files. Windows: %LOCALAPPDATA% when it is set (a run can point it elsewhere), else the
@@ -205,15 +212,16 @@ bool ReadWholeFile(const std::filesystem::path& p, std::vector<uint8_t>* out, ui
                    int64_t* writeTime = nullptr);
 // Up to maxBytes from the start.
 bool ReadPrefix(const std::filesystem::path& p, uint64_t maxBytes, std::vector<uint8_t>* out, uint64_t* fileSize = nullptr);
-// The peak memory this process has used so far, in bytes: the peak working set on Windows, VmHWM (the peak resident set) on Linux.
-// 0 when it cannot be read, and always 0 on a system with neither (macOS, the BSDs): callers print "0" or leave the number out.
+// The peak memory this process has used so far, in bytes: the peak working set on Windows, VmHWM (the peak resident set) on Linux,
+// getrusage's ru_maxrss on macOS. 0 when it cannot be read (and on the BSDs): callers print "0" or leave the number out.
 uint64_t PeakMemoryBytes();
 // Replace `to` with `from` in one step (MoveFileExW(MOVEFILE_REPLACE_EXISTING) / rename).
 bool MoveReplacing(const std::filesystem::path& from, const std::filesystem::path& to);
 // Move or rename a file or folder; false when `to` exists (MoveFileW / rename after a check).
 bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to);
 // Rename a file to a place where nothing is, in one step on one volume: false when `to` exists (nothing is replaced, the check and the
-// move are one call on Linux: renameat2 RENAME_NOREPLACE), and false with ErrorIsCrossDevice(LastError()) when the two are on different
+// move are one call on Linux: renameat2 RENAME_NOREPLACE; macOS: renamex_np RENAME_EXCL; a change of case only on a volume that ignores
+// case is a rename of the file to itself and is done, as on Windows), and false with ErrorIsCrossDevice(LastError()) when the two are on different
 // volumes: it never copies, so a file never shows up half written under its final name (MoveFileW would copy across volumes by itself;
 // this is MoveFileExW with no flags).
 bool MoveNoCopy(const std::filesystem::path& from, const std::filesystem::path& to);
@@ -322,7 +330,8 @@ bool ListMatching(const std::filesystem::path& pattern, std::vector<DirEntry>* o
 // Total bytes of the volume holding the path.
 bool VolumeSize(const std::filesystem::path& p, uint64_t* total, uint64_t* freeBytes = nullptr);
 
-// Move a file to the Recycle Bin (Linux: the freedesktop.org trash, ~/.local/share/Trash). False with a reason
+// Move a file to the Recycle Bin (Linux: the freedesktop.org trash, ~/.local/share/Trash; macOS: the Finder's Trash, through
+// NSFileManager). False with a reason
 // when it cannot be done undoably; the file is then untouched. When the file is bigger than the bin allows,
 // *overLimit is set to that limit (else 0).
 bool RecycleFile(const std::filesystem::path& full, uint64_t size, std::string* why, uint64_t* overLimit);
@@ -476,11 +485,12 @@ std::wstring RegistryString(bool currentUser, const wchar_t* key, const wchar_t*
 // A Windows per-user folder the game and the mod managers use: "LOCALAPPDATA", "APPDATA", "PROGRAMDATA" or "DOCUMENTS"
 // (the Documents known folder, where My Games is). On Windows
 // the environment variable. On Linux the same folder inside the game's Proton prefix
-// (steamapps/compatdata/489830/pfx/drive_c/...) of the first Steam library that has one, else empty. No trailing
-// separator.
+// (steamapps/compatdata/489830/pfx/drive_c/...) of the first Steam library that has one, else empty. macOS: always
+// empty (no Proton there). No trailing separator.
 std::wstring GameWindowsFolder(const char* var);
 // The Steam library folders (each holds steamapps/), from Steam's libraryfolders.vdf: on Linux ~/.steam/steam,
-// ~/.local/share/Steam and the Flatpak install. Empty on Windows (the registry names the game there).
+// ~/.local/share/Steam and the Flatpak install; on macOS ~/Library/Application Support/Steam (the native client, which
+// cannot install the game: normally nothing is found there). Empty on Windows (the registry names the game there).
 std::vector<std::wstring> SteamLibraries();
 // The game's install folder: the registry on Windows; on Linux steamapps/common/Skyrim Special Edition in a Steam
 // library. Empty when not found.

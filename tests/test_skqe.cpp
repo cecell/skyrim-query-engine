@@ -819,6 +819,37 @@ void TestCaseInsensitiveLookups(const PatternCatalog& cat) {
     }
 }
 
+// Whether the volume itself ignores case (Windows, macOS's default APFS) or not (Linux), as the platform layer says, against what
+// std::filesystem (no case lookup of its own) finds; and the stored spelling of a name asked for in another case.
+void TestVolumeCase() {
+    namespace fs = std::filesystem;
+    const fs::path dir = tfs::P(FixtureDir() + L"volcase");
+    tfs::create_directories(dir);
+    WriteFile((dir / L"MixedCase.Txt").wstring(), "x");
+    std::error_code ec;
+    const bool fsIgnores = fs::exists(dir / L"mIXEDcASE.tXT", ec);
+    const bool ignores = skqe::platform::NamesIgnoreCase(dir);
+    CHECK(ignores == fsIgnores);
+#ifdef _WIN32
+    CHECK(ignores);
+#elif defined(__linux__)
+    CHECK(!ignores);
+#endif
+    CHECK(skqe::platform::NamesIgnoreCase(dir / L"not" / L"there") == ignores);  // the nearest folder that exists decides
+    // The name as stored, whatever the case asked for (Windows: FindFirstFileW; Linux: the case lookup; macOS: getattrlist).
+    CHECK(skqe::platform::NameOnDisk(dir / L"mixedcase.TXT") == L"MixedCase.Txt");
+    CHECK(skqe::platform::NameOnDisk(dir / L"none.txt").empty());
+    if (ignores) {
+        // A change of case only is a rename (as MoveFileExW does), not "exists".
+        CHECK(skqe::platform::MoveNoCopy(dir / L"MixedCase.Txt", dir / L"MIXEDCASE.txt"));
+        CHECK(skqe::platform::NameOnDisk(dir / L"mixedcase.txt") == L"MIXEDCASE.txt");
+        // A different file of that name is still never replaced.
+        WriteFile((dir / L"Other.txt").wstring(), "y");
+        CHECK(!skqe::platform::MoveNoCopy(dir / L"Other.txt", dir / L"mixedCASE.txt"));
+        CHECK(skqe::platform::NameOnDisk(dir / L"mixedcase.txt") == L"MIXEDCASE.txt" && skqe::platform::Exists(dir / L"Other.txt"));
+    }
+}
+
 sqlite3* BuildFixture(AssetOptions opt, const std::wstring& out) {
     opt.out = out;
     opt.quiet = true;
@@ -2379,6 +2410,7 @@ int TestsMain(int argc, wchar_t** argv) {
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsStaging");
     TestBuildAssetsStaging();
     TestCaseInsensitiveLookups(cat);
+    TestVolumeCase();
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsMo2");
     TestBuildAssetsMo2();
     if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncVortex");

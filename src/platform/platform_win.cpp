@@ -89,6 +89,8 @@ int CompareIgnoreCase(const char* a, const char* b) { return _stricmp(a, b); }
 
 std::filesystem::path ResolveCase(const std::filesystem::path& p) { return p; }
 
+bool NamesIgnoreCase(const std::filesystem::path&) { return true; }
+
 std::wstring NameOnDisk(const std::filesystem::path& p) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(p.c_str(), &fd);

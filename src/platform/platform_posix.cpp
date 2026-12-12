@@ -19,8 +19,11 @@
 #include <dispatch/dispatch.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>  // NSFileManager's trash, through the Objective-C runtime (no .mm file)
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdio.h>  // renamex_np
+#include <sys/attr.h>  // getattrlist: a name as the volume stores it
 // macOS names the nanosecond modification time st_mtimespec.
 #define st_mtim st_mtimespec
 #endif
@@ -337,10 +340,58 @@ std::string Native(const fs::path& p) { return Resolve(p.string()); }
 
 fs::path ResolveCase(const fs::path& p) { return fs::path(Resolve(p.string())); }
 
+bool NamesIgnoreCase(const fs::path& p) {
+#ifdef __APPLE__
+    // Ask the volume (APFS and HFS+ are case-insensitive by default, a case-sensitive APFS volume is not): pathconf of the path,
+    // else of the nearest folder above it that exists. 1 = case-sensitive, 0 = not; an error (no such path anywhere) counts as
+    // the default, insensitive.
+    std::string s = Native(p);
+    while (true) {
+        errno = 0;
+        const long v = pathconf(s.empty() ? "." : s.c_str(), _PC_CASE_SENSITIVE);
+        if (v >= 0) return v == 0;
+        if (errno != ENOENT && errno != ENOTDIR) return true;
+        const size_t k = s.find_last_of('/');
+        if (k == std::string::npos) s.clear();
+        else if (k == 0) s = s.size() > 1 ? "/" : std::string();
+        else s.resize(k);
+        if (s.empty()) {
+            const long d = pathconf(".", _PC_CASE_SENSITIVE);
+            return d < 0 || d == 0;
+        }
+    }
+#else
+    // Linux: names are case-sensitive (a casefolded ext4 / f2fs folder or a mounted FAT / NTFS volume is not told apart here;
+    // ResolveCase finds a differently spelled name on those anyway).
+    (void)p;
+    return false;
+#endif
+}
+
 std::wstring NameOnDisk(const fs::path& p) {
     const std::string r = Native(p);
     struct stat st {};
     if (stat(r.c_str(), &st) != 0) return {};
+#ifdef __APPLE__
+    // On a case-insensitive volume a name opens however it is spelled, so the spelling given is not the stored one: ask the
+    // volume for the entry's own name (the link itself, not what it points to: FindFirstFileW does the same on Windows).
+    if (NamesIgnoreCase(fs::path(r))) {
+        struct {
+            uint32_t length;
+            attrreference_t name;
+            char buf[NAME_MAX * 3 + 1];
+        } __attribute__((aligned(4), packed)) a {};
+        struct attrlist al {};
+        al.bitmapcount = ATTR_BIT_MAP_COUNT;
+        al.commonattr = ATTR_CMN_NAME;
+        if (getattrlist(r.c_str(), &al, &a, sizeof a, FSOPT_NOFOLLOW) == 0 && a.name.attr_length > 1) {
+            const char* n = reinterpret_cast<const char*>(&a.name) + a.name.attr_dataoffset;
+            const char* end = reinterpret_cast<const char*>(&a) + sizeof a;
+            if (n >= reinterpret_cast<const char*>(&a.name) && n + a.name.attr_length <= end)
+                return FromUtf8(std::string_view(n, strnlen(n, a.name.attr_length)));
+        }
+    }
+#endif
     return fs::path(r).filename().wstring();
 }
 
@@ -476,9 +527,18 @@ std::wstring Xdg(const char* var, const wchar_t* fallback) {
 
 }  // namespace
 
+// macOS: an XDG variable that is set (to an absolute path) is followed, as on Linux (people who set them want them used, and the tests
+// point them at temporary folders); otherwise data and settings both go where macOS keeps an application's own files,
+// ~/Library/Application Support (Apple's file system guide: "Application Support" for data the app makes and settings files that are
+// not a preferences plist).
+#ifdef __APPLE__
+std::wstring LocalAppDataDir() { return Xdg("XDG_DATA_HOME", L"Library/Application Support"); }
+std::wstring ConfigDir() { return Xdg("XDG_CONFIG_HOME", L"Library/Application Support"); }
+#else
 std::wstring LocalAppDataDir() { return Xdg("XDG_DATA_HOME", L".local/share"); }
-std::wstring UserDataDir() { return LocalAppDataDir(); }
 std::wstring ConfigDir() { return Xdg("XDG_CONFIG_HOME", L".config"); }
+#endif
+std::wstring UserDataDir() { return LocalAppDataDir(); }
 std::wstring DocumentsDir() { return Xdg("XDG_DOCUMENTS_DIR", L"Documents"); }
 
 // ---------------------------------------------------------------- environment
@@ -581,8 +641,12 @@ uint64_t PeakMemoryBytes() {
         if (strncmp(line, "VmHWM:", 6) == 0) kb = strtoull(line + 6, nullptr, 10);
     fclose(f);
     return kb * 1024;
+#elif defined(__APPLE__)
+    struct rusage ru {};
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+    return static_cast<uint64_t>(ru.ru_maxrss);  // bytes on macOS (kilobytes on Linux and the BSDs)
 #else
-    return 0;  // macOS and the BSDs: no cheap peak-RSS source here (getrusage's unit differs); callers treat 0 as "unknown"
+    return 0;  // the BSDs: callers treat 0 as "unknown"
 #endif
 }
 
@@ -595,7 +659,17 @@ bool MoveNoCopy(const fs::path& from, const fs::path& to) {
 #else
     if (renameat2(AT_FDCWD, f.c_str(), AT_FDCWD, t.c_str(), RENAME_NOREPLACE) == 0) return true;
 #endif
-    if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) return false;  // (EEXIST: `to` is there)
+    if (errno == EEXIST) {
+        // A change of case only ("a.esp" to "A.esp") on a volume that ignores case: `to` "exists" because it is `from` itself.
+        // rename() changes the stored spelling there, as MoveFileExW does on Windows.
+        struct stat a {}, b {};
+        if (lstat(f.c_str(), &a) == 0 && lstat(t.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino && f != t &&
+            NamesIgnoreCase(fs::path(t)) && fs::path(f).parent_path() == fs::path(t).parent_path())
+            return rename(f.c_str(), t.c_str()) == 0;
+        errno = EEXIST;
+        return false;
+    }
+    if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) return false;
     // a file system without RENAME_NOREPLACE: look, then rename
     struct stat st {};
     if (lstat(t.c_str(), &st) == 0) {
@@ -962,6 +1036,7 @@ size_t RecycleMaxPath() { return 0; }
 
 namespace {
 
+#ifndef __APPLE__  // the freedesktop.org trash (macOS uses the Finder's Trash, below)
 std::string UrlEncodePath(const std::string& s) {
     static const char* hex = "0123456789ABCDEF";
     std::string o;
@@ -1007,9 +1082,56 @@ std::string TrashFor(const std::string& file, dev_t dev, bool* home) {
     }
     return top.string() + "/.Trash-" + std::to_string(getuid());
 }
+#endif
 
 }  // namespace
 
+#ifdef __APPLE__
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void*);
+
+bool RecycleFile(const fs::path& full, uint64_t, std::string* why, uint64_t* overLimit) {
+    // macOS: the Finder's Trash, by -[NSFileManager trashItemAtURL:resultingItemURL:error:] (the call Finder's own "Move to Trash"
+    // makes: the item goes to the Trash of its volume, and "Put Back" knows where it came from). CFURL and NSURL, CFError and NSError
+    // are the same objects ("toll-free bridged"), so plain C calls build the URL and read the error.
+    *overLimit = 0;
+    const std::string path = Native(full);
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0) {
+        *why = "cannot find " + path;
+        return false;
+    }
+    void* pool = objc_autoreleasePoolPush();
+    bool ok = false;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(path.c_str()),
+                                                           static_cast<CFIndex>(path.size()), S_ISDIR(st.st_mode));
+    Class cls = objc_getClass("NSFileManager");
+    if (!url || !cls) {
+        *why = "cannot reach the Trash (no NSFileManager)";
+    } else {
+        id fm = reinterpret_cast<id (*)(Class, SEL)>(objc_msgSend)(cls, sel_registerName("defaultManager"));
+        id result = nullptr;
+        id error = nullptr;
+        ok = reinterpret_cast<BOOL (*)(id, SEL, id, id*, id*)>(objc_msgSend)(
+                 fm, sel_registerName("trashItemAtURL:resultingItemURL:error:"), reinterpret_cast<id>(const_cast<__CFURL*>(url)), &result,
+                 &error) != NO;
+        if (!ok) {
+            std::string text = "the Trash refused it";
+            if (error) {
+                if (CFStringRef d = CFErrorCopyDescription(reinterpret_cast<CFErrorRef>(error))) {
+                    char buf[1024];
+                    if (CFStringGetCString(d, buf, sizeof buf, kCFStringEncodingUTF8)) text = buf;
+                    CFRelease(d);
+                }
+            }
+            *why = "cannot move it to the trash: " + text;
+        }
+    }
+    if (url) CFRelease(url);
+    objc_autoreleasePoolPop(pool);
+    return ok;
+}
+#else
 bool RecycleFile(const fs::path& full, uint64_t, std::string* why, uint64_t* overLimit) {
     *overLimit = 0;
     const std::string path = Native(full);
@@ -1062,6 +1184,7 @@ bool RecycleFile(const fs::path& full, uint64_t, std::string* why, uint64_t* ove
     }
     return true;
 }
+#endif  // __APPLE__
 
 // ---------------------------------------------------------------- locks
 
@@ -1177,13 +1300,13 @@ void LowerThreadPriority() {
 #ifdef __APPLE__
     // macOS: no per-thread nice value; the utility QoS class is the "below normal" of a worker thread.
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-    return;
-#endif
+#else
     // Linux: a thread's nice value is its own. Windows' "below normal" is one step down; a few nice levels here.
     const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
     errno = 0;
     const int base = getpriority(PRIO_PROCESS, static_cast<id_t>(getpid()));
     if (errno == 0) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), std::min(19, base + 4));
+#endif
 }
 
 unsigned ProcessId() { return static_cast<unsigned>(getpid()); }
@@ -1733,8 +1856,15 @@ std::vector<std::string> VdfPaths(const std::string& text) {
 std::vector<std::wstring> SteamLibraries() {
     const std::string home = ToUtf8(HomeDir());
     if (home.empty()) return {};
+#ifdef __APPLE__
+    // macOS: the native Steam client's folder. Skyrim Special Edition has no macOS build, so Steam for Mac does not install it there;
+    // a game copied into one of its libraries (steamapps/common/Skyrim Special Edition) is still found. A copy in a CrossOver, Whisky
+    // or Game Porting Toolkit bottle is not searched: give its Data folder (--data) instead.
+    const char* roots[] = {"/Library/Application Support/Steam"};
+#else
     const char* roots[] = {"/.steam/steam", "/.steam/root", "/.local/share/Steam", "/.var/app/com.valvesoftware.Steam/.local/share/Steam",
                            "/.var/app/com.valvesoftware.Steam/data/Steam"};
+#endif
     std::vector<std::wstring> out;
     std::vector<std::string> seen;
     auto add = [&](const std::string& lib) {
@@ -1758,6 +1888,11 @@ std::vector<std::wstring> SteamLibraries() {
 }
 
 std::wstring GameWindowsFolder(const char* var) {
+#ifdef __APPLE__
+    // macOS has no Proton: there is no prefix of Steam's to look in (a Wine bottle's drive_c is the user's to name), so empty.
+    (void)var;
+    return {};
+#else
     const std::string v = var;
     const char* sub = v == "LOCALAPPDATA" ? "users/steamuser/AppData/Local"
                       : v == "APPDATA"    ? "users/steamuser/AppData/Roaming"
@@ -1770,6 +1905,7 @@ std::wstring GameWindowsFolder(const char* var) {
         if (IsDir(dir)) return dir;
     }
     return {};
+#endif
 }
 
 std::wstring GameFolder() {
