@@ -1114,6 +1114,12 @@ WHAT IS IN IT (schema version 20)
                   number). disp_transform: how the
                   Creation Kit shows a stored number ("x255", "1/x", "/24",
                   ... "if:type=1,3"): skqe export --display applies it.
+  st_asset_columns  the plain columns that hold one asset file name each
+                  ("column" = 't_armo.model', type texture / mesh / animation /
+                  sound / voice / script / other; quote "column" in SQL). Names
+                  inside JSON (STAT.MNAM, VMAD script names) and asset_refs's
+                  own mixed columns (path, name, raw) are not listed: search
+                  those in asset_refs.
 
 KEYS
   form_key = owner plugin_no * 16777216 + object ID. It is the same in every

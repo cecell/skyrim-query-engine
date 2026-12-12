@@ -1136,6 +1136,13 @@ CREATE TABLE st_columns(
   PRIMARY KEY(table_name, column_name)
 ) WITHOUT ROWID;
 
+-- The columns that hold one asset file name each (see FillAssetColumns).
+CREATE TABLE st_asset_columns(
+  id       INTEGER PRIMARY KEY,
+  "column" TEXT NOT NULL UNIQUE,  -- 'table.column_name' of the physical table, e.g. 't_armo.model'
+  type     TEXT NOT NULL CHECK (type IN ('texture','mesh','animation','sound','voice','script','other'))
+);
+
 -- Extra fts_names (on by default): every form occurrence's editor ID and
 -- name, with two full-text indexes over them: fts_names (words, prefixes)
 -- and fts_names_tri (substrings of 3+ characters).
@@ -1623,6 +1630,38 @@ const char* AssetKindOf(const std::string& path, const char* root) {
     return "other";
 }
 
+// The type st_asset_columns gives a plain asset column: what its values are. By the folder the field's names sit under (the
+// same knowledge asset_refs reads them with: AssetKindOf of the root; a mesh folder is "mesh"), except the fields whose
+// values are another kind of file than their folder says.
+const char* AssetColumnType(const std::string& rt, const std::string& field, const char* root) {
+    static const std::map<std::string, const char*> kByField = {
+        {"IDLE.DNAM", "animation"},  // a behaviour graph .hkx (under the meshes folder)
+        {"HDPT.NAM1", "other"},      // .tri morph files
+        {"RACE.MODL", "other"},      // mixed: body .egt, behaviour project .hkx, head and body models
+    };
+    auto it = kByField.find(rt + "." + field);
+    if (it != kByField.end()) return it->second;
+    const char* kind = AssetKindOf("", root);
+    return !strcmp(kind, "nif") ? "mesh" : kind;
+}
+
+// st_asset_columns: every plain column asset_refs reads (a column that holds one file name as text; names inside JSON are
+// not plain: STAT.MNAM and the VMAD script names are left out). Built from the schema with the same test BuildAssetRefs
+// uses, so the two cannot differ.
+bool FillAssetColumns(Db& db, const Schema& schema, std::string* error) {
+    Stmt ins{db.Prepare("INSERT INTO st_asset_columns(\"column\", type) VALUES(?,?)", error)};
+    if (!ins.st) return false;
+    for (const auto& t : schema.tables())
+        for (const auto& col : t.columns) {
+            std::string field;
+            const char* root = nullptr;
+            bool vmad = false;
+            if (!AssetColumn(t, col, &field, &root, &vmad, true) || vmad || col.kind != "text") continue;
+            ins.Text(1, t.PhysicalName() + "." + col.name).Text(2, AssetColumnType(t.rt, field, root)).Run();
+        }
+    return true;
+}
+
 std::string AssetLower(std::string s) {
     for (char& c : s) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
     return s;
@@ -1850,6 +1889,7 @@ const char* kCoreTables[][2] = {
     {"st_record_types", "View: every record type signature that has tables, one per row (column signature)."},
     {"st_tables", "The data dictionary: tables."},
     {"st_columns", "The data dictionary: columns."},
+    {"st_asset_columns", "The data dictionary: every plain column that holds exactly one asset file name (\"column\" = 'table.column_name' of the physical table, type = texture, mesh, animation, sound, voice, script or other). Names inside JSON (STAT.MNAM, VMAD script names) are in no column of their own: search them in asset_refs. asset_refs's own columns (path, name, raw) hold names of every kind and are not listed."},
 };
 
 // skqe_version: who built the database and who changed it last, and the two
@@ -2965,8 +3005,14 @@ static bool WriteViewsAndDictionary(Db& db, const Schema& schema, const PatternC
                  "WHEN 'alt' THEN '0 = the name the plugin gives; 1 = the .xwm the game plays when a sound field names a .wav that is not there' END, "
                  "refers_to = CASE column_name WHEN 'form_id' THEN 'forms.id' WHEN 'path_id' THEN 'ref_paths.path_id' "
                  "WHEN 'plugin_no' THEN 'plugins.plugin_no' END "
-                 "WHERE table_name = 'asset_refs'",
-                 error))
+                 "WHERE table_name = 'asset_refs';"
+                 "UPDATE st_columns SET description = CASE column_name "
+                 "WHEN 'id' THEN 'row number' "
+                 "WHEN 'column' THEN 'table.column_name of the physical table (t_armo.model): a plain column that holds one asset file name; quote it in SQL: \"column\"' "
+                 "WHEN 'type' THEN 'what the file is: texture | mesh | animation | sound | voice | script | other (other also for columns of mixed kinds); voice is allowed but no plain column holds one' END "
+                 "WHERE table_name = 'st_asset_columns'",
+                 error) ||
+        !FillAssetColumns(db, schema, error))
         return false;
     for (const auto& t : schema.tables()) {
         insT.Text(1, t.name).Text(2, t.fs.empty() ? "type" : "child").Text(3, t.rt);

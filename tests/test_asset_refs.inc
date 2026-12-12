@@ -191,6 +191,64 @@ inline void Run() {
         CHECK(undeclared == 0);
     }
 
+    // st_asset_columns: the plain columns that hold one file name, filled from the same test asset_refs reads them with.
+    {
+        CHECK(Q(h, "SELECT sql FROM sqlite_master WHERE name = 'st_asset_columns'")[0][0].find("\"column\" TEXT NOT NULL UNIQUE") != std::string::npos);
+        CHECK(Q(h, "SELECT count(*) FROM st_tables WHERE table_name = 'st_asset_columns' AND kind = 'core' AND description IS NOT NULL")[0][0] == "1");
+        CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'st_asset_columns'")[0][0] == "3");
+        CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'st_asset_columns' AND description IS NULL")[0][0] == "0");
+        CHECK(Q(h, "SELECT count(*) FROM st_asset_columns WHERE type NOT IN ('texture','mesh','animation','sound','voice','script','other')")[0][0] == "0");
+        CHECK(Q(h, "SELECT count(*) FROM st_asset_columns WHERE \"column\" LIKE 'asset_refs.%'")[0][0] == "0");  // asset_refs's own columns are mixed: not listed
+        // Every listed table.column exists in the built database.
+        for (const auto& r : Q(h, "SELECT \"column\" FROM st_asset_columns")) {
+            const size_t dot = r[0].find('.');
+            CHECK(dot != std::string::npos);
+            CHECK(Q(h, "SELECT count(*) FROM pragma_table_info('" + r[0].substr(0, dot) + "') WHERE name = '" + r[0].substr(dot + 1) + "'")[0][0] == "1");
+        }
+        // Every plain source column of asset_refs is listed, and only those; the others that asset_refs reads are the documented
+        // exceptions: names inside JSON (STAT.MNAM, and the VMAD script names of every record type).
+        std::set<std::string> plain, jsonBacked;
+        for (const auto& c : Q(h, "SELECT t.record_type, c.path, c.kind, t.data_table || '.' || c.column_name FROM st_columns c "
+                                  "JOIN st_tables t USING (table_name) WHERE c.path IS NOT NULL AND t.record_type IS NOT NULL "
+                                  "AND c.kind IN ('text', 'json', 'any')")) {
+            if (!skqe::DbReadsAssetColumn(c[0], c[1], c[2])) continue;
+            (c[2] == "text" ? plain : jsonBacked).insert(c[3]);
+        }
+        std::set<std::string> listed;
+        for (const auto& r : Q(h, "SELECT \"column\" FROM st_asset_columns")) listed.insert(r[0]);
+        CHECK(listed == plain);
+        CHECK(plain.size() > 100);
+        for (const char* must : {"t_stat.modl", "t_txst.tx00", "t_lens_fnam.fnam", "t_soun.fnam"}) CHECK(listed.count(must) == 1);
+        // The exceptions, exactly: STAT.MNAM and the two VMAD columns (scripts, fragments) of each record type that has them.
+        std::set<std::string> expected = {"t_stat.mnam"};
+        for (const auto& r : Q(h, "SELECT t.data_table || '.' || c.column_name FROM st_columns c JOIN st_tables t USING (table_name) "
+                                  "WHERE t.kind = 'type' AND c.path IN ('VMAD[3]', 'VMAD[4]')"))
+            expected.insert(r[0]);
+        CHECK(jsonBacked == expected);
+        CHECK(jsonBacked.count("t_stat.mnam") == 1 && jsonBacked.count("t_achr.vmad_scripts") == 1 && jsonBacked.count("t_achr.vmad_fragments") == 1);
+        CHECK(jsonBacked.size() > 10);
+        for (const auto& j : jsonBacked) CHECK(!listed.count(j));
+        // The type of each is consistent with the kind of the asset_refs rows its field produced (mesh = nif; "other" takes any).
+        int compared = 0;
+        for (const auto& r : Q(h, "SELECT a.\"column\", a.type, k.kind FROM st_asset_columns a "
+                                  "JOIN st_tables t ON t.data_table = substr(a.\"column\", 1, instr(a.\"column\", '.') - 1) "
+                                  "JOIN st_columns c ON c.table_name = t.table_name AND t.data_table || '.' || c.column_name = a.\"column\" "
+                                  "JOIN ref_paths p ON p.type = t.record_type AND p.path = CASE WHEN c.path IN ('DATA.model', 'DATA[1]') THEN c.path ELSE c.subrecord END "
+                                  "JOIN (SELECT DISTINCT path_id, kind FROM asset_refs WHERE alt = 0) k ON k.path_id = p.path_id")) {
+            ++compared;
+            const std::string want = r[1] == "mesh" ? "nif" : r[1];
+            CHECK(r[1] == "other" || want == r[2]);
+            if (r[1] != "other" && want != r[2]) fprintf(stderr, "assetrefs: %s is %s but asset_refs holds %s\n", r[0].c_str(), r[1].c_str(), r[2].c_str());
+        }
+        CHECK(compared >= 4);  // STAT.MODL, DEBR, LENS, SOUN of the fixture
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_soun.fnam'")[0][0] == "sound");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_stat.modl'")[0][0] == "mesh");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_txst.tx00'")[0][0] == "texture");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_idle.dnam'")[0][0] == "animation");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_hdpt_nam1.nam1'")[0][0] == "other");  // .tri files
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_race_modl.modl'")[0][0] == "other");  // mixed
+    }
+
     // The schema 19 reader: a plugin database from before this change is refused with the way out, by dbq and by db add.
     {
         sqlite3_close(h);
