@@ -326,6 +326,10 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     // A skinned mesh in an archive that a loose copy beats: the copy does not win, but the file mode would report it
     WriteFile(w->data + L"meshes\\ref\\skinshadow.nif", LoadedNif({}, false));
     WriteFile(w->data + L"Over.bsa", Bsa("meshes\\ref", {{"skinshadow.nif", LoadedNif({}, false, false, true)}}));
+    {
+        const std::string whole = FetchScript("BadCalls");  // a script whose header reads and whose body does not (the Papyrus reader refuses it)
+        WriteFile(w->data + L"scripts\\badcalls.pex", whole.substr(0, whole.size() - 4));
+    }
     WriteFile(w->data + L"scripts\\fixer2.pex", FetchScript("Fixer2"));  // the same lookups again: the counts are of distinct forms
     // A mesh whose header reads and whose body is cut off (build-assets: files.error "nif body: truncated"), and a Havok tagfile:
     // nothing names them, so no filter shows them by default, yet every run must find them the same way.
@@ -490,6 +494,12 @@ inline void RunLevels(const World& w) {
     {
         bool note = false;
         for (const auto& n : rep.notes) note = note || n.rfind("1 script lookup(s) compute the plugin or the EditorID and sit in a script whose mod is not known", 0) == 0;
+        CHECK(note);
+    }
+    // a script the Papyrus reader refuses: the note says how many
+    {
+        bool note = false;
+        for (const auto& n : rep.notes) note = note || n.rfind("1 winning script(s) could not be read for their form lookups (files.error 'pex calls: ...')", 0) == 0;
         CHECK(note);
     }
     // the Havok chain: IDLE.DNAM -> project -> character -> behaviour -> clip, and the ..\ in the character's animation list
