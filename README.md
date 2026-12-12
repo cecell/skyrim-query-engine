@@ -31,7 +31,7 @@ needs nothing else.
   `xattr -dr com.apple.quarantine skqe-<version>-macos-arm64` or System Settings > Privacy & Security > Open Anyway.
   The game isn't found by itself there (no Proton): give `--data` and `--load-order`. See [BUILDING-MACOS.md](BUILDING-MACOS.md).
 
-`skqe-w` isn't in the downloads yet. Build it from source (Windows only for now).
+Every download holds both programs: `skqe` (reads) and `skqe-w` (writes), with the data files `skqe-w` reads next to it.
 
 ## Quick start
 

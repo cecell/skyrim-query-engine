@@ -66,6 +66,7 @@ struct Filters {
     size_t last = 0;
     bool planMode = false;
     std::string since, until;  // UTC, as the journal writes times: compared as text
+    mutable std::map<std::string, std::string> linkCanon;  // LinkCanon's cache, for this run
     bool EntryFilters() const { return !forms.empty() || !edids.empty() || !types.empty() || !fields.empty() || !causes.empty(); }
 };
 
@@ -90,15 +91,28 @@ std::string NameOf(const std::string& path) {
     return k == std::string::npos ? path : path.substr(k + 1);
 }
 
-// A path as one spelling: made absolute against the current folder, normalised, lower case. On Linux and macOS a symbolic link on the
-// way is replaced by its target (KernelPath), so a file named through a linked folder and through the folder itself is one file: the
-// current folder is the physical one there (getcwd), and macOS's temporary and /tmp folders are links into /private. On Windows
-// KernelPath is GetFullPathName, the same absolute, normalised path as before.
+// A path as one spelling: made absolute against the current folder, normalised, lower case. Entries are compared with each other by
+// this (the paths as they were written), so where a link points today never merges two files the journal kept apart.
 std::string Canon(const std::string& p) {
+    std::error_code ec;
+    fs::path a = fs::absolute(fs::path(WideOf(p)), ec);
+    return Lower(Utf8Of((ec ? fs::path(WideOf(p)) : a).lexically_normal().wstring()));
+}
+
+// The same with symbolic links resolved (KernelPath; on Windows that is GetFullPathName, so Canon's spelling), for matching a path the
+// user gives (--plugin) against the journal's: on Linux and macOS the current folder is the physical one (getcwd), so `./x.esp` in a
+// folder reached through a link (macOS's /var -> /private/var) names what the journal wrote under the link. It resolves the links as
+// they are now: a link switched since the entry was written can make an entry match the file the link names today (only this filter
+// is affected). Cached per path for one run of the command.
+std::string LinkCanon(const std::string& p, std::map<std::string, std::string>* cache) {
+    auto it = cache->find(p);
+    if (it != cache->end()) return it->second;
     const std::wstring w = p.empty() ? std::wstring() : skqe::platform::KernelPath(WideOf(p));
     std::error_code ec;
     fs::path a = fs::absolute(fs::path(w.empty() ? WideOf(p) : w), ec);
-    return Lower(Utf8Of((ec ? fs::path(WideOf(p)) : a).lexically_normal().wstring()));
+    std::string c = Lower(Utf8Of((ec ? fs::path(WideOf(p)) : a).lexically_normal().wstring()));
+    cache->emplace(p, c);
+    return c;
 }
 
 bool SamePath(const std::string& a, const std::string& b) { return !a.empty() && !b.empty() && Canon(a) == Canon(b); }
@@ -126,7 +140,11 @@ bool HeaderMatches(const Value& h, const Filters& f) {
         bool any = false;
         for (const std::string& p : f.plugins) {
             if (HasSeparator(p)) {
-                any = any || SamePath(p, StrOf(h, "output")) || SamePath(p, StrOf(h, "input"));
+                // As written, or (Linux, macOS) the same once links are resolved.
+                auto same = [&](const std::string& j) {
+                    return SamePath(p, j) || (!p.empty() && !j.empty() && LinkCanon(p, &f.linkCanon) == LinkCanon(j, &f.linkCanon));
+                };
+                any = any || same(StrOf(h, "output")) || same(StrOf(h, "input"));
             } else {
                 std::set<std::string> files;
                 FilesNamed(h, p, &files);

@@ -11,7 +11,8 @@ is a file of its own ("Skyrim Query Engine (Linux)", main files, manual download
 has nothing to install from it). The Linux ARM64 zip ("Skyrim Query Engine (Linux ARM64)") and the macOS zip
 ("Skyrim Query Engine (macOS)") are files of their own the same way. Every file's note is FILE_NOTE, one fixed text
 (user, 2026-12-04); the Linux files' add their glibc requirement (LINUX_NOTE, LINUX_ARM64_NOTE), the macOS file's its
-system and that it is unsigned (MAC_NOTE). The SHA-256s are in the GitHub release notes.
+system and that it is unsigned (MAC_NOTE). The SHA-256s are on the GitHub release: the Windows files' in its notes, the
+Linux and macOS files' in the attached SHA256SUMS-linux.txt, SHA256SUMS-linux-arm64.txt and SHA256SUMS-macos.txt.
 The changelog comes from the
 release notes: the first line, then each section heading and bullet, with Markdown stripped, except
 the "Upgrading..." and "Verification" sections. The page's own text is never touched. Re-running is

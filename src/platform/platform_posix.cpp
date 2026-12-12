@@ -52,11 +52,22 @@ namespace skqe::platform {
 namespace fs = std::filesystem;
 
 namespace {
-// pipe2 is Linux-only: macOS gets pipe + fcntl (fine here: no other thread forks between the two calls that matter).
+// pipe2 is Linux-only: macOS gets pipe + fcntl. Between the two calls a posix_spawn on another thread would hand the new pipe's ends
+// to its child (which then holds a write end open, and a reader of the pipe never sees its end); every spawn here takes the same lock
+// (SpawnGuard), so none starts in that gap. (POSIX_SPAWN_CLOEXEC_DEFAULT would need every inherited descriptor named again.)
+#ifndef __linux__
+std::mutex g_pipeSpawnLock;
+#endif
+struct SpawnGuard {
+#ifndef __linux__
+    std::lock_guard<std::mutex> g{g_pipeSpawnLock};
+#endif
+};
 int PipeFlags(int fds[2], int flags) {
 #ifdef __linux__
     return pipe2(fds, flags);
 #else
+    [[maybe_unused]] SpawnGuard guard;
     if (pipe(fds) != 0) return -1;
     for (int i = 0; i < 2; ++i) {
         if (flags & O_CLOEXEC) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
@@ -662,9 +673,14 @@ bool MoveNoCopy(const fs::path& from, const fs::path& to) {
     if (errno == EEXIST) {
         // A change of case only ("a.esp" to "A.esp") on a volume that ignores case: `to` "exists" because it is `from` itself.
         // rename() changes the stored spelling there, as MoveFileExW does on Windows.
+        // Only the same directory entry counts: same folder (as spelled), last parts equal ignoring case, one inode, and one stored
+        // name (two hard links of one file are two entries: "a.esp" -> "b.esp" stays refused; rename() would do nothing and say
+        // it worked). A case change of a folder part (Dir/a -> dir/A) is refused too.
         struct stat a {}, b {};
-        if (lstat(f.c_str(), &a) == 0 && lstat(t.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino && f != t &&
-            NamesIgnoreCase(fs::path(t)) && fs::path(f).parent_path() == fs::path(t).parent_path())
+        const fs::path pf(f), pt(t);
+        if (f != t && pf.parent_path() == pt.parent_path() && strcasecmp(pf.filename().c_str(), pt.filename().c_str()) == 0 &&
+            lstat(f.c_str(), &a) == 0 && lstat(t.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
+            NamesIgnoreCase(pt) && NameOnDisk(pf) == NameOnDisk(pt))
             return rename(f.c_str(), t.c_str()) == 0;
         errno = EEXIST;
         return false;
@@ -756,7 +772,13 @@ uint32_t ProbeWritable(const fs::path& p) {
 bool FlushFile(const fs::path& p) {
     const int fd = open(Native(p).c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0) return false;
+#ifdef __APPLE__
+    // macOS: fsync only hands the data to the drive, which may keep it in its cache; F_FULLFSYNC asks the drive to write it to the
+    // medium (what FlushFileBuffers does on Windows). Some file systems (network shares, FAT) refuse it: then fsync.
+    const bool ok = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0;
+#else
     const bool ok = fsync(fd) == 0;
+#endif
     close(fd);
     return ok;
 }
@@ -824,7 +846,7 @@ bool RunWithTimeout(const std::vector<std::wstring>& args, const std::wstring& o
     posix_spawnattr_init(&attr);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);  // a session (and process group) of its own: killed as a whole
     pid_t pid = 0;
-    const int rc = posix_spawn(&pid, a[0].c_str(), &fa, &attr, argv.data(), environ);
+    const int rc = [&] { [[maybe_unused]] SpawnGuard guard; return posix_spawn(&pid, a[0].c_str(), &fa, &attr, argv.data(), environ); }();
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (rc != 0) {
@@ -1362,7 +1384,7 @@ bool Process::Start(const std::vector<std::wstring>& args, const std::wstring& o
     posix_spawn_file_actions_addopen(&fa, 1, out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
     pid_t pid = 0;
-    const int rc = posix_spawnp(&pid, a[0].c_str(), &fa, nullptr, argv.data(), environ);
+    const int rc = [&] { [[maybe_unused]] SpawnGuard guard; return posix_spawnp(&pid, a[0].c_str(), &fa, nullptr, argv.data(), environ); }();
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) {
         if (error) *error = "cannot start " + a[0] + ": " + strerror(rc);
@@ -1428,7 +1450,7 @@ int RunCommandLine(const std::wstring& commandLine, const fs::path& outputFile, 
     posix_spawn_file_actions_addopen(&fa, 1, out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
     pid_t pid = 0;
-    const int rc = posix_spawn(&pid, "/bin/sh", &fa, nullptr, const_cast<char* const*>(argv), environ);
+    const int rc = [&] { [[maybe_unused]] SpawnGuard guard; return posix_spawn(&pid, "/bin/sh", &fa, nullptr, const_cast<char* const*>(argv), environ); }();
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) return -1;
     const uint64_t end = TickMs() + timeoutMs;
@@ -1456,7 +1478,7 @@ int RunCommandLineIO(const std::wstring& commandLine, const fs::path& stdinFile,
     if (err.empty()) posix_spawn_file_actions_adddup2(&fa, 1, 2);
     else posix_spawn_file_actions_addopen(&fa, 2, err.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
     pid_t pid = 0;
-    const int rc = posix_spawn(&pid, "/bin/sh", &fa, nullptr, const_cast<char* const*>(argv), environ);
+    const int rc = [&] { [[maybe_unused]] SpawnGuard guard; return posix_spawn(&pid, "/bin/sh", &fa, nullptr, const_cast<char* const*>(argv), environ); }();
     posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) return -1;
     const uint64_t end = TickMs() + timeoutMs;
@@ -1475,7 +1497,7 @@ int RunProcess(const std::vector<std::wstring>& args) {
     std::vector<std::string> a = Utf8Args(args);
     std::vector<char*> argv = Argv(a);
     pid_t pid = 0;
-    if (posix_spawnp(&pid, a[0].c_str(), nullptr, nullptr, argv.data(), environ) != 0) return -1;
+    if ([&] { [[maybe_unused]] SpawnGuard guard; return posix_spawnp(&pid, a[0].c_str(), nullptr, nullptr, argv.data(), environ); }() != 0) return -1;
     int status = 0;
     pid_t r;
     do r = waitpid(pid, &status, 0);
@@ -1495,7 +1517,7 @@ int RunCaptureArgs(const std::vector<std::wstring>& args, std::string* output) {
     posix_spawn_file_actions_adddup2(&fa, pipefd[1], 1);
     pid_t pid = 0;
     fflush(stdout);
-    const int rc = posix_spawnp(&pid, a[0].c_str(), &fa, nullptr, argv.data(), environ);
+    const int rc = [&] { [[maybe_unused]] SpawnGuard guard; return posix_spawnp(&pid, a[0].c_str(), &fa, nullptr, argv.data(), environ); }();
     posix_spawn_file_actions_destroy(&fa);
     close(pipefd[1]);
     if (rc != 0) {
@@ -1521,7 +1543,7 @@ bool StdinIsPerson() { return isatty(0) != 0; }
 
 int RunCapture(const std::wstring& commandLine, std::string* output) {
     output->clear();
-    FILE* p = popen(ToUtf8(commandLine).c_str(), "r");
+    FILE* p = [&] { [[maybe_unused]] SpawnGuard guard; return popen(ToUtf8(commandLine).c_str(), "r"); }();
     if (!p) return -1;
     char buf[4096];
     for (size_t n; (n = fread(buf, 1, sizeof(buf), p)) > 0;) output->append(buf, n);
@@ -1574,6 +1596,7 @@ struct DirWatcher::Impl {
     std::string root;  // real path, no trailing slash
     std::mutex mu;
     std::vector<std::string> pending;  // relative names
+    size_t maxPending = 1024;          // past it, Overflow (as a full ReadDirectoryChangesW buffer / inotify queue)
     bool overflow = false, gone = false;
 
     static void Callback(ConstFSEventStreamRef, void* info, size_t n, void* paths, const FSEventStreamEventFlags flags[],
@@ -1597,6 +1620,12 @@ struct DirWatcher::Impl {
                     continue;
                 std::string rel = full.substr(m->root.size() + 1);
                 if (!m->recursive && rel.find('/') != std::string::npos) continue;
+                if (m->overflow) continue;
+                if (m->pending.size() >= m->maxPending) {  // too many to list: the reader looks again
+                    m->overflow = true;
+                    m->pending.clear();
+                    continue;
+                }
                 m->pending.push_back(std::move(rel));
             }
         }
@@ -1618,9 +1647,12 @@ DirWatcher::~DirWatcher() {
         if (f >= 0) close(f);
 }
 
-bool DirWatcher::Open(const fs::path& dir, bool recursive, size_t) {
-    Close();
+bool DirWatcher::Open(const fs::path& dir, bool recursive, size_t bufferBytes) {
+    Close();  // the old stream's queue is drained there: no late callback reaches the state set below
     Impl& m = *impl_;
+    // The same budget as the other systems: about one listed name per 64 bytes of the buffer the caller would give
+    // ReadDirectoryChangesW / inotify.
+    m.maxPending = std::max<size_t>(64, bufferBytes / 64);
     char real[PATH_MAX + 1];
     if (!realpath(Native(dir).c_str(), real)) return false;
     struct stat st {};
@@ -1652,6 +1684,11 @@ DirWatcher::Result DirWatcher::Wait(std::vector<std::wstring>* names) {
     names->clear();
     Impl& m = *impl_;
     for (;;) {
+        // Wake first, as the inotify Wait does: a stream that keeps reporting changes must not hold off a Stop.
+        if (m.wake[0] >= 0) {
+            pollfd w{m.wake[0], POLLIN, 0};
+            if (poll(&w, 1, 0) > 0 && (w.revents & POLLIN)) return Result::Woken;
+        }
         {
             std::lock_guard<std::mutex> lock(m.mu);
             if (m.gone) return Result::Error;
@@ -1689,7 +1726,11 @@ void DirWatcher::Close() {
     Impl& m = *impl_;
     if (m.stream) {
         FSEventStreamStop(m.stream);
-        FSEventStreamInvalidate(m.stream);  // no callback runs after this returns
+        FSEventStreamInvalidate(m.stream);
+        // Stop and Invalidate unschedule the stream but do not wait for a callback already running on the queue: a block run
+        // through the (serial) queue returns only after it, so after this no callback touches Impl or writes to notify[1]
+        // (the pipe is closed, and Impl freed or reused, only after this).
+        if (m.queue) dispatch_sync_f(m.queue, nullptr, [](void*) {});
         FSEventStreamRelease(m.stream);
         m.stream = nullptr;
     }
@@ -1697,8 +1738,15 @@ void DirWatcher::Close() {
         dispatch_release(m.queue);
         m.queue = nullptr;
     }
+    // What the old stream left: its names, flags and the bytes it wrote into the event pipe.
+    if (m.notify[0] >= 0) {
+        char drain[256];
+        while (read(m.notify[0], drain, sizeof drain) > 0) {
+        }
+    }
     std::lock_guard<std::mutex> lock(m.mu);
     m.pending.clear();
+    m.overflow = m.gone = false;
 }
 #else
 // ---------------------------------------------------------------- folder watching (inotify)

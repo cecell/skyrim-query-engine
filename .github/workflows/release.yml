@@ -376,6 +376,8 @@ jobs:
       - name: Build and test
         env:
           NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
+          # the test that moves a file of its own to the Finder's Trash runs (CI only)
+          SKQE_TEST_TRASH: "1"
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DSKQE_EMBED_DATA=ON -DSKQE_NIF=ON -DSKQE_PG=OFF -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
@@ -413,7 +415,9 @@ jobs:
           cp -r LICENSES "$stage/"
           # The packaged skqe-w, run from its package folder, must find every data file.
           (cd "$stage" && ./skqe-w --version && ./skqe-w describe --type WEAP --field EDID > /dev/null && ./skqe-w rules > /dev/null)
-          tar -C stage -czf "dist-macos/$name.tar.gz" "$name"
+          # No AppleDouble (._name) entries for extended attributes: bsdtar adds them unless told not to.
+          COPYFILE_DISABLE=1 tar --no-mac-metadata -C stage -czf "dist-macos/$name.tar.gz" "$name"
+          if grep -q '/\._' <<< "$(tar -tzf "dist-macos/$name.tar.gz")"; then echo "AppleDouble entries in the tar.gz" && exit 1; fi
           (cd stage && zip -qr -X "../dist-macos/$name.zip" "$name")
           (cd dist-macos && shasum -a 256 *.tar.gz *.zip > SHA256SUMS-macos.txt && cat SHA256SUMS-macos.txt) | tee -a "$GITHUB_STEP_SUMMARY"
 

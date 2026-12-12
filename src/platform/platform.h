@@ -220,8 +220,9 @@ bool MoveReplacing(const std::filesystem::path& from, const std::filesystem::pat
 // Move or rename a file or folder; false when `to` exists (MoveFileW / rename after a check).
 bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to);
 // Rename a file to a place where nothing is, in one step on one volume: false when `to` exists (nothing is replaced, the check and the
-// move are one call on Linux: renameat2 RENAME_NOREPLACE; macOS: renamex_np RENAME_EXCL; a change of case only on a volume that ignores
-// case is a rename of the file to itself and is done, as on Windows), and false with ErrorIsCrossDevice(LastError()) when the two are on different
+// move are one call on Linux: renameat2 RENAME_NOREPLACE; macOS: renamex_np RENAME_EXCL; a change of case only of the last part, on a
+// volume that ignores case, is a rename of that entry to itself and is done, as on Windows; a case change of a folder part, a hard
+// link of the same file under another name, and any case change on a volume without RENAME_EXCL are refused), and false with ErrorIsCrossDevice(LastError()) when the two are on different
 // volumes: it never copies, so a file never shows up half written under its final name (MoveFileW would copy across volumes by itself;
 // this is MoveFileExW with no flags).
 bool MoveNoCopy(const std::filesystem::path& from, const std::filesystem::path& to);
@@ -252,7 +253,7 @@ bool ErrorIsNotFound(uint32_t err);
 bool MoveFileRetrying(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, uint32_t* err, unsigned maxWaitMs = 10000);
 // 0 when the existing file can be opened for writing (a sharing violation is retried for up to ten seconds), else the error number.
 uint32_t ProbeWritable(const std::filesystem::path& p);
-// Write what the file holds out to the disk (FlushFileBuffers / fsync); false when it cannot be opened.
+// Write what the file holds out to the disk (FlushFileBuffers / fsync; macOS: fcntl F_FULLFSYNC, else fsync); false when it cannot be opened.
 bool FlushFile(const std::filesystem::path& p);
 // The system's text for an error number (FormatMessage / strerror), without a trailing full stop or line end.
 std::string ErrorText(uint32_t err);
@@ -455,8 +456,9 @@ std::vector<std::wstring> Arguments(int argc, char** argv);
 
 // ---------------------------------------------------------------- folder watching
 
-// Changes under one folder: ReadDirectoryChangesW / inotify. Names are relative to the folder, with kSep between
-// parts.
+// Changes under one folder: ReadDirectoryChangesW / inotify / FSEvents (macOS). Names are relative to the folder, with kSep between
+// parts. macOS: one FSEvents stream watches the whole tree (a non-recursive watch drops the names below the first level); Overflow
+// comes from the kernel or the stream dropping events, or from more names pending than bufferBytes / 64 (at least 64).
 class DirWatcher {
 public:
     DirWatcher();

@@ -65,7 +65,8 @@ the first time ("cannot be opened because Apple cannot check it for malicious so
 - or run `./skqe` once, then **System Settings > Privacy & Security**, scroll to the message about `skqe` and click
   **Open Anyway** (once for `skqe`, once for `skqe-w`).
 
-A `.tar.gz` unpacked with `tar` in Terminal gets no quarantine mark and needs neither.
+The same applies to the `.tar.gz` (whether `tar` passes the download's quarantine mark on to the files depends on how it is
+unpacked; the `xattr` line above works either way).
 
 ## What is different on macOS
 
@@ -112,7 +113,10 @@ helpers return:
   `--load-order <bottle>/drive_c/users/<user>/AppData/Local/Skyrim Special Edition/plugins.txt`.
 
 **Not available on macOS:** the "file still being written" check of `skqe db watch` (no sharing modes, as on Linux). Folder
-watching uses FSEvents (one stream for the whole tree; no watch limit to raise). `eslify` runs `pex` (not `pex.exe`): put a
+watching uses FSEvents (one stream for the whole tree; no watch limit to raise; a burst of more changed names than the watch
+buffer allows (256 KB / 64: about 4,000) is reported as an overflow and the folder is looked at again, as on the other systems). A
+flush to disk (journal, saves) is `fcntl(F_FULLFSYNC)`, which reaches the medium as Windows' `FlushFileBuffers` does; plain
+`fsync` only where a file system refuses it. `eslify` runs `pex` (not `pex.exe`): put a
 macOS build of pex next to skqe-w or on PATH, give `--pex`, or run with `--no-scripts`.
 
 ## Intel Macs

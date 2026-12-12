@@ -205,7 +205,9 @@ target_include_directories(skqe PUBLIC src)
 # macOS: folder watching uses FSEvents (CoreServices); the Trash is NSFileManager's (Foundation, called through the Objective-C
 # runtime, libobjc); iconv is its own library there.
 if(APPLE)
-    target_link_libraries(skqe PUBLIC "-framework CoreServices" "-framework Foundation" objc iconv)
+    # Foundation is reached only through objc_getClass (no symbol of it is referenced): -needed_framework keeps it linked even
+    # with -dead_strip_dylibs, else the Trash would fail at run time with "no NSFileManager".
+    target_link_libraries(skqe PUBLIC "-framework CoreServices" "-Wl,-needed_framework,Foundation" objc iconv)
 endif()
 # The reader pins name skqe corpus add-files' extractor version.
 set_source_files_properties(src/corpus_assets_common.cpp PROPERTIES COMPILE_DEFINITIONS
@@ -452,10 +454,22 @@ if(SKQE_EDIT)
     elseif(APPLE)
         # macOS: Apple silicon only (aarch64-apple-darwin); an Intel Mac build would need x86_64-apple-darwin here.
         set(SKQE_NIF_FFI_DIR_DEFAULT "$ENV{HOME}/build/nif-rs-${SKQE_NIF_FFI_SHORT}")
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+        # The architecture built for: CMAKE_OSX_ARCHITECTURES when set (one only: a universal build would need both Rust targets
+        # and a lipo of the two libraries), else the host's processor.
+        set(SKQE_NIF_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+        if(CMAKE_OSX_ARCHITECTURES)
+            list(LENGTH CMAKE_OSX_ARCHITECTURES SKQE_NIF_NARCH)
+            if(SKQE_NIF_NARCH GREATER 1)
+                message(FATAL_ERROR "NIF: CMAKE_OSX_ARCHITECTURES names ${SKQE_NIF_NARCH} architectures; nif-ffi is built for one (a universal build is not supported)")
+            endif()
+            set(SKQE_NIF_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+        endif()
+        if(SKQE_NIF_ARCH MATCHES "^(arm64|aarch64)$")
             set(SKQE_NIF_TARGET aarch64-apple-darwin)
-        else()
+        elseif(SKQE_NIF_ARCH STREQUAL "x86_64")
             set(SKQE_NIF_TARGET x86_64-apple-darwin)
+        else()
+            message(FATAL_ERROR "NIF: no Rust target for the macOS architecture '${SKQE_NIF_ARCH}'")
         endif()
         set(SKQE_NIF_LIBNAME libnif_ffi.a)
         set(SKQE_NIF_RUSTFLAGS "")
@@ -512,6 +526,10 @@ if(SKQE_EDIT)
         endif()
         set(SKQE_NIF_LIB ${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target/${SKQE_NIF_TARGET}/release/${SKQE_NIF_LIBNAME})
         set(SKQE_NIF_ENV CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target CARGO_PROFILE_RELEASE_DEBUG=0)
+        if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+            # The Rust library built for the same oldest macOS as the rest (Rust's own default is lower).
+            list(APPEND SKQE_NIF_ENV MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET})
+        endif()
         if(SKQE_NIF_RUSTFLAGS)
             list(APPEND SKQE_NIF_ENV "RUSTFLAGS=${SKQE_NIF_RUSTFLAGS}")
         endif()

@@ -179,8 +179,15 @@ jobs:
 
   # macOS on Apple silicon (arm64 only): Apple clang from the runner's Xcode, the same steps as Linux. nif-ffi is built for
   # aarch64-apple-darwin. The deployment target is macOS 14, the oldest system the release promises.
+  # SKQE_TEST_TRASH=1: the test that moves a file of its own to the Finder's Trash runs (only here, never on a person's Mac).
+  # macos-14 (Sonoma) is the oldest system the release promises, so its tests run there too (libiconv, FSEvents and libc
+  # behaviour can differ by version); macos-15 is what the release is built on.
   macos:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-14]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
 
@@ -221,6 +228,7 @@ jobs:
           NIF_COMMIT: ${{ steps.nifpin.outputs.commit }}
           # no pex, no game data, no Windows-only cases (one more than Linux: see BUILDING-MACOS.md)
           MAX_SKIPPED: 29
+          SKQE_TEST_TRASH: "1"
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DSKQE_NIF=ON -DSKQE_NIF_FFI_DIR="$GITHUB_WORKSPACE/nif-rs" -DCMAKE_CXX_FLAGS="-Wformat -Werror=format"
           cmake --build build
@@ -240,7 +248,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: skqe-macos-arm64
+          name: skqe-${{ matrix.runner }}-arm64
           path: |
             build/skqe
             build/skqe-w
