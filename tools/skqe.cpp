@@ -1115,13 +1115,25 @@ WHAT IS IN IT (schema version 20)
                   Creation Kit shows a stored number ("x255", "1/x", "/24",
                   ... "if:type=1,3"): skqe export --display applies it.
   st_asset_columns  the plain columns that hold one asset file name each
-                  ("column" = 't_armo.model', type texture / mesh / animation /
-                  sound / voice / script / other; quote "column" in SQL). Names
-                  inside JSON (STAT.MNAM, VMAD script names) and asset_refs's
-                  own mixed columns (path, name, raw) are not listed: search
-                  those in asset_refs.
+                  (column_name = 't_armo.model', type texture / mesh / animation /
+                  sound / voice / script / other). No
+                  listed column is JSON: the names STAT.MNAM and the VMAD script
+                  lists hold as JSON are in stat_mnam (t_stat_mnam.mnam) and
+                  vmad_scripts (t_vmad_scripts.name), listed as mesh and
+                  script. asset_refs's own mixed columns (path, name, raw) are
+                  not listed.
+  stat_mnam       child table: one row per LOD level of a STAT that has a mesh
+                  (idx = the level, mnam = the file name as stored); indexed,
+                  WHERE mnam = '..' compares without regard to case. The JSON
+                  column stat.mnam stays.
+  vmad_scripts    child table: the script names of every record type's VMAD, one
+                  row each (source = 't_acti.vmad_scripts' for an attached
+                  script, 't_qust.vmad_fragments' for a fragment script; idx =
+                  position in it; name = the script name as stored). WHERE name
+                  = 'x' is one indexed lookup. Physical tables t_stat_mnam and
+                  t_vmad_scripts (keyed by forms.id); the JSON columns stay.
 
-KEYS
+)HELP" R"HELP(KEYS
   form_key = owner plugin_no * 16777216 + object ID. It is the same in every
   table, whichever plugin a reference was read from, so joins are plain
   integer joins. Owner: form_key >> 24. Object ID: form_key & 0xFFFFFF.

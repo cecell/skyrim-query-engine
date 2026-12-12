@@ -156,6 +156,16 @@ bool DeletePluginRows(Db& db, const Schema& schema, const std::set<std::string>&
                 return false;
             }
     }
+    {
+        Stmt mnam{db.Prepare("DELETE FROM t_stat_mnam WHERE form_id BETWEEN ?1 AND ?2", error)};
+        Stmt vmad{db.Prepare("DELETE FROM t_vmad_scripts WHERE form_id BETWEEN ?1 AND ?2", error)};
+        if (!mnam.st || !vmad.st) return false;
+        for (int no : nos)
+            if (!range(&mnam, no) || !range(&vmad, no)) {
+                *error = db.Message();
+                return false;
+            }
+    }
     std::string sql;
     for (const auto& t : schema.tables())
         if (t.IsHeader()) sql += "DELETE FROM " + Quote(t.PhysicalName()) + " WHERE plugin_no" + inPlan + ";\n";
@@ -791,6 +801,10 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         sinkOwner.reset();
         return buildFresh(coedChange);
     }
+
+    // ---- The plain tables of STAT.MNAM and the VMAD script names, for the decoded plugins ----
+    if (!FillAssetNameTables(db, schema, true, error)) return fail();
+    say("asset names");
 
     // ---- Extras, only where they can change ----
     {

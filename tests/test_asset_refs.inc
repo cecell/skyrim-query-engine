@@ -46,6 +46,19 @@ inline Bytes Mnam(const std::vector<std::string>& names) {
     return b;
 }
 
+// A VMAD (version 5, object format 2) with the given scripts (no properties) and the bytes of the fragments part after them.
+inline Bytes Str16(const std::string& s) {
+    Bytes b;
+    b.u16(static_cast<uint16_t>(s.size())).raw(s.data(), s.size());
+    return b;
+}
+inline Bytes Vmad(const std::vector<std::string>& scripts, const Bytes& fragments = Bytes()) {
+    Bytes b;
+    b.u16(5).u16(2).u16(static_cast<uint16_t>(scripts.size()));
+    for (const auto& s : scripts) b.add(Str16(s)).u8(0).u16(0);  // name, status "added locally", no properties
+    return b.add(fragments);
+}
+
 inline void Run() {
     auto dir = tfs::temp_directory_path() / ("skqe_tests_assetrefs_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
@@ -58,6 +71,17 @@ inline void Run() {
     // STAT: the model as the author wrote it (case, slashes, a trailing CR), and the four LOD levels with a gap.
     Bytes stat = Sub("EDID", Zstring("RefStat")).add(Sub("MODL", Zstring("Meshes/Ref/Stat.NIF\r"))).add(Sub("MNAM", Mnam({"Ref\\Lod0.nif", "", "ref\\lod2.nif", "Ref\\Lod3.nif"})));
     plugin.add(Group("STAT", 0, Rec("STAT", 0x800, stat)));
+    // A second STAT whose first level is the same file in another spelling (the plain column compares without regard to case).
+    Bytes stat2 = Sub("EDID", Zstring("RefStat2")).add(Sub("MNAM", Mnam({"REF\\LOD0.NIF"})));
+    plugin.add(Group("STAT", 0, Rec("STAT", 0x804, stat2)));
+    // ACTI with two scripts, one of them also on the next record; PERK with a script and a fragment script (VMAD).
+    plugin.add(Group("ACTI", 0, Rec("ACTI", 0x805, Sub("EDID", Zstring("RefActi")).add(Sub("VMAD", Vmad({"RefScriptA", "refscriptB"}))))));
+    plugin.add(Group("ACTI", 0, Rec("ACTI", 0x806, Sub("EDID", Zstring("RefActi2")).add(Sub("VMAD", Vmad({"REFSCRIPTA"}))))));
+    {
+        Bytes frag;
+        frag.u8(2).add(Str16("PRKF_RefPerk_000807")).u16(1).u32(0).u8(0).add(Str16("PRKF_RefPerk_000807")).add(Str16("Fragment_0"));
+        plugin.add(Group("PERK", 0, Rec("PERK", 0x807, Sub("EDID", Zstring("RefPerk")).add(Sub("VMAD", Vmad({"RefPerkScript"}, frag))))));
+    }
     // DEBR: two debris models (a child table, DATA = percentage, model, flags).
     Bytes debr = Sub("EDID", Zstring("RefDebris"));
     debr.add(Sub("DATA", Bytes().u8(50).add(Zstring("Ref\\Debris\\Chunk1.nif")).u8(0)));
@@ -103,7 +127,8 @@ inline void Run() {
             CHECK(r[0][0] == "meshes\\ref\\stat.nif" && r[0][1] == "stat.nif" && r[0][2] == "Meshes/Ref/Stat.NIF\r");
             CHECK(r[0][3] == "nif" && r[0][4] == "0" && r[0][5] == "0");
         }
-        r = Q(h, "SELECT a.idx, a.path, a.name FROM asset_refs a JOIN ref_paths p ON p.path_id = a.path_id WHERE p.type = 'STAT' AND p.path = 'MNAM' ORDER BY idx");
+        r = Q(h, "SELECT a.idx, a.path, a.name FROM asset_refs a JOIN ref_paths p ON p.path_id = a.path_id JOIN forms f ON f.id = a.form_id "
+                 "WHERE p.type = 'STAT' AND p.path = 'MNAM' AND f.edid = 'RefStat' ORDER BY idx");
         CHECK(r.size() == 3);
         if (r.size() == 3) {
             CHECK(r[0][0] == "0" && r[0][1] == "meshes\\ref\\lod0.nif" && r[0][2] == "lod0.nif");
@@ -193,20 +218,21 @@ inline void Run() {
 
     // st_asset_columns: the plain columns that hold one file name, filled from the same test asset_refs reads them with.
     {
-        CHECK(Q(h, "SELECT sql FROM sqlite_master WHERE name = 'st_asset_columns'")[0][0].find("\"column\" TEXT NOT NULL UNIQUE") != std::string::npos);
+        CHECK(Q(h, "SELECT sql FROM sqlite_master WHERE name = 'st_asset_columns'")[0][0].find("column_name TEXT NOT NULL UNIQUE") != std::string::npos);
         CHECK(Q(h, "SELECT count(*) FROM st_tables WHERE table_name = 'st_asset_columns' AND kind = 'core' AND description IS NOT NULL")[0][0] == "1");
         CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'st_asset_columns'")[0][0] == "3");
         CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name = 'st_asset_columns' AND description IS NULL")[0][0] == "0");
         CHECK(Q(h, "SELECT count(*) FROM st_asset_columns WHERE type NOT IN ('texture','mesh','animation','sound','voice','script','other')")[0][0] == "0");
-        CHECK(Q(h, "SELECT count(*) FROM st_asset_columns WHERE \"column\" LIKE 'asset_refs.%'")[0][0] == "0");  // asset_refs's own columns are mixed: not listed
+        CHECK(Q(h, "SELECT count(*) FROM st_asset_columns WHERE column_name LIKE 'asset_refs.%'")[0][0] == "0");  // asset_refs's own columns are mixed: not listed
         // Every listed table.column exists in the built database.
-        for (const auto& r : Q(h, "SELECT \"column\" FROM st_asset_columns")) {
+        for (const auto& r : Q(h, "SELECT column_name FROM st_asset_columns")) {
             const size_t dot = r[0].find('.');
             CHECK(dot != std::string::npos);
             CHECK(Q(h, "SELECT count(*) FROM pragma_table_info('" + r[0].substr(0, dot) + "') WHERE name = '" + r[0].substr(dot + 1) + "'")[0][0] == "1");
         }
-        // Every plain source column of asset_refs is listed, and only those; the others that asset_refs reads are the documented
-        // exceptions: names inside JSON (STAT.MNAM, and the VMAD script names of every record type).
+        // No asset column is JSON-backed. Every plain source column of asset_refs is listed; the columns asset_refs reads out of
+        // JSON (STAT.MNAM, and the VMAD script names of every record type) stay as they are for the code that reads them, and
+        // each has its plain table instead (t_stat_mnam.mnam, t_vmad_scripts.name), which is listed. Nothing listed is JSON.
         std::set<std::string> plain, jsonBacked;
         for (const auto& c : Q(h, "SELECT t.record_type, c.path, c.kind, t.data_table || '.' || c.column_name FROM st_columns c "
                                   "JOIN st_tables t USING (table_name) WHERE c.path IS NOT NULL AND t.record_type IS NOT NULL "
@@ -215,11 +241,15 @@ inline void Run() {
             (c[2] == "text" ? plain : jsonBacked).insert(c[3]);
         }
         std::set<std::string> listed;
-        for (const auto& r : Q(h, "SELECT \"column\" FROM st_asset_columns")) listed.insert(r[0]);
-        CHECK(listed == plain);
+        for (const auto& r : Q(h, "SELECT column_name FROM st_asset_columns")) listed.insert(r[0]);
+        CHECK(plain.count("t_stat_mnam.mnam") == 1);  // the plain MNAM table is a text column asset_refs's field list reads too
+        std::set<std::string> want = plain;
+        want.insert("t_vmad_scripts.name");  // the VMAD names: one table for every record type, so it has no record type of its own
+        CHECK(listed == want);
         CHECK(plain.size() > 100);
-        for (const char* must : {"t_stat.modl", "t_txst.tx00", "t_lens_fnam.fnam", "t_soun.fnam"}) CHECK(listed.count(must) == 1);
-        // The exceptions, exactly: STAT.MNAM and the two VMAD columns (scripts, fragments) of each record type that has them.
+        for (const char* must : {"t_stat.modl", "t_txst.tx00", "t_lens_fnam.fnam", "t_soun.fnam", "t_stat_mnam.mnam", "t_vmad_scripts.name"}) CHECK(listed.count(must) == 1);
+        // The JSON-backed columns are exactly STAT.MNAM and the two VMAD columns (scripts, fragments) of each record type that
+        // has them; none is listed, and every one has its plain table.
         std::set<std::string> expected = {"t_stat.mnam"};
         for (const auto& r : Q(h, "SELECT t.data_table || '.' || c.column_name FROM st_columns c JOIN st_tables t USING (table_name) "
                                   "WHERE t.kind = 'type' AND c.path IN ('VMAD[3]', 'VMAD[4]')"))
@@ -228,11 +258,22 @@ inline void Run() {
         CHECK(jsonBacked.count("t_stat.mnam") == 1 && jsonBacked.count("t_achr.vmad_scripts") == 1 && jsonBacked.count("t_achr.vmad_fragments") == 1);
         CHECK(jsonBacked.size() > 10);
         for (const auto& j : jsonBacked) CHECK(!listed.count(j));
+        // No listed column is JSON-backed: its dictionary kind is text, and its table is not a JSON column of a type table.
+        for (const auto& r : Q(h, "SELECT a.column_name, ifnull(c.kind, 'NONE') FROM st_asset_columns a "
+                                  "LEFT JOIN st_tables t ON t.data_table = substr(a.column_name, 1, instr(a.column_name, '.') - 1) "
+                                  "LEFT JOIN st_columns c ON c.table_name = t.table_name AND c.column_name = substr(a.column_name, instr(a.column_name, '.') + 1)")) {
+            CHECK(r[1] == "text");
+            if (r[1] != "text") fprintf(stderr, "assetrefs: listed column %s has dictionary kind %s\n", r[0].c_str(), r[1].c_str());
+        }
+        // Per type: the two plain tables are the only rows this change adds to the list.
+        CHECK(Q(h, "SELECT count(*) FROM st_asset_columns WHERE column_name IN ('t_stat_mnam.mnam', 't_vmad_scripts.name')")[0][0] == "2");
+        CHECK(Q(h, "SELECT type FROM st_asset_columns WHERE column_name = 't_stat_mnam.mnam'")[0][0] == "mesh");
+        CHECK(Q(h, "SELECT type FROM st_asset_columns WHERE column_name = 't_vmad_scripts.name'")[0][0] == "script");
         // The type of each is consistent with the kind of the asset_refs rows its field produced (mesh = nif; "other" takes any).
         int compared = 0;
-        for (const auto& r : Q(h, "SELECT a.\"column\", a.type, k.kind FROM st_asset_columns a "
-                                  "JOIN st_tables t ON t.data_table = substr(a.\"column\", 1, instr(a.\"column\", '.') - 1) "
-                                  "JOIN st_columns c ON c.table_name = t.table_name AND t.data_table || '.' || c.column_name = a.\"column\" "
+        for (const auto& r : Q(h, "SELECT a.column_name, a.type, k.kind FROM st_asset_columns a "
+                                  "JOIN st_tables t ON t.data_table = substr(a.column_name, 1, instr(a.column_name, '.') - 1) "
+                                  "JOIN st_columns c ON c.table_name = t.table_name AND t.data_table || '.' || c.column_name = a.column_name "
                                   "JOIN ref_paths p ON p.type = t.record_type AND p.path = CASE WHEN c.path IN ('DATA.model', 'DATA[1]') THEN c.path ELSE c.subrecord END "
                                   "JOIN (SELECT DISTINCT path_id, kind FROM asset_refs WHERE alt = 0) k ON k.path_id = p.path_id")) {
             ++compared;
@@ -241,12 +282,83 @@ inline void Run() {
             if (r[1] != "other" && want != r[2]) fprintf(stderr, "assetrefs: %s is %s but asset_refs holds %s\n", r[0].c_str(), r[1].c_str(), r[2].c_str());
         }
         CHECK(compared >= 4);  // STAT.MODL, DEBR, LENS, SOUN of the fixture
-        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_soun.fnam'")[0][0] == "sound");
-        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_stat.modl'")[0][0] == "mesh");
-        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_txst.tx00'")[0][0] == "texture");
-        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_idle.dnam'")[0][0] == "animation");
-        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_hdpt_nam1.nam1'")[0][0] == "other");  // .tri files
-        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.\"column\" = 't_race_modl.modl'")[0][0] == "other");  // mixed
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.column_name = 't_soun.fnam'")[0][0] == "sound");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.column_name = 't_stat.modl'")[0][0] == "mesh");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.column_name = 't_txst.tx00'")[0][0] == "texture");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.column_name = 't_idle.dnam'")[0][0] == "animation");
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.column_name = 't_hdpt_nam1.nam1'")[0][0] == "other");  // .tri files
+        CHECK(Q(h, "SELECT a.type FROM st_asset_columns a WHERE a.column_name = 't_race_modl.modl'")[0][0] == "other");  // mixed
+    }
+
+    // The plain tables of STAT.MNAM and the VMAD script names: one file name per row, an indexed equality finds it, no JSON.
+    {
+        auto cols = [&](const char* table) {
+            std::string c;
+            for (const auto& r : Q(h, std::string("SELECT name FROM pragma_table_info('") + table + "') ORDER BY cid")) c += r[0] + ",";
+            return c;
+        };
+        CHECK(cols("t_stat_mnam") == "form_id,idx,mnam,");
+        CHECK(cols("t_vmad_scripts") == "form_id,source,idx,name,");
+        CHECK(cols("stat_mnam") == "form_key,plugin_no,idx,mnam,");  // the natural names are views, like every child table
+        CHECK(cols("vmad_scripts") == "form_key,plugin_no,source,idx,name,");
+        CHECK(Q(h, "SELECT count(*) FROM sqlite_master WHERE type = 'view' AND name IN ('stat_mnam', 'vmad_scripts')")[0][0] == "2");
+        CHECK(Q(h, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('stat_mnam_mnam', 'vmad_scripts_name')")[0][0] == "2");
+        // The dictionary: both tables are child tables with a description on every column; the file name columns say what they hold.
+        CHECK(Q(h, "SELECT count(*) FROM st_tables WHERE table_name IN ('stat_mnam', 'vmad_scripts') AND kind = 'child' AND description IS NOT NULL "
+                   "AND data_table IN ('t_stat_mnam', 't_vmad_scripts')")[0][0] == "2");
+        CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name IN ('stat_mnam', 'vmad_scripts')")[0][0] == "9");
+        CHECK(Q(h, "SELECT count(*) FROM st_columns WHERE table_name IN ('stat_mnam', 'vmad_scripts') AND description IS NULL")[0][0] == "0");
+        CHECK(Q(h, "SELECT record_type || '.' || subrecord FROM st_tables WHERE table_name = 'stat_mnam'")[0][0] == "STAT.MNAM");
+        // A lookup by the file name alone is one indexed equality (SEARCH ... USING INDEX), table and view.
+        const std::pair<const char*, const char*> lookups[] = {
+            {"SELECT form_id FROM t_vmad_scripts WHERE name = 'RefScriptA'", "vmad_scripts_name"},
+            {"SELECT form_key FROM vmad_scripts WHERE name = 'RefScriptA'", "vmad_scripts_name"},
+            {"SELECT form_id FROM t_stat_mnam WHERE mnam = 'x.nif'", "stat_mnam_mnam"},
+            {"SELECT form_key FROM stat_mnam WHERE mnam = 'x.nif'", "stat_mnam_mnam"}};
+        for (const auto& l : lookups) {
+            std::string plan;
+            for (const auto& r : Q(h, std::string("EXPLAIN QUERY PLAN ") + l.first)) plan += r[3] + "; ";
+            const bool indexed = plan.find(std::string("INDEX ") + l.second) != std::string::npos && plan.find("SCAN t_") == std::string::npos;
+            CHECK(indexed);
+            if (!indexed) fprintf(stderr, "assetrefs: %s: %s\n", l.first, plan.c_str());
+        }
+        // STAT.MNAM: one row per level with a mesh, idx = the level, the name as stored; the JSON column stays.
+        auto r = Q(h, "SELECT m.idx, m.mnam FROM t_stat_mnam m JOIN forms f ON f.id = m.form_id WHERE f.edid = 'RefStat' ORDER BY m.idx");
+        CHECK(r.size() == 3);
+        if (r.size() == 3) {
+            CHECK(r[0][0] == "0" && r[0][1] == "Ref\\Lod0.nif");
+            CHECK(r[1][0] == "2" && r[1][1] == "ref\\lod2.nif");
+            CHECK(r[2][0] == "3" && r[2][1] == "Ref\\Lod3.nif");
+        }
+        CHECK(Q(h, "SELECT count(*) FROM t_stat WHERE mnam IS NOT NULL")[0][0] == "2");  // the JSON column is still there
+        // The same file in two spellings: one equality finds both, whatever the case; the view shows form_key and plugin_no.
+        CHECK(Q(h, "SELECT count(*) FROM t_stat_mnam WHERE mnam = 'ref\\lod0.nif'")[0][0] == "2");
+        CHECK(Q(h, "SELECT count(*) FROM stat_mnam s JOIN forms f ON f.form_key = s.form_key AND f.plugin_no = s.plugin_no WHERE s.mnam = 'REF\\LOD0.NIF' AND f.edid IN ('RefStat', 'RefStat2')")[0][0] == "2");
+        CHECK(Q(h, "SELECT count(*) FROM t_stat_mnam WHERE mnam = 'ref\\lod1.nif'")[0][0] == "0");  // the empty level has no row
+        // VMAD: scripts and fragment scripts of every record type in one table; source is the column the name sits in.
+        r = Q(h, "SELECT v.source, v.idx, v.name FROM t_vmad_scripts v JOIN forms f ON f.id = v.form_id WHERE f.edid = 'RefActi' ORDER BY v.idx");
+        CHECK(r.size() == 2);
+        if (r.size() == 2) {
+            CHECK(r[0][0] == "t_acti.vmad_scripts" && r[0][1] == "0" && r[0][2] == "RefScriptA");
+            CHECK(r[1][0] == "t_acti.vmad_scripts" && r[1][1] == "1" && r[1][2] == "refscriptB");
+        }
+        // One equality by script name alone finds every record that uses it, in any spelling and any record type.
+        CHECK(Q(h, "SELECT count(*) FROM t_vmad_scripts WHERE name = 'refscripta'")[0][0] == "2");
+        CHECK(Q(h, "SELECT group_concat(f.edid) FROM (SELECT f.edid FROM t_vmad_scripts v JOIN forms f ON f.id = v.form_id WHERE v.name = 'REFSCRIPTA' ORDER BY f.edid) f")[0][0] == "RefActi,RefActi2");
+        CHECK(Q(h, "SELECT count(*) FROM vmad_scripts WHERE name = 'RefPerkScript' AND source = 't_perk.vmad_scripts'")[0][0] == "1");
+        CHECK(Q(h, "SELECT count(*) FROM t_vmad_scripts WHERE name = 'PRKF_RefPerk_000807' AND source = 't_perk.vmad_fragments'")[0][0] != "0");
+        CHECK(Q(h, "SELECT count(*) FROM t_vmad_scripts WHERE source NOT IN (SELECT t.data_table || '.' || c.column_name FROM st_columns c "
+                   "JOIN st_tables t USING (table_name) WHERE c.path IN ('VMAD[3]', 'VMAD[4]'))")[0][0] == "0");  // source names real columns
+        // The rows are exactly the names asset_refs holds for the same fields: same count, same (form, name) set both ways.
+        const std::string stat = "SELECT a.form_id, a.raw FROM asset_refs a JOIN ref_paths p ON p.path_id = a.path_id WHERE p.type = 'STAT' AND p.path = 'MNAM'";
+        const std::string vmad = "SELECT a.form_id, a.raw FROM asset_refs a JOIN ref_paths p ON p.path_id = a.path_id WHERE p.path = 'VMAD' AND a.alt = 0";
+        CHECK(Q(h, "SELECT (SELECT count(*) FROM t_stat_mnam) - (SELECT count(*) FROM (" + stat + "))")[0][0] == "0");
+        CHECK(Q(h, "SELECT (SELECT count(*) FROM t_vmad_scripts) - (SELECT count(*) FROM (" + vmad + "))")[0][0] == "0");
+        CHECK(Q(h, "SELECT count(*) FROM (SELECT form_id, mnam FROM t_stat_mnam EXCEPT " + stat + ")")[0][0] == "0");
+        CHECK(Q(h, "SELECT count(*) FROM (" + stat + " EXCEPT SELECT form_id, mnam FROM t_stat_mnam)")[0][0] == "0");
+        CHECK(Q(h, "SELECT count(*) FROM (SELECT form_id, name FROM t_vmad_scripts EXCEPT " + vmad + ")")[0][0] == "0");
+        CHECK(Q(h, "SELECT count(*) FROM (" + vmad + " EXCEPT SELECT form_id, name FROM t_vmad_scripts)")[0][0] == "0");
+        CHECK(Q(h, "SELECT count(*) FROM t_vmad_scripts")[0][0] != "0");
     }
 
     // The schema 19 reader: a plugin database from before this change is refused with the way out, by dbq and by db add.

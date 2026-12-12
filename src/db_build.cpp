@@ -1139,7 +1139,7 @@ CREATE TABLE st_columns(
 -- The columns that hold one asset file name each (see FillAssetColumns).
 CREATE TABLE st_asset_columns(
   id       INTEGER PRIMARY KEY,
-  "column" TEXT NOT NULL UNIQUE,  -- 'table.column_name' of the physical table, e.g. 't_armo.model'
+  column_name TEXT NOT NULL UNIQUE,  -- 'table.column_name' of the physical table, e.g. 't_armo.model'
   type     TEXT NOT NULL CHECK (type IN ('texture','mesh','animation','sound','voice','script','other'))
 );
 
@@ -1645,11 +1645,11 @@ const char* AssetColumnType(const std::string& rt, const std::string& field, con
     return !strcmp(kind, "nif") ? "mesh" : kind;
 }
 
-// st_asset_columns: every plain column asset_refs reads (a column that holds one file name as text; names inside JSON are
-// not plain: STAT.MNAM and the VMAD script names are left out). Built from the schema with the same test BuildAssetRefs
-// uses, so the two cannot differ.
+// st_asset_columns: every plain column that holds one asset file name: the plain columns asset_refs reads (text columns of the
+// schema, found with the same test BuildAssetRefs uses, so the two cannot differ) and the two plain tables that carry the names
+// the type tables hold only as JSON, STAT.MNAM (t_stat_mnam.mnam) and the VMAD script names (t_vmad_scripts.name).
 bool FillAssetColumns(Db& db, const Schema& schema, std::string* error) {
-    Stmt ins{db.Prepare("INSERT INTO st_asset_columns(\"column\", type) VALUES(?,?)", error)};
+    Stmt ins{db.Prepare("INSERT INTO st_asset_columns(column_name, type) VALUES(?,?)", error)};
     if (!ins.st) return false;
     for (const auto& t : schema.tables())
         for (const auto& col : t.columns) {
@@ -1659,6 +1659,9 @@ bool FillAssetColumns(Db& db, const Schema& schema, std::string* error) {
             if (!AssetColumn(t, col, &field, &root, &vmad, true) || vmad || col.kind != "text") continue;
             ins.Text(1, t.PhysicalName() + "." + col.name).Text(2, AssetColumnType(t.rt, field, root)).Run();
         }
+    // The plain tables of the two fields a type table holds as JSON (FillAssetNameTables).
+    ins.Text(1, "t_stat_mnam.mnam").Text(2, "mesh").Run();
+    ins.Text(1, "t_vmad_scripts.name").Text(2, "script").Run();
     return true;
 }
 
@@ -1673,6 +1676,46 @@ std::string AssetBaseName(const std::string& path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+// One name a cell holds: idx = where it sits (see asset_refs.idx), raw = as the plugin stores it, path = normalized.
+struct AssetName {
+    int64_t idx;
+    std::string raw, path;
+};
+
+// The names of one cell of an asset column (the text of the cell, `rowIdx` = the child row's idx, 0 in a type table), in
+// order: what asset_refs and the plain tables of STAT.MNAM and the VMAD script names (FillAssetNameTables) are both made
+// from, so their rows cannot differ. A name that does not normalize keeps a row (what the plugin says, lower case) unless it
+// is blank.
+void CellAssetNames(const char* text, const TableDef& t, const ColumnDef& col, const char* root, bool vmad, int64_t rowIdx,
+                    std::vector<AssetName>* out) {
+    out->clear();
+    std::vector<std::string> names;
+    const bool listed = vmad || col.kind != "text";  // names inside JSON: idx is the position in the list
+    Value v;
+    std::string ignored;
+    if (listed) {
+        if (text[0] != '[' || !ParseJson(text, &v, &ignored)) return;
+        if (vmad) ScriptNames(v, col.path == "VMAD[4]", &names);
+        else Strings(v, &names);
+    } else {
+        names.push_back(text);
+    }
+    for (size_t k = 0; k < names.size(); ++k) {
+        const std::string& n = names[k];
+        std::string p = assets::NormalizeAssetPath(n, root);
+        if (p.empty() || p == root) {
+            // Nothing to normalize to: a row anyway (what the plugin says, lower case) unless the value is blank.
+            std::string lowered = AssetLower(n);
+            for (char& ch : lowered) ch = ch == '/' ? '\\' : ch;
+            if (lowered.find_first_not_of(" \t\r\n\\") == std::string::npos) continue;
+            p = lowered;
+        } else if (vmad) {
+            p += ".pex";
+        }
+        out->push_back({listed ? (t.fs.empty() ? 0 : rowIdx * 1000) + static_cast<int64_t>(k) : rowIdx, n, p});
+    }
+}
+
 // asset_refs from the path fields of the type and child tables and from
 // VMAD script names (Scripts\<name>.pex). One row per name an occurrence holds (no merging: idx says where it sits), and
 // for a sound named as .wav a second row, alt = 1, for the .xwm the game plays when there is no .wav.
@@ -1683,6 +1726,7 @@ bool BuildAssetRefs(ExtraContext& c, std::string* error) {
     Stmt addPath{c.db.Prepare("INSERT OR IGNORE INTO ref_paths(type, path) VALUES(?,?)", error)};
     Stmt getPath{c.db.Prepare("SELECT path_id FROM ref_paths WHERE type = ? AND path = ?", error)};
     if (!ins.st || !addPath.st || !getPath.st) return false;
+    std::vector<AssetName> names;
     for (const auto& t : c.schema.tables()) {
         for (const auto& col : t.columns) {
             std::string field;
@@ -1696,49 +1740,120 @@ bool BuildAssetRefs(ExtraContext& c, std::string* error) {
             const std::string sql = FieldRowsSql(t, col.name, "t." + Quote(col.name) + " IS NOT NULL", c.partial, true);
             Stmt q{c.db.Prepare(sql.c_str(), error)};
             if (!q.st) return false;
-            std::vector<std::string> names;
             while (sqlite3_step(q.st) == SQLITE_ROW) {
                 const char* text = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2));
                 if (!text) continue;
-                names.clear();
-                const bool listed = vmad || col.kind != "text";  // names inside JSON: idx is the position in the list
-                Value v;
-                std::string ignored;
-                if (listed) {
-                    if (text[0] != '[' || !ParseJson(text, &v, &ignored)) continue;
-                    if (vmad) ScriptNames(v, col.path == "VMAD[4]", &names);
-                    else Strings(v, &names);
-                } else {
-                    names.push_back(text);
-                }
+                CellAssetNames(text, t, col, root, vmad, sqlite3_column_int64(q.st, 4), &names);
                 const bool hasForm = sqlite3_column_type(q.st, 3) != SQLITE_NULL;
                 const int64_t formId = sqlite3_column_int64(q.st, 3);
-                const int64_t rowIdx = sqlite3_column_int64(q.st, 4);
-                for (size_t k = 0; k < names.size(); ++k) {
-                    const std::string& n = names[k];
-                    std::string p = assets::NormalizeAssetPath(n, root);
-                    if (p.empty() || p == root) {
-                        // Nothing to normalize to: a row anyway (what the plugin says, lower case) unless the value is blank.
-                        std::string lowered = AssetLower(n);
-                        for (char& ch : lowered) ch = ch == '/' ? '\\' : ch;
-                        if (lowered.find_first_not_of(" \t\r\n\\") == std::string::npos) continue;
-                        p = lowered;
-                    } else if (vmad) {
-                        p += ".pex";
-                    }
-                    const int64_t idx = listed ? (t.fs.empty() ? 0 : rowIdx * 1000) + static_cast<int64_t>(k) : rowIdx;
-                    const char* kind = AssetKindOf(p, root);
+                for (const AssetName& an : names) {
+                    const char* kind = AssetKindOf(an.path, root);
                     auto put = [&](const std::string& path, int alt) {
                         ins.Int(1, sqlite3_column_int64(q.st, 0)).Int(2, sqlite3_column_int64(q.st, 1)).Text(3, path).Int(4, pathId);
                         if (hasForm) ins.Int(5, formId);
                         else ins.Null(5);
-                        ins.Int(6, idx).Text(7, kind).Text(8, n).Text(9, AssetBaseName(path)).Int(10, alt).Run();
+                        ins.Int(6, an.idx).Text(7, kind).Text(8, an.raw).Text(9, AssetBaseName(path)).Int(10, alt).Run();
                     };
-                    put(p, 0);
-                    if (!strcmp(kind, "sound") && p.size() > 4 && p.compare(p.size() - 4, 4, ".wav") == 0)
-                        put(p.substr(0, p.size() - 4) + ".xwm", 1);
+                    put(an.path, 0);
+                    if (!strcmp(kind, "sound") && an.path.size() > 4 && an.path.compare(an.path.size() - 4, 4, ".wav") == 0)
+                        put(an.path.substr(0, an.path.size() - 4) + ".xwm", 1);
                 }
             }
+        }
+    }
+    return true;
+}
+
+// The plain tables of the two asset fields a type table can only hold as JSON: one row per file name, searchable with an
+// indexed equality and no JSON function. t_stat_mnam(form_id, idx, mnam): the LOD mesh of each level of a STAT (idx = the
+// level; an empty level has no row), the child-table layout of t_lens_fnam. t_vmad_scripts(form_id, source, idx, name): the
+// script names of every record type's VMAD (source = 't_acti.vmad_scripts' or 't_qust.vmad_fragments': the physical column
+// the names are in; idx = the position in it), one table for all types because a script is looked up by its name alone.
+// The values are the names as the plugin stores them; the JSON columns stay. Filled after the rows are written (build-db, db
+// sync for the decoded plugins, the corpus builder), whatever extras are built.
+bool FillAssetNameTables(Db& db, const Schema& schema, bool partial, std::string* error) {
+    Stmt mnam{db.Prepare("INSERT INTO t_stat_mnam(form_id, idx, mnam) VALUES(?,?,?)", error)};
+    Stmt vmadIns{db.Prepare("INSERT INTO t_vmad_scripts(form_id, source, idx, name) VALUES(?,?,?,?)", error)};
+    if (!mnam.st || !vmadIns.st) return false;
+    std::vector<AssetName> names;
+    for (const auto& t : schema.tables()) {
+        if (t.IsHeader()) continue;  // no forms row (and no VMAD, no MNAM)
+        for (const auto& col : t.columns) {
+            std::string field;
+            const char* root = nullptr;
+            bool vmad = false;
+            if (!AssetColumn(t, col, &field, &root, &vmad, true) || col.kind == "text") continue;
+            const bool isMnam = t.rt == "STAT" && t.fs.empty() && field == "MNAM";
+            if (!vmad && !isMnam) continue;
+            const std::string sql = FieldRowsSql(t, col.name, "t." + Quote(col.name) + " IS NOT NULL", partial, true);
+            Stmt q{db.Prepare(sql.c_str(), error)};
+            if (!q.st) return false;
+            const std::string source = t.PhysicalName() + "." + col.name;
+            while (sqlite3_step(q.st) == SQLITE_ROW) {
+                const char* text = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2));
+                if (!text || sqlite3_column_type(q.st, 3) == SQLITE_NULL) continue;
+                const int64_t formId = sqlite3_column_int64(q.st, 3);
+                CellAssetNames(text, t, col, root, vmad, sqlite3_column_int64(q.st, 4), &names);
+                for (const AssetName& an : names) {
+                    if (isMnam) mnam.Int(1, formId).Int(2, an.idx).Text(3, an.raw).Run();
+                    else vmadIns.Int(1, formId).Text(2, source).Int(3, an.idx).Text(4, an.raw).Run();
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// The data dictionary rows (st_tables, st_columns) of stat_mnam and vmad_scripts, written like the child tables of the schema.
+bool WriteAssetNameDictionary(Stmt& insT, Stmt& insC) {
+    struct Col {
+        const char *name, *sqlType, *kind, *subrecord, *path, *refers, *desc;
+    };
+    struct Tab {
+        const char *name, *record, *subrecord, *description;
+        std::vector<Col> cols;
+    };
+    static const Col kKey = {"form_key", "INTEGER", "key", nullptr, nullptr, "forms.form_key", "the form (owner plugin_no * 16777216 + object ID)"};
+    static const Col kPlugin = {"plugin_no", "INTEGER", "key", nullptr, nullptr, "plugins.plugin_no", "the plugin this occurrence is recorded in"};
+    static const Tab kTabs[] = {
+        {"stat_mnam", "STAT", "MNAM",
+         "STAT.MNAM, the LOD mesh of each level of a static, one plain file name per row (the child-table form of the JSON column "
+         "stat.mnam, which stays): WHERE mnam = 'meshes\\x\\x_lod0.nif' uses the index, no JSON function and no LIKE. A level with no mesh "
+         "has no row.",
+         {kKey, kPlugin,
+          {"idx", "INTEGER", "key", nullptr, nullptr, nullptr, "the LOD level: 0 is the first level; a level with no mesh has no row"},
+          {"mnam", "TEXT", "text", "MNAM", "MNAM[]", nullptr,
+           "the mesh of that level, one file name as the plugin stores it (case and slashes as written); indexed, compared without regard to case"}}},
+        {"vmad_scripts", nullptr, "VMAD",
+         "The Papyrus scripts every record type's VMAD names, one plain script name per row, for all record types in one table "
+         "(the child-table form of the JSON columns <type>.vmad_scripts and <type>.vmad_fragments, which stay): "
+         "WHERE name = 'defaultActivateSelf' is one indexed lookup. source says which column the name is in: 't_acti.vmad_scripts' "
+         "is a script attached to the record, 't_qust.vmad_fragments' a fragment script (a quest, info, scene or perk fragment file, "
+         "or the script a fragment calls).",
+         {kKey, kPlugin,
+          {"source", "TEXT", "text", "VMAD", nullptr, nullptr,
+           "the physical column the name is in: t_<type>.vmad_scripts (an attached script) or t_<type>.vmad_fragments (a fragment script); the same names as st_columns"},
+          {"idx", "INTEGER", "key", nullptr, nullptr, nullptr, "position in that column's list (the order the plugin gives)"},
+          {"name", "TEXT", "text", "VMAD", nullptr, nullptr,
+           "the script name as the plugin stores it, without .pex and without a folder; indexed, compared without regard to case: WHERE name = 'x' needs nothing else"}}},
+    };
+    for (const Tab& t : kTabs) {
+        insT.Text(1, t.name).Text(2, "child");
+        if (t.record) insT.Text(3, t.record);
+        else insT.Null(3);
+        insT.Text(4, t.subrecord).Null(5).Text(6, t.description).Text(7, std::string("t_") + t.name);
+        if (!insT.Run()) return false;
+        int pos = 0;
+        for (const Col& c : t.cols) {
+            insC.Text(1, t.name).Text(2, c.name).Int(3, pos++).Text(4, c.sqlType).Text(5, c.kind);
+            if (c.subrecord) insC.Text(6, c.subrecord);
+            else insC.Null(6);
+            if (c.path) insC.Text(7, c.path);
+            else insC.Null(7);
+            if (c.refers) insC.Text(8, c.refers);
+            else insC.Null(8);
+            insC.Text(9, c.desc).Null(10).Null(11);
+            if (!insC.Run()) return false;
         }
     }
     return true;
@@ -1889,7 +2004,7 @@ const char* kCoreTables[][2] = {
     {"st_record_types", "View: every record type signature that has tables, one per row (column signature)."},
     {"st_tables", "The data dictionary: tables."},
     {"st_columns", "The data dictionary: columns."},
-    {"st_asset_columns", "The data dictionary: every plain column that holds exactly one asset file name (\"column\" = 'table.column_name' of the physical table, type = texture, mesh, animation, sound, voice, script or other). Names inside JSON (STAT.MNAM, VMAD script names) are in no column of their own: search them in asset_refs. asset_refs's own columns (path, name, raw) hold names of every kind and are not listed."},
+    {"st_asset_columns", "The data dictionary: every plain column that holds exactly one asset file name (column_name = 'table.column_name' of the physical table, type = texture, mesh, animation, sound, voice, script or other). The names STAT.MNAM and the VMAD script lists hold as JSON are in the plain tables stat_mnam (t_stat_mnam.mnam, type mesh) and vmad_scripts (t_vmad_scripts.name, type script), one file name per row, indexed; the JSON columns are not listed. asset_refs's own columns (path, name, raw) hold names of every kind and are not listed."},
 };
 
 // skqe_version: who built the database and who changed it last, and the two
@@ -1957,9 +2072,22 @@ std::string FormRefsDdl() {
            "  path_id INTEGER NOT NULL REFERENCES ref_paths,\n  PRIMARY KEY(form_id, n)\n) WITHOUT ROWID;\n";
 }
 
+// The plain tables of the asset names a type table holds only as JSON: STAT.MNAM (one row per LOD level) and the VMAD script
+// names of every record type (FillAssetNameTables). Child-table layout (form_id = forms.id, WITHOUT ROWID, the natural name
+// a view), one plain file name per row, indexed; NOCASE because file names and Papyrus script names are case-insensitive, so
+// `WHERE name = 'defaultActivateSelf'` finds every spelling through the index.
+std::string AssetNameTablesDdl() {
+    return "CREATE TABLE t_stat_mnam(\n  form_id INTEGER NOT NULL,\n  idx     INTEGER NOT NULL,\n  mnam    TEXT NOT NULL COLLATE NOCASE,\n"
+           "  PRIMARY KEY(form_id, idx)\n) WITHOUT ROWID;\n"
+           "CREATE INDEX stat_mnam_mnam ON t_stat_mnam(mnam);\n"
+           "CREATE TABLE t_vmad_scripts(\n  form_id INTEGER NOT NULL,\n  source  TEXT NOT NULL,\n  idx     INTEGER NOT NULL,\n"
+           "  name    TEXT NOT NULL COLLATE NOCASE,\n  PRIMARY KEY(form_id, source, idx)\n) WITHOUT ROWID;\n"
+           "CREATE INDEX vmad_scripts_name ON t_vmad_scripts(name);\n";
+}
+
 // Every physical data table: the type and child tables and t_form_refs.
 bool CreateDataTables(Db& db, const Schema& schema, std::string* error) {
-    if (!db.Exec(FormRefsDdl(), error)) return false;
+    if (!db.Exec(FormRefsDdl(), error) || !db.Exec(AssetNameTablesDdl(), error)) return false;
     for (const auto& td : schema.tables())
         if (!db.Exec(TableDdl(td), error)) return false;
     return true;
@@ -1989,6 +2117,9 @@ std::string CompatViews(const Schema& schema, bool tes4FormVersion) {
         sql += "CREATE VIEW " + Quote(t.name) + " AS SELECT " + ViewColumns(t, tes4FormVersion) + ViewFrom(t) + ";\n";
     sql += "CREATE VIEW form_refs AS SELECT f.form_key, f.plugin_no, r.ref_key, r.path_id "
            "FROM t_form_refs r JOIN forms f ON f.id = r.form_id;\n";
+    sql += "CREATE VIEW stat_mnam AS SELECT f.form_key, f.plugin_no, t.idx, t.mnam FROM t_stat_mnam t JOIN forms f ON f.id = t.form_id;\n";
+    sql += "CREATE VIEW vmad_scripts AS SELECT f.form_key, f.plugin_no, t.source, t.idx, t.name "
+           "FROM t_vmad_scripts t JOIN forms f ON f.id = t.form_id;\n";
     return sql;
 }
 
@@ -3008,12 +3139,16 @@ static bool WriteViewsAndDictionary(Db& db, const Schema& schema, const PatternC
                  "WHERE table_name = 'asset_refs';"
                  "UPDATE st_columns SET description = CASE column_name "
                  "WHEN 'id' THEN 'row number' "
-                 "WHEN 'column' THEN 'table.column_name of the physical table (t_armo.model): a plain column that holds one asset file name; quote it in SQL: \"column\"' "
+                 "WHEN 'column_name' THEN 'table.column_name of the physical table (t_armo.model): a plain column that holds one asset file name' "
                  "WHEN 'type' THEN 'what the file is: texture | mesh | animation | sound | voice | script | other (other also for columns of mixed kinds); voice is allowed but no plain column holds one' END "
                  "WHERE table_name = 'st_asset_columns'",
                  error) ||
         !FillAssetColumns(db, schema, error))
         return false;
+    if (!WriteAssetNameDictionary(insT, insC)) {
+        *error = db.Message();
+        return false;
+    }
     for (const auto& t : schema.tables()) {
         insT.Text(1, t.name).Text(2, t.fs.empty() ? "type" : "child").Text(3, t.rt);
         if (t.fs.empty()) insT.Null(4);
@@ -3245,6 +3380,8 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             if (!db.Exec("CREATE INDEX rb_nodes_order ON rb_nodes(plugin_no, seq);", error)) return 1;
             say("rebuild data");
         }
+        if (!FillAssetNameTables(db, schema, false, error)) return 1;
+        say("asset names (stat_mnam, vmad_scripts)");
         ExtraContext ctx{db, schema, catalog, opt.threads};
         if (earlyBuilt && failed.empty() && static_cast<size_t>(forms + engineRows) == winners.copies)
             ctx.earlyDb = Utf8(opt.out);
