@@ -1,4 +1,4 @@
-// The platform layer on Linux (and other POSIX systems).
+// The platform layer on Linux and macOS (and other POSIX systems).
 #ifndef _WIN32
 #include "platform.h"
 
@@ -11,7 +11,19 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
+#ifdef __linux__
 #include <sys/inotify.h>
+#endif
+#ifdef __APPLE__
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
+#include <libproc.h>
+#include <mach-o/dyld.h>
+#include <pthread.h>
+#include <stdio.h>  // renamex_np
+// macOS names the nanosecond modification time st_mtimespec.
+#define st_mtim st_mtimespec
+#endif
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -35,6 +47,22 @@ extern char** environ;
 namespace skqe::platform {
 
 namespace fs = std::filesystem;
+
+namespace {
+// pipe2 is Linux-only: macOS gets pipe + fcntl (fine here: no other thread forks between the two calls that matter).
+int PipeFlags(int fds[2], int flags) {
+#ifdef __linux__
+    return pipe2(fds, flags);
+#else
+    if (pipe(fds) != 0) return -1;
+    for (int i = 0; i < 2; ++i) {
+        if (flags & O_CLOEXEC) fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+        if (flags & O_NONBLOCK) fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+    }
+    return 0;
+#endif
+}
+}  // namespace
 
 // ---------------------------------------------------------------- text
 
@@ -407,10 +435,20 @@ std::wstring FinalPath(const std::wstring& p) {
 }
 
 std::wstring ExePath() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string raw(size, '\0');
+    if (_NSGetExecutablePath(raw.data(), &size) != 0) return {};
+    raw.resize(strlen(raw.c_str()));
+    char real[PATH_MAX + 1];
+    return FromUtf8(realpath(raw.c_str(), real) ? std::string(real) : raw);
+#else
     char buf[PATH_MAX + 1];
     const ssize_t n = readlink("/proc/self/exe", buf, PATH_MAX);
     if (n <= 0) return {};
     return FromUtf8(std::string_view(buf, static_cast<size_t>(n)));
+#endif
 }
 
 std::wstring TempDir() {
@@ -552,7 +590,11 @@ bool MoveReplacing(const fs::path& from, const fs::path& to) { return rename(Nat
 
 bool MoveNoCopy(const fs::path& from, const fs::path& to) {
     const std::string f = Native(from), t = Native(to);
+#ifdef __APPLE__
+    if (renamex_np(f.c_str(), t.c_str(), RENAME_EXCL) == 0) return true;
+#else
     if (renameat2(AT_FDCWD, f.c_str(), AT_FDCWD, t.c_str(), RENAME_NOREPLACE) == 0) return true;
+#endif
     if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) return false;  // (EEXIST: `to` is there)
     // a file system without RENAME_NOREPLACE: look, then rename
     struct stat st {};
@@ -836,7 +878,11 @@ bool InputFile::Open(const fs::path& p, std::string* why) {
         if (why) *why = "error " + std::to_string(errno);
         return false;
     }
+#ifdef __linux__
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#elif defined(__APPLE__)
+    fcntl(fd, F_RDAHEAD, 1);
+#endif
     h_ = fd;
     return true;
 }
@@ -1128,6 +1174,11 @@ bool UtcTime(time_t t, std::tm* out) { return gmtime_r(&t, out) != nullptr; }
 time_t TimeFromUtc(std::tm* t) { return timegm(t); }
 
 void LowerThreadPriority() {
+#ifdef __APPLE__
+    // macOS: no per-thread nice value; the utility QoS class is the "below normal" of a worker thread.
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    return;
+#endif
     // Linux: a thread's nice value is its own. Windows' "below normal" is one step down; a few nice levels here.
     const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
     errno = 0;
@@ -1156,6 +1207,11 @@ std::vector<char*> Argv(std::vector<std::string>& a) {
 }
 
 std::string ExeOf(pid_t pid) {
+#ifdef __APPLE__
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    const int got = proc_pidpath(pid, path, sizeof path);
+    return got > 0 ? std::string(path, static_cast<size_t>(got)) : std::string();
+#endif
     char buf[PATH_MAX + 1];
     const std::string link = "/proc/" + std::to_string(pid) + "/exe";
     const ssize_t n = readlink(link.c_str(), buf, PATH_MAX);
@@ -1308,7 +1364,7 @@ int RunCaptureArgs(const std::vector<std::wstring>& args, std::string* output) {
     output->clear();
     if (args.empty()) return -1;
     int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) != 0) return -1;
+    if (PipeFlags(pipefd, O_CLOEXEC) != 0) return -1;
     std::vector<std::string> a = Utf8Args(args);
     std::vector<char*> argv = Argv(a);
     posix_spawn_file_actions_t fa;
@@ -1383,6 +1439,145 @@ std::vector<std::wstring> Arguments(int argc, char** argv) {
     return out;
 }
 
+#ifdef __APPLE__
+// ---------------------------------------------------------------- folder watching (FSEvents, macOS)
+
+struct DirWatcher::Impl {
+    FSEventStreamRef stream = nullptr;
+    dispatch_queue_t queue = nullptr;
+    int wake[2] = {-1, -1};  // [0] Wake; the event pipe is notify[]
+    int notify[2] = {-1, -1};
+    bool recursive = false;
+    std::string root;  // real path, no trailing slash
+    std::mutex mu;
+    std::vector<std::string> pending;  // relative names
+    bool overflow = false, gone = false;
+
+    static void Callback(ConstFSEventStreamRef, void* info, size_t n, void* paths, const FSEventStreamEventFlags flags[],
+                         const FSEventStreamEventId[]) {
+        auto* m = static_cast<Impl*>(info);
+        auto** p = static_cast<char**>(paths);
+        {
+            std::lock_guard<std::mutex> lock(m->mu);
+            for (size_t i = 0; i < n; ++i) {
+                if (flags[i] & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
+                                kFSEventStreamEventFlagKernelDropped)) {
+                    m->overflow = true;
+                    continue;
+                }
+                if (flags[i] & kFSEventStreamEventFlagRootChanged) {
+                    m->gone = true;
+                    continue;
+                }
+                std::string full = p[i];
+                if (full.size() <= m->root.size() || full.compare(0, m->root.size(), m->root) != 0 || full[m->root.size()] != '/')
+                    continue;
+                std::string rel = full.substr(m->root.size() + 1);
+                if (!m->recursive && rel.find('/') != std::string::npos) continue;
+                m->pending.push_back(std::move(rel));
+            }
+        }
+        const char c = 1;
+        [[maybe_unused]] ssize_t r = write(m->notify[1], &c, 1);
+    }
+};
+
+DirWatcher::DirWatcher() : impl_(std::make_unique<Impl>()) {
+    if (PipeFlags(impl_->wake, O_CLOEXEC | O_NONBLOCK) != 0) impl_->wake[0] = impl_->wake[1] = -1;
+    if (PipeFlags(impl_->notify, O_CLOEXEC | O_NONBLOCK) != 0) impl_->notify[0] = impl_->notify[1] = -1;
+}
+
+DirWatcher::~DirWatcher() {
+    Close();
+    for (int f : impl_->wake)
+        if (f >= 0) close(f);
+    for (int f : impl_->notify)
+        if (f >= 0) close(f);
+}
+
+bool DirWatcher::Open(const fs::path& dir, bool recursive, size_t) {
+    Close();
+    Impl& m = *impl_;
+    char real[PATH_MAX + 1];
+    if (!realpath(Native(dir).c_str(), real)) return false;
+    struct stat st {};
+    if (stat(real, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    m.root = real;
+    while (m.root.size() > 1 && m.root.back() == '/') m.root.pop_back();
+    m.recursive = recursive;
+    m.overflow = m.gone = false;
+    m.pending.clear();
+    CFStringRef path = CFStringCreateWithCString(nullptr, m.root.c_str(), kCFStringEncodingUTF8);
+    CFArrayRef paths = CFArrayCreate(nullptr, reinterpret_cast<const void**>(&path), 1, &kCFTypeArrayCallBacks);
+    FSEventStreamContext ctx{0, &m, nullptr, nullptr, nullptr};
+    m.stream = FSEventStreamCreate(nullptr, &Impl::Callback, &ctx, paths, kFSEventStreamEventIdSinceNow, 0.05,
+                                   kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer |
+                                       kFSEventStreamCreateFlagWatchRoot);
+    CFRelease(paths);
+    CFRelease(path);
+    if (!m.stream) return false;
+    m.queue = dispatch_queue_create("skqe.dirwatcher", DISPATCH_QUEUE_SERIAL);
+    FSEventStreamSetDispatchQueue(m.stream, m.queue);
+    if (!FSEventStreamStart(m.stream)) {
+        Close();
+        return false;
+    }
+    return true;
+}
+
+DirWatcher::Result DirWatcher::Wait(std::vector<std::wstring>* names) {
+    names->clear();
+    Impl& m = *impl_;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(m.mu);
+            if (m.gone) return Result::Error;
+            if (m.overflow) {
+                m.overflow = false;
+                m.pending.clear();
+                return Result::Overflow;
+            }
+            if (!m.pending.empty()) {
+                for (auto& n : m.pending) names->push_back(FromUtf8(n));
+                m.pending.clear();
+                return Result::Changes;
+            }
+        }
+        if (!m.stream) return Result::Error;
+        pollfd p[2] = {{m.wake[0], POLLIN, 0}, {m.notify[0], POLLIN, 0}};
+        const int n = poll(p, 2, -1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return Result::Error;
+        if (p[0].revents & POLLIN) return Result::Woken;  // the pipe is never drained: woken stays woken
+        char drain[256];
+        while (read(m.notify[0], drain, sizeof drain) > 0) {
+        }
+    }
+}
+
+void DirWatcher::Wake() {
+    if (impl_->wake[1] >= 0) {
+        const char c = 1;
+        [[maybe_unused]] ssize_t r = write(impl_->wake[1], &c, 1);
+    }
+}
+
+void DirWatcher::Close() {
+    Impl& m = *impl_;
+    if (m.stream) {
+        FSEventStreamStop(m.stream);
+        FSEventStreamInvalidate(m.stream);  // no callback runs after this returns
+        FSEventStreamRelease(m.stream);
+        m.stream = nullptr;
+    }
+    if (m.queue) {
+        dispatch_release(m.queue);
+        m.queue = nullptr;
+    }
+    std::lock_guard<std::mutex> lock(m.mu);
+    m.pending.clear();
+}
+#else
 // ---------------------------------------------------------------- folder watching (inotify)
 
 struct DirWatcher::Impl {
@@ -1413,7 +1608,7 @@ struct DirWatcher::Impl {
 };
 
 DirWatcher::DirWatcher() : impl_(std::make_unique<Impl>()) {
-    if (pipe2(impl_->wake, O_CLOEXEC | O_NONBLOCK) != 0) impl_->wake[0] = impl_->wake[1] = -1;
+    if (PipeFlags(impl_->wake, O_CLOEXEC | O_NONBLOCK) != 0) impl_->wake[0] = impl_->wake[1] = -1;
 }
 
 DirWatcher::~DirWatcher() {
@@ -1497,6 +1692,7 @@ void DirWatcher::Close() {
     impl_->fd = -1;
     impl_->dirs.clear();
 }
+#endif  // __APPLE__
 
 // ---------------------------------------------------------------- registry, Steam, the game
 

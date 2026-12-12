@@ -202,6 +202,10 @@ add_library(skqe STATIC
     src/corpus_pg_common.cpp
     src/corpus_assets_common.cpp)
 target_include_directories(skqe PUBLIC src)
+# macOS: folder watching uses FSEvents (CoreServices); iconv is its own library there.
+if(APPLE)
+    target_link_libraries(skqe PUBLIC "-framework CoreServices" iconv)
+endif()
 # The reader pins name skqe corpus add-files' extractor version.
 set_source_files_properties(src/corpus_assets_common.cpp PROPERTIES COMPILE_DEFINITIONS
     "SKQE_BAM_COMMIT=\"${SKQE_ASSET_METADATA_TAG}\";SKQE_BSA_READER_COMMIT=\"${SKQE_BSA_READER_TAG}\"")
@@ -386,8 +390,8 @@ add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.
 if(NOT MSVC)
     add_compile_options(-Wformat)
 endif()
-# (on by default for Windows and Linux, the two systems the platform layer is written for)
-if(PROJECT_IS_TOP_LEVEL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+# (on by default for Windows, Linux and macOS, the systems the platform layer is written for)
+if(PROJECT_IS_TOP_LEVEL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
     set(SKQE_EDIT_DEFAULT ON)
 else()
     set(SKQE_EDIT_DEFAULT OFF)
