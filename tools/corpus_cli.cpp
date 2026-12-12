@@ -75,7 +75,7 @@ int CorpusUsage() {
             "  skqe corpus status [--db <conninfo>] [--json] [--preflight]\n"
             "  skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact-counts] [--db <conninfo>]\n"
             "  skqe corpus prune-orphans [--apply] [--dry-run] [--reason <text>] [--grace <days>] [--max N] [--include-unlinked]\n"
-            "                            [--include-unlogged] [--db <conninfo>]\n"
+            "                            [--include-unlogged] [--feed-paths <LIKE>] [--db <conninfo>]\n"
             "  skqe help corpus      (full explanation)\n");
     return 2;
 }
@@ -90,7 +90,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
     bool exactCounts = false, preflight = false, setDataVersions = false, apply = false, dryRun = false, includeUnlinked = false,
          includeUnlogged = false;
     int64_t graceDays = 7, maxContents = 1000;
-    std::string reason;
+    std::string reason, feedPaths = "%/se/%";
     int lockTimeoutS = 5;
     std::string shareRoot = "/volume1/Games";
     bool hasArchOut = false;
@@ -123,6 +123,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--apply") apply = true;
         else if (a == "--dry-run") dryRun = true;
         else if (a == "--include-unlinked") includeUnlinked = true;
+        else if (a == "--feed-paths") { if (!wnext(&tmp)) return CorpusUsage(); feedPaths = U8(tmp); }
         else if (a == "--include-unlogged") includeUnlogged = true;
         else if (a == "--grace" || a == "--max") {
             if (!wnext(&tmp)) return CorpusUsage();
@@ -219,6 +220,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
             po.maxContents = maxContents;
             po.includeUnlinked = includeUnlinked;
             po.includeUnlogged = includeUnlogged;
+            po.feedPaths = feedPaths;
             const CorpusPruneResult r = CorpusPgPruneOrphans(po);
             if (r.exitCode) {
                 fprintf(stderr, "corpus prune-orphans: %s\n", r.error.c_str());
@@ -523,17 +525,23 @@ skqe corpus declare-current --release <skqe commit> [--tables t1,t2,..] [--exact
   are declared for their structure only.
 
 skqe corpus prune-orphans [--apply] [--dry-run] [--reason <text>] [--grace <days>] [--max N]
-                          [--include-unlinked] [--include-unlogged] [--db <conninfo>]
+                          [--include-unlinked] [--include-unlogged] [--feed-paths <LIKE>] [--db <conninfo>]
   Without --apply, or with --dry-run (which always wins), it only counts the
   orphans: plugins and contents no file of the corpus holds any more (their
   public.arch_out rows are gone). Only what has evidence of being gone is
   removed: a link that went (logged in file_content_gone) more than --grace
   days ago (default 7), and no arch_out row without a link of the same size
-  and CRC (nas-corpus re-lists the same bytes under new ids; the watcher
-  links them later). --apply refuses while arch_out rows newer than the
-  grace period have no link (the watcher's backlog) unless
-  --include-unlinked. Orphans with no logged link at all are kept unless
-  --include-unlogged. At most --max contents per run (default 1000, 0 = no
+  and CRC (and extension; nas-corpus re-lists the same bytes under new ids,
+  the watcher links them later); both are checked again in each content's
+  transaction. --apply refuses while plugin / asset files of the archives
+  the watcher feeds skqe (--feed-paths, a LIKE pattern on the output
+  folder's public.paths.path, default %/se/%) have no link and are newer
+  than the grace period by public.arch_out.added_at (the watcher's
+  backlog); without that column the backlog is unknown and --apply refuses
+  too; --include-unlinked runs anyway. Orphans with no logged link at all
+  (every orphan from before core 9) are kept unless --include-unlogged,
+  which removes them with no evidence (the grace period and the match do
+  not apply to them). At most --max contents per run (default 1000, 0 = no
   limit). With --apply it removes each, one
   transaction per content under the writers' locks, checked again first:
   its plugins and every row they have (form, form_ref, asset_ref, text_use,

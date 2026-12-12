@@ -216,13 +216,9 @@ END $f$;
 REVOKE EXECUTE ON FUNCTION skyrim.file_content_gone_log() FROM PUBLIC;
 CREATE OR REPLACE TRIGGER file_content_gone_log AFTER DELETE OR UPDATE OF content_id ON skyrim.file_content
     FOR EACH ROW EXECUTE FUNCTION skyrim.file_content_gone_log();
--- A SECURITY DEFINER function runs as its owner: never a superuser when role skyrim (the schema's owner) exists.
-DO $o$
-BEGIN
-  IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skyrim') THEN
-    ALTER FUNCTION skyrim.file_content_gone_log() OWNER TO skyrim;
-  END IF;
-END $o$;
+-- The function runs as its owner, which owns file_content_gone too: pg-schema runs only as the owner of schema skyrim's
+-- tables (role skyrim), so everything here belongs to one role and the cascade from nas-corpus's arch_out deletes (run as
+-- the referencing table's owner) can always write the log.
 
 -- A BSA or BA2 (a content of kind 'bsa' / 'ba2') and its own facts.
 CREATE TABLE skyrim.bsa (

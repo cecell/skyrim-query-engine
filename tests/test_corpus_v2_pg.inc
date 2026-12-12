@@ -104,10 +104,13 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
     // Pre-flight on the live layout: nothing stops it; it names the extractor versions the carry will trust.
     {
         const CorpusStatusResult pf = CorpusPgPreflight(db.conninfo);
-        CHECK(pf.exitCode == 0 && pf.text.find("nothing stops the upgrade") != std::string::npos &&
+        // (the test role is a superuser: the one STOP; nothing else stops it)
+        const bool super = db.One("SELECT rolsuper FROM pg_roles WHERE rolname = current_user") == "t";
+        CHECK(pf.exitCode == (super ? 1 : 0) && pf.text.find(super ? "1 thing(s) to deal with" : "nothing stops the upgrade") != std::string::npos &&
+              (!super || pf.text.find("is a superuser: run pg-schema as the owner of schema skyrim") != std::string::npos) &&
               pf.text.find("extraction rows of asset-dds 'assets 1; readers ") != std::string::npos &&
               pf.text.find("schema skyrim is core version 7, this skqe's is 9") != std::string::npos);
-        if (pf.exitCode) fprintf(stderr, "%s", pf.text.c_str());
+        if (pf.exitCode != (super ? 1 : 0)) fprintf(stderr, "%s", pf.text.c_str());
     }
 
     const CorpusPgSchemaResult up = Schema(db, patterns);
@@ -170,6 +173,8 @@ inline void RunTemplate(const std::string& server, const std::wstring& patterns)
     CorpusPruneOptions po;
     po.conninfo = db.conninfo;
     po.includeUnlogged = true;  // (no link of theirs was ever logged)
+    po.includeUnlinked = true;  // (this arch_out has no added_at: the backlog is unknown)
+    po.feedPaths = "%";
     const CorpusPruneResult dry = CorpusPgPruneOrphans(po);
     CHECK(dry.exitCode == 0 && dry.plugins == plugins && dry.contents >= plugins && dry.message.find("dry run") == 0);
     CHECK(db.N("SELECT count(*) FROM skyrim.plugin") == plugins && db.N("SELECT count(*) FROM skyrim.removed") == 0);
@@ -219,6 +224,20 @@ inline void Run(const std::wstring& patterns) {
     Db db{server + " dbname=" + dbName};
     CHECK(CorpusPgQuery(db.conninfo, corpuspgtest::kPublicTables, nullptr, &err));
     CHECK(Schema(db, patterns, 0, 1).exitCode == 0);  // assets 1 first, as the live database
+    // A second role, as nas-corpus's: rights on public.arch_out only, none on schema skyrim.
+    CHECK(CorpusPgQuery(db.conninfo,
+                        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skqe_test_nas') THEN CREATE ROLE skqe_test_nas NOLOGIN; "
+                        "END IF; END $$; GRANT SELECT, DELETE ON arch_out TO skqe_test_nas",
+                        nullptr, &err));
+    CHECK(db.One("SELECT has_schema_privilege('skqe_test_nas', 'skyrim', 'USAGE')") == "f");
+    // R3-M1: pg-schema runs only as the owner of the schema and of everything in it.
+    {
+        CHECK(CorpusPgQuery(db.conninfo, "CREATE TABLE skyrim.alien (x int); ALTER TABLE skyrim.alien OWNER TO skqe_test_nas", nullptr, &err));
+        const CorpusPgSchemaResult other = CorpusPgSchema(db.conninfo, patterns);
+        CHECK(other.exitCode == 1 && other.error.find("belong to another role than its owner") != std::string::npos &&
+              other.error.find("alien (skqe_test_nas)") != std::string::npos);
+        CHECK(CorpusPgQuery(db.conninfo, "DROP TABLE skyrim.alien", nullptr, &err));
+    }
 
     // B. A core 7 made from this core 8: the new objects dropped, the version set back. The upgrade ends where schema.sql
     // does, keeps every table's file, and a second run changes nothing.
@@ -605,7 +624,14 @@ inline void Run(const std::wstring& patterns) {
         CorpusPgSchemaResult rec;
         w.beforeCommitForTest = [&] {
             registrar = std::thread([&] { rec = Schema(db, patterns, kCorpusDecoderVersion + 1, 2); });
-            std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // pg-schema is waiting on the version row by now
+            // Until pg-schema waits on the version row (a lock wait of another session), at most 10 s.
+            Db watch{db.conninfo};
+            for (int i = 0; i < 100; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (watch.N("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> "
+                            "pg_backend_pid()") > 0)
+                    break;
+            }
         };
         const CorpusAddResult wr = CorpusAdd(w);
         if (registrar.joinable()) registrar.join();
@@ -675,7 +701,7 @@ inline void Run(const std::wstring& patterns) {
         a.archOutId = 902;
         CHECK(CorpusAdd(a).exitCode == 0 && db.One("SELECT arch_id FROM skyrim.file_content WHERE arch_out_id = 902") == "1");
         CHECK(CorpusPgQuery(db.conninfo,
-                            "DELETE FROM arch_out WHERE id = 902;"
+                            "SET ROLE skqe_test_nas; DELETE FROM arch_out WHERE id = 902; RESET ROLE;"
                             "CREATE TABLE archive_deleted (id bigserial PRIMARY KEY, kind text, arch_id bigint, path text, file_name text, sha256 bytea, "
                             "size bigint, game text, mod_id int, file_id bigint, version text, files int, deleted_at timestamptz, reason text NOT NULL, "
                             "deleted_by text, host text);"
@@ -693,7 +719,8 @@ inline void Run(const std::wstring& patterns) {
         CHECK(lr.exitCode == 0 && orr.exitCode == 0);
         CHECK(CorpusPgQuery(db.conninfo, "INSERT INTO skyrim.text_embedding SELECT text_id, 1, ARRAY[1.0]::real[] FROM skyrim.text", nullptr, &err));
         // The BSA of D goes too (its arch_out row 5 removed): its two files are held only through it.
-        CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id = 5", nullptr, &err));
+        CHECK(CorpusPgQuery(db.conninfo, "SET ROLE skqe_test_nas; DELETE FROM arch_out WHERE id = 5; RESET ROLE", nullptr, &err));
+        CHECK(db.N("SELECT count(*) FROM skyrim.file_content_gone WHERE arch_out_id IN (5, 902)") == 2);  // the cascade, as that role: logged
         const Value st = Status(db);
         CHECK(st.Find("orphans")->Find("plugins")->AsInt() == 3 && st.Find("orphans")->Find("contents")->AsInt() == 7);  // Orph, Gone, Loc2 + its strings, the BSA + 2 files
         const CorpusDeclareResult blocked = Declare(db, patterns, {"path"}, false, 0, 2, 2);
@@ -713,10 +740,15 @@ inline void Run(const std::wstring& patterns) {
             po.maxContents = max;
             po.includeUnlinked = unlinked;
             po.includeUnlogged = unlogged;
+            po.feedPaths = "%";
             const CorpusPruneResult r = CorpusPgPruneOrphans(po);
             if (r.exitCode && !apply) fprintf(stderr, "prune: %s\n", r.error.c_str());
             return r;
         };
+        // R3-S1: this arch_out has no added_at (an insertion time): the backlog cannot be known, --apply refuses and says so.
+        const CorpusPruneResult unknown = prune(true, 7 * 86400, 1000, false, false);
+        CHECK(unknown.exitCode == 1 && unknown.error.find("has no added_at column") != std::string::npos && db.One(counts) == before);
+        CHECK(CorpusPgQuery(db.conninfo, "ALTER TABLE arch_out ADD COLUMN added_at timestamptz NOT NULL DEFAULT now()", nullptr, &err));
         // (a) Evidence: the BSA and Gone.esp lost their links just now (too recent for the 7-day grace); Orph, Loc2 and its
         // strings have no logged link (kept unless --include-unlogged). A dry run changes nothing.
         CorpusPruneResult d = prune(false, 7 * 86400, 1000, false, false);
@@ -733,18 +765,35 @@ inline void Run(const std::wstring& patterns) {
         d = prune(false, 7 * 86400, 1000, false, false);
         CHECK(d.matched == 1 && d.contents == 1 && d.unlinkedRecent == 1 && d.message.find("--apply would refuse") != std::string::npos);
         const CorpusPruneResult refused = prune(true, 7 * 86400, 1000, false, false);
-        CHECK(refused.exitCode == 1 && refused.error.find("1 arch_out rows newer than the grace period have no link") != std::string::npos &&
+        CHECK(refused.exitCode == 1 && refused.error.find("1 arch_out rows of the files skqe is fed are pending") != std::string::npos &&
               db.One(counts) == before);
         // (e) --dry-run wins over --apply.
         CHECK(prune(true, 7 * 86400, 1000, true, true, true).exitCode == 0 && db.One(counts) == before);
-        // (d) --max: at most 1 content (the BSA, with its 2 files) with --include-unlinked: Gone.esp stays (matched).
+        // R3-S2: a loose file, not linked yet, of the size of the BSA's inner.dds: that file of the BSA is kept.
+        CHECK(CorpusPgQuery(db.conninfo, "INSERT INTO arch_out (id, fk_arch, rel_path, filename, size, added_at) VALUES (904, 1, 'Data/meshes/inbsa', "
+                                         "'inner.dds', " + std::to_string(Dds(8, 8).size()) + ", '2000-01-01 00:00:00+00')",
+                            nullptr, &err));
+        // (d) --max: at most 1 content (the BSA, with its nif) with --include-unlinked: Gone.esp stays (matched).
         CorpusPruneResult one = prune(true, 7 * 86400, 1, true, false);
-        CHECK(one.exitCode == 0 && one.contents == 1 && one.members == 2 && one.plugins == 0 && one.leftOver == 0);
+        CHECK(one.exitCode == 0 && one.contents == 1 && one.members == 1 && one.plugins == 0 && one.leftOver == 0 && one.matched == 2);
         if (one.exitCode) fprintf(stderr, "prune: %s\n", one.error.c_str());
-        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE what LIKE 'a file of removed BSA content %'") == 2 &&
+        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE what LIKE 'a file of removed BSA content %'") == 1 &&
               db.N("SELECT count(*) FROM skyrim.bsa") == 0);
-        CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id = 903", nullptr, &err));
-        // Then the rest, unlogged ones included, one at a time (--max 1): Loc2.esp, its string file, Gone.esp, Orph.esp.
+        CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id IN (903, 904)", nullptr, &err));
+        // Pending also: an old row (added_at 2000-01-01, as nas-corpus's rows from before the column) that is not extracted, and a
+        // linked row whose size changed in place since skqe hashed it. An old, extracted, unlinked row is not.
+        CHECK(CorpusPgQuery(db.conninfo, "INSERT INTO arch_out (id, fk_arch, rel_path, filename, size, added_at, out) VALUES (905, 1, 'Data', "
+                                         "'Old.esp', 1, '2000-01-01 00:00:00+00', now())",
+                            nullptr, &err));
+        CHECK(prune(false, 7 * 86400, 1000, false, true).unlinkedRecent == 0);
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE arch_out SET out = NULL WHERE id = 905", nullptr, &err));
+        CHECK(prune(false, 7 * 86400, 1000, false, true).unlinkedRecent == 1);
+        CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id = 905; UPDATE arch_out SET size = size + 1, out = now() WHERE id = 1", nullptr,
+                            &err));
+        CHECK(prune(false, 7 * 86400, 1000, false, true).unlinkedRecent == 1 && prune(true, 7 * 86400, 1000, false, true).exitCode == 1);
+        CHECK(CorpusPgQuery(db.conninfo, "UPDATE arch_out SET size = size - 1 WHERE id = 1", nullptr, &err));
+        // Then the rest, unlogged ones included, one at a time (--max 1): inner.dds (no logged link of its own), Loc2.esp, its
+        // string file, Gone.esp, Orph.esp.
         int64_t texts = 0, plugins = 0, contents = 0;
         for (int i = 0; i < 6; ++i) {
             const CorpusPruneResult r = prune(true, 7 * 86400, 1, false, true);
@@ -753,9 +802,9 @@ inline void Run(const std::wstring& patterns) {
             plugins += r.plugins;
             contents += r.contents;
             if (r.contents == 0) break;
-            CHECK(r.contents == 1 && (r.leftOver == 3 - i || i >= 3));
+            CHECK(r.contents == 1 && (r.leftOver == 4 - i || i >= 4));
         }
-        CHECK(contents == 4 && plugins == 3 && texts == 3);  // "Only Orphan Text", "Second Sword", "Gone Text"
+        CHECK(contents == 5 && plugins == 3 && texts == 3);  // "Only Orphan Text", "Second Sword", "Gone Text"
         // The shared text and its embedding stay (the held plugin uses it); the orphan-only texts and their embeddings go.
         CHECK(db.N("SELECT count(*) FROM skyrim.text t JOIN skyrim.text_embedding e USING (text_id) WHERE t.body = 'Shared Name'") == 1);
         CHECK(db.N("SELECT count(*) FROM skyrim.text WHERE body IN ('Only Orphan Text', 'Second Sword', 'Gone Text')") == 0);
@@ -772,7 +821,7 @@ inline void Run(const std::wstring& patterns) {
         CHECK(db.One("SELECT source_archive || '|' || source_mod_id || '|' || source_file_id || '|' || source_version || '|' || source_reason || '|' || "
                      "(source_deleted_at = '2026-12-12 10:00:00+00') FROM skyrim.removed WHERE what LIKE 'plugin Gone.esp%'") ==
               "mods/ModV.7z|77|88|1.0|test removal|true");
-        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE source_reason IS NULL") == 3);
+        CHECK(db.N("SELECT count(*) FROM skyrim.removed WHERE source_reason IS NULL") == 4);
         const std::string after = db.One(counts);
         CHECK(prune(true, 7 * 86400, 0, false, true).contents == 0 && db.One(counts) == after);  // again: nothing left, nothing changed
         CHECK(Status(db).Find("orphans")->Find("contents")->AsInt() == 0 &&
@@ -781,6 +830,8 @@ inline void Run(const std::wstring& patterns) {
 
     tfs::remove_all(dir, ec);
     CHECK(CorpusPgQuery(server, "DROP DATABASE " + dbName + " WITH (FORCE)", nullptr, &err));
+    std::string ignoredRole;
+    CorpusPgQuery(server, "DROP ROLE IF EXISTS skqe_test_nas", nullptr, &ignoredRole);  // (other test databases may still name it)
 }
 
 }  // namespace corpusv2test

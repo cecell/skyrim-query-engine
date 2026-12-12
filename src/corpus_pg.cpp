@@ -1034,6 +1034,8 @@ CREATE TABLE IF NOT EXISTS skyrim.file_content_gone (
     crc          integer,
     gone_at      timestamptz NOT NULL DEFAULT now()
 );
+-- (a database a pre-release of core 9 made has the table without these two)
+ALTER TABLE skyrim.file_content_gone ADD COLUMN IF NOT EXISTS size_bytes bigint, ADD COLUMN IF NOT EXISTS crc integer;
 CREATE INDEX IF NOT EXISTS file_content_gone_content ON skyrim.file_content_gone (content_id);
 CREATE OR REPLACE FUNCTION skyrim.file_content_gone_log() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = skyrim, pg_temp AS $f$
 BEGIN
@@ -1046,13 +1048,8 @@ END $f$;
 REVOKE EXECUTE ON FUNCTION skyrim.file_content_gone_log() FROM PUBLIC;
 CREATE OR REPLACE TRIGGER file_content_gone_log AFTER DELETE OR UPDATE OF content_id ON skyrim.file_content
     FOR EACH ROW EXECUTE FUNCTION skyrim.file_content_gone_log();
--- A SECURITY DEFINER function runs as its owner: never a superuser when role skyrim (the schema's owner) exists.
-DO $o$
-BEGIN
-  IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skyrim') THEN
-    ALTER FUNCTION skyrim.file_content_gone_log() OWNER TO skyrim;
-  END IF;
-END $o$;
+-- Owned, like file_content_gone, by the role running pg-schema, which owns every table of schema skyrim (pg-schema
+-- refuses to run otherwise): the function can always write its log, whoever's delete cascaded here.
 )SQL"},
 };
 
@@ -1149,6 +1146,24 @@ CorpusPgSchemaResult CorpusPgSchema(const std::string& conninfo, const std::wstr
                     "\nEnd those transactions (pg_stat_activity, pg_terminate_backend) or wait for them, then run pg-schema again.");
     };
     PgResult r;
+    // Only the owner of schema skyrim and of every table in it (role skyrim) may run it: what it creates (the trigger
+    // function and the log it writes, ...) then belongs to the same role as the rest, so nothing it adds can fail for want of
+    // a right (a superuser's run would own the new objects and leave the old ones to skyrim).
+    if (!db.Query("SELECT pg_get_userbyid(n.nspowner), current_user, (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND "
+                  "c.relkind IN ('r', 'p', 'v', 'S') AND c.relowner <> n.nspowner), (SELECT string_agg(x.relname || ' (' || x.o || ')', ', ') FROM "
+                  "(SELECT c.relname, pg_get_userbyid(c.relowner) AS o FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', "
+                  "'v', 'S') AND c.relowner <> n.nspowner ORDER BY 1 LIMIT 5) x) FROM pg_namespace n WHERE n.nspname = 'skyrim'",
+                  {}, &r, &error))
+        return fail(error);
+    if (r.Rows()) {
+        const std::string owner = r.Text(0, 0), me = r.Text(0, 1);
+        if (owner != me)
+            return fail("schema skyrim belongs to " + owner + ": run pg-schema as " + owner + " (connected as " + me +
+                        "; nothing changed). Everything pg-schema creates must belong to the schema's owner.");
+        if (r.Int(0, 2) > 0)
+            return fail(std::to_string(r.Int(0, 2)) + " objects in schema skyrim belong to another role than its owner " + owner + " (" +
+                        r.Text(0, 3) + "): give them to " + owner + " first (ALTER TABLE ... OWNER TO " + owner + "); nothing changed");
+    }
     if (!db.Query("SELECT to_regclass('skyrim.schema_version') IS NOT NULL", {}, &r, &error)) return fail(error);
     if (r.Text(0, 0) == "t") {
         if (!db.Query("SELECT version FROM skyrim.schema_version WHERE component = 'core'", {}, &r, &error)) return fail(error);

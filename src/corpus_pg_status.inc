@@ -607,15 +607,15 @@ CorpusStatusResult CorpusPgPreflight(const std::string& conninfo) {
                                  "): the carry treats them alike; a test or override build may have written some");
             }
     }
-    // The role: a SECURITY DEFINER function belongs to whoever runs pg-schema; a superuser hands it to role skyrim when that
-    // role exists.
-    if (!db.Query("SELECT rolsuper, EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skyrim') FROM pg_roles WHERE rolname = current_user", {}, &r,
-                  &error))
+    // The role: pg-schema runs only as the owner of schema skyrim (it refuses otherwise); a superuser is never the right one
+    // (what it would create, the SECURITY DEFINER trigger function among them, must belong to the schema's owner).
+    if (!db.Query("SELECT r.rolsuper, (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'skyrim') FROM pg_roles r WHERE r.rolname = "
+                  "current_user",
+                  {}, &r, &error))
         return fail(error);
-    if (r.Rows() && r.Text(0, 0) == "t")
-        line(r.Text(0, 1) == "t" ? "info" : "WARN", me + " is a superuser: " +
-                                                       (r.Text(0, 1) == "t" ? std::string("pg-schema gives the trigger function to role skyrim")
-                                                                            : std::string("the SECURITY DEFINER trigger function would belong to it (run as the schema's owner)")));
+    if (r.Rows() && r.Text(0, 0) == "t") line("STOP", me + " is a superuser: run pg-schema as the owner of schema skyrim (role skyrim)");
+    if (r.Rows() && !r.Null(0, 1) && r.Text(0, 1) != me)
+        line("STOP", "schema skyrim belongs to " + r.Text(0, 1) + ", not " + me + ": pg-schema refuses to run as another role");
     // nas-corpus's side: arch_out.fk_arch (file_content.arch_id comes from it), and its log of deleted archives.
     if (!db.Query("SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'arch_out' AND column_name = "
                   "'fk_arch'), to_regclass('public.archive_deleted') IS NOT NULL, CASE WHEN to_regclass('public.archive_deleted') IS NULL THEN false "
@@ -949,30 +949,57 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
     PgResult r;
     if (!db.Query("SELECT to_regclass('skyrim.removed') IS NOT NULL AND to_regclass('skyrim.file_content_gone') IS NOT NULL, "
                   "to_regclass('public.archive_deleted') IS NOT NULL, EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
-                  "'public' AND table_name = 'arch_out' AND column_name = 'out')",
+                  "'public' AND table_name = 'arch_out' AND column_name = 'added_at'), (SELECT coalesce(max(id), 0) FROM public.arch_out), "
+                  "EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'arch_out' AND column_name = 'out')",
                   {}, &r, &error))
         return fail(error);
     if (r.Text(0, 0) != "t") return fail("schema skyrim has no table removed / file_content_gone (core 8 or older): run skqe corpus pg-schema");
-    const bool archiveLog = r.Text(0, 1) == "t", hasOut = r.Text(0, 2) == "t";
+    const bool archiveLog = r.Text(0, 1) == "t", hasAdded = r.Text(0, 2) == "t";
+    int64_t seenArchOut = r.Int(0, 3);
+    const bool hasOut = r.Text(0, 4) == "t";
     const std::string grace = std::to_string(opt.graceSeconds < 0 ? 0 : opt.graceSeconds);
-    // The arch_out rows with no link yet: the watcher's backlog, maybe the same bytes under a new id. When arch_out has no
-    // extraction time, every one counts as recent.
+    std::string feed;
+    for (char ch : opt.feedPaths) feed += ch == '\'' ? std::string("''") : std::string(1, ch);
+    // The arch_out rows skqe has not hashed as they are now: no link (maybe the same bytes under a new id: the size / CRC /
+    // extension match), or a link whose size / CRC differ from the row's (nas-corpus updated it in place after a re-list).
+    // Of the files the watcher feeds skqe (the plugin and asset kinds, under the share paths it watches, no "._" files), a row
+    // is pending (the watcher's backlog) when it is new (added_at within the grace period: nas-corpus's insertion time; rows
+    // older than that column read 2000-01-01, which alone says nothing), not extracted (out IS NULL), or linked but stale.
+    // Rows inserted while this run goes on are added before each content (ids only grow).
+    const std::string ext = "lower(substring(o.filename from '\\.([^.]*)$'))";
+    const std::string staleLink = "EXISTS (SELECT 1 FROM skyrim.file_content fc WHERE fc.arch_out_id = o.id AND (fc.size_bytes <> o.size OR (o.crc IS "
+                                  "NOT NULL AND fc.crc IS DISTINCT FROM o.crc)))";
+    const std::string fed = ext + " = ANY('{esp,esm,esl,dds,nif,hkx,bsa,ba2,fuz,wav,xwm,lip,pex,psc,tri,tga,strings,dlstrings,ilstrings,btr,bto}'::text[]) "
+                            "AND EXISTS (SELECT 1 FROM public.archives a JOIN public.paths pa ON pa.id = a.fk_out_path WHERE a.id = o.fk_arch AND "
+                            "pa.path LIKE '" + feed + "')";
+    const std::string pending = std::string(hasAdded ? "o.added_at > now() - interval '" + grace + " seconds'" : "false") +
+                                (hasOut ? " OR o.out IS NULL" : "") + " OR " + staleLink;
+    const std::string unlinkedSelect = "SELECT o.id, o.size, o.crc, " + ext + " AS ext, (" + fed + ") AS fed, (" + pending +
+                                       ") AS pending FROM public.arch_out o WHERE o.filename NOT LIKE '.\\_%' AND (NOT EXISTS (SELECT 1 FROM "
+                                       "skyrim.file_content fc WHERE fc.arch_out_id = o.id) OR " + staleLink + ")";
     if (!db.Exec("CREATE TEMP TABLE IF NOT EXISTS skqe_prune_text (text_id bigint); DROP TABLE IF EXISTS skqe_unlinked; CREATE TEMP TABLE "
-                 "skqe_unlinked AS SELECT o.id, o.size, o.crc, " +
-                     std::string(hasOut ? "(o.out IS NULL OR o.out > now() - interval '" + grace + " seconds')" : "true") +
-                     " AS recent FROM public.arch_out o WHERE o.filename NOT LIKE '.\\_%' AND NOT EXISTS (SELECT 1 FROM skyrim.file_content fc "
-                     "WHERE fc.arch_out_id = o.id); CREATE INDEX ON skqe_unlinked (size); ANALYZE skqe_unlinked",
+                 "skqe_unlinked AS " + unlinkedSelect + "; CREATE INDEX ON skqe_unlinked (size); ANALYZE skqe_unlinked",
                  &error))
         return fail(error);
-    if (!db.Query("SELECT count(*) FILTER (WHERE recent) FROM skqe_unlinked", {}, &r, &error)) return fail(error);
-    res.unlinkedRecent = r.Int(0, 0);
+    if (!db.Query("SELECT count(*) FILTER (WHERE fed), count(*) FILTER (WHERE fed AND pending) FROM skqe_unlinked", {}, &r, &error))
+        return fail(error);
+    const int64_t fedUnlinked = r.Int(0, 0);
+    res.unlinkedRecent = hasAdded ? r.Int(0, 1) : fedUnlinked;
+    // The evidence a content is gone (true = removable): its newest lost link older than the grace period, and no unlinked
+    // arch_out row with the size of one of its lost links (and its CRC when both are known, its extension when known).
+    auto goneSql = [&](const std::string& col) {
+        return "(SELECT max(g.gone_at) < now() - interval '" + grace + " seconds' FROM skyrim.file_content_gone g WHERE g.content_id = " + col + ")";
+    };
+    auto matchSql = [&](const std::string& col) {
+        return "EXISTS (SELECT 1 FROM skyrim.file_content_gone g LEFT JOIN skyrim.path pa ON pa.path_id = g.data_path_id JOIN skqe_unlinked u ON "
+               "u.size = g.size_bytes AND (g.crc IS NULL OR u.crc IS NULL OR u.crc = g.crc) AND (pa.ext IS NULL OR pa.ext = '' OR u.ext = pa.ext) "
+               "WHERE g.content_id = " + col + ")";
+    };
     // The orphans and their evidence. A file of an orphan BSA goes with its BSA (not on its own).
-    if (!db.Query("SELECT c.content_id, c.kind, (SELECT count(*) FROM skyrim.plugin p WHERE p.content_id = c.content_id), "
-                  "(SELECT max(g.gone_at) < now() - interval '" + grace + " seconds' FROM skyrim.file_content_gone g WHERE g.content_id = "
-                  "c.content_id), EXISTS (SELECT 1 FROM skyrim.file_content_gone g JOIN skqe_unlinked u ON u.size = g.size_bytes AND (g.crc IS "
-                  "NULL OR u.crc IS NULL OR u.crc = g.crc) WHERE g.content_id = c.content_id) FROM skyrim.content c WHERE " +
-                      OrphanSql("c.content_id") + " AND NOT EXISTS (SELECT 1 FROM skyrim.bsa_file bf JOIN skyrim.content b ON b.content_id = "
-                      "bf.bsa_id WHERE bf.content_id = c.content_id) ORDER BY c.content_id",
+    if (!db.Query("SELECT c.content_id, c.kind, (SELECT count(*) FROM skyrim.plugin p WHERE p.content_id = c.content_id), " + goneSql("c.content_id") +
+                      ", " + matchSql("c.content_id") + " FROM skyrim.content c WHERE " + OrphanSql("c.content_id") +
+                      " AND NOT EXISTS (SELECT 1 FROM skyrim.bsa_file bf JOIN skyrim.content b ON b.content_id = bf.bsa_id WHERE bf.content_id = "
+                      "c.content_id) ORDER BY c.content_id",
                   {}, &r, &error))
         return fail(error);
     std::vector<int64_t> removable;
@@ -1004,22 +1031,35 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
                " match an arch_out row with no link yet (probably the same file re-listed), " + std::to_string(res.unlogged) +
                " have no logged link" + (opt.includeUnlogged ? " (included)" : " (kept: --include-unlogged)");
     };
-    const std::string backlog = std::to_string(res.unlinkedRecent) + " arch_out rows newer than the grace period have no link yet (the watcher's "
-                                                                     "backlog: add them first, or --include-unlinked)";
+    const std::string backlog =
+        hasAdded ? std::to_string(res.unlinkedRecent) + " arch_out rows of the files skqe is fed are pending (new within the grace period, not "
+                                                        "extracted, or changed since skqe hashed them: the watcher's backlog; let it add them first, "
+                                                        "or --include-unlinked)"
+                 : "public.arch_out has no added_at column (an insertion time), so the watcher's backlog cannot be told from old unlinked rows (" +
+                       std::to_string(fedUnlinked) + " unlinked rows of the files skqe is fed): --include-unlinked to run anyway";
+    const bool backlogBlocks = !hasAdded || res.unlinkedRecent > 0;
     if (!apply) {
         res.plugins = plugins;
         res.contents = static_cast<int64_t>(removable.size());
         res.message = "dry run (nothing changed): " + std::to_string(removable.size()) + " orphan contents to remove (" + kinds() + "; " +
                       std::to_string(plugins) + " plugins; files of removed BSAs go with them); not removed: " + kept() +
-                      (res.unlinkedRecent ? "; --apply would refuse: " + backlog : std::string());
+                      (backlogBlocks && !opt.includeUnlinked ? "; --apply would refuse: " + backlog : std::string());
         return res;
     }
-    if (res.unlinkedRecent && !opt.includeUnlinked) return fail("refused (nothing changed): " + backlog);
+    if (backlogBlocks && !opt.includeUnlinked) return fail("refused (nothing changed): " + backlog);
     const std::string reason = opt.reason.empty() ? std::string("orphan: its files are gone from public.arch_out") : PgText(opt.reason);
     for (const int64_t id : removable) {
         if (opt.maxContents > 0 && res.contents + res.members >= opt.maxContents) {
             ++res.leftOver;
             continue;
+        }
+        // arch_out rows inserted since the last look (ids only grow): into the unlinked set before this content is judged.
+        if (!db.Query("SELECT coalesce(max(id), 0) FROM public.arch_out", {}, &r, &error)) return fail(error);
+        if (r.Int(0, 0) > seenArchOut) {
+            if (!db.Exec("INSERT INTO skqe_unlinked " + unlinkedSelect + " AND o.id > " + std::to_string(seenArchOut) + " AND o.id <= " + r.Text(0, 0),
+                         &error))
+                return fail(error);
+            seenArchOut = r.Int(0, 0);
         }
         if (!db.Exec("BEGIN", &error)) return fail(error);
         inTx = true;
@@ -1028,23 +1068,27 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
         if (!db.Query("SELECT pg_advisory_xact_lock($1::int4, (-1 - $2::bigint % 256)::int4), pg_advisory_xact_lock($1::int4, ($2::bigint % "
                       "2147483648)::int4)",
                       {Param::Int(kLockClass), Param::Int(id)}, nullptr, &error) ||
-            !db.Query("SELECT " + OrphanSql("c.content_id") + ", c.kind IN ('bsa', 'ba2') FROM skyrim.content c WHERE c.content_id = $1",
+            !db.Query("SELECT " + OrphanSql("c.content_id") + ", c.kind IN ('bsa', 'ba2'), coalesce(" + goneSql("c.content_id") + ", " +
+                          (opt.includeUnlogged ? "NOT EXISTS (SELECT 1 FROM skyrim.file_content_gone g WHERE g.content_id = c.content_id)" : "false") +
+                          ") AND NOT " + matchSql("c.content_id") + " FROM skyrim.content c WHERE c.content_id = $1",
                       {Param::Int(id)}, &r, &error))
             return fail(error);
-        if (r.Rows() == 0 || r.Text(0, 0) != "t") {
+        // Still an orphan, and the evidence still holds (checked again here, under the locks).
+        if (r.Rows() == 0 || r.Text(0, 0) != "t" || r.Text(0, 2) != "t") {
             ++res.skipped;
             if (!db.Exec("COMMIT", &error)) return fail(error);
             inTx = false;
             continue;
         }
         const bool archive = r.Text(0, 1) == "t";
-        std::vector<int64_t> members;
+        std::vector<std::pair<int64_t, std::string>> members;  // content, the extension it had in the BSA
         if (archive) {
             PgResult m;
-            if (!db.Query("SELECT DISTINCT content_id FROM skyrim.bsa_file WHERE bsa_id = $1 AND content_id IS NOT NULL ORDER BY 1", {Param::Int(id)},
-                          &m, &error))
+            if (!db.Query("SELECT DISTINCT ON (bf.content_id) bf.content_id, pa.ext FROM skyrim.bsa_file bf JOIN skyrim.path pa USING (path_id) WHERE "
+                          "bf.bsa_id = $1 AND bf.content_id IS NOT NULL ORDER BY bf.content_id, pa.ext",
+                          {Param::Int(id)}, &m, &error))
                 return fail(error);
-            for (int i = 0; i < m.Rows(); ++i) members.push_back(m.Int(i, 0));
+            for (int i = 0; i < m.Rows(); ++i) members.push_back({m.Int(i, 0), m.Text(i, 1)});
         }
         bool ok = true, keptIt = false;
         const std::vector<Param> src = SourceOf(db, id, archiveLog, &error, &ok);
@@ -1059,12 +1103,20 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
         ++res.contents;
         // The files of a removed BSA that nothing else holds now: removed with it (their locks taken if free, else left for
         // a later run).
-        for (const int64_t m : members) {
+        for (const auto& [m, mext] : members) {
             PgResult q;
+            // Kept (not removed) when an unlinked arch_out row has its size and the extension it had in the BSA: the same bytes may
+            // be shipped loose or in another BSA that is not linked yet.
             if (!db.Query("SELECT pg_try_advisory_xact_lock($1::int4, (-1 - $2::bigint % 256)::int4) AND pg_try_advisory_xact_lock($1::int4, "
-                          "($2::bigint % 2147483648)::int4), " + OrphanSql("$2::bigint"),
-                          {Param::Int(kLockClass), Param::Int(m)}, &q, &error))
+                          "($2::bigint % 2147483648)::int4), " + OrphanSql("$2::bigint") +
+                          ", EXISTS (SELECT 1 FROM skqe_unlinked u WHERE u.size = (SELECT size_bytes FROM skyrim.content WHERE content_id = $2) AND "
+                          "(u.ext IS NULL OR $3 = '' OR u.ext = $3))",
+                          {Param::Int(kLockClass), Param::Int(m), mext}, &q, &error))
                 return fail(error);
+            if (q.Text(0, 2) == "t") {
+                ++res.matched;
+                continue;
+            }
             if (q.Text(0, 0) != "t" || q.Text(0, 1) != "t") continue;
             bool memberKept = false;
             if (!RemoveContent(db, m, reason, "a file of removed BSA content " + std::to_string(id), src, &res.plugins, &res.rows, &res.texts,

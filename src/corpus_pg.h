@@ -143,7 +143,11 @@ struct CorpusPruneOptions {
     int64_t graceSeconds = 7 * 86400;  // --grace <days>
     int64_t maxContents = 1000;      // --max N (0 = no limit)
     bool includeUnlinked = false;    // --include-unlinked: run although recent arch_out rows have no link
-    bool includeUnlogged = false;    // --include-unlogged: also remove orphans with no logged link
+    bool includeUnlogged = false;    // --include-unlogged: also remove orphans with no logged link (no evidence at all: the grace
+                                     // period and the match do not apply to them; every orphan from before core 9 is one)
+    // --feed-paths: LIKE pattern on public.paths.path of an archive's output folder: the archives the watcher feeds skqe (the
+    // backlog check counts only their unlinked plugin / asset files).
+    std::string feedPaths = "%/se/%";
 };
 struct CorpusPruneResult {
     int exitCode = 0;
@@ -155,7 +159,8 @@ struct CorpusPruneResult {
     int64_t tooRecent = 0;        // its link went less than `grace` ago
     int64_t matched = 0;          // an unlinked arch_out row has its size (and CRC): probably the same file re-listed
     int64_t unlogged = 0;         // no logged link (kept unless includeUnlogged)
-    int64_t unlinkedRecent = 0;   // arch_out rows newer than `grace` without a link (the watcher's backlog)
+    int64_t unlinkedRecent = 0;   // arch_out rows of the fed files newer than `grace` without a link (the watcher's backlog; with no
+                                  // public.arch_out.added_at, every unlinked fed row: unknown, --apply refuses)
     int64_t leftOver = 0;         // removable but past maxContents
 };
 CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt);
