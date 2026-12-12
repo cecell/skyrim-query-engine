@@ -312,6 +312,7 @@ CorpusDbResult BuildCorpusDb(const CorpusDbOptions& opt) {
         const std::set<std::string> extras = {"idx_forms_key", "idx_forms_plugin", "idx_forms_type", "idx_forms_edid",
                                               "idx_forms_flags", "idx_leftovers", "idx_refs_to", "asset_refs",
                                               "idx_asset_refs", "fts_names"};
+        if (!FillAssetNameTables(db, schema, false, error)) return res;
         ExtraContext ctx{db, schema, catalog, threads};
         if (!BuildExtras(ctx, extras, [&](const char* name) { say("%s", name); }, error)) return res;
         if (!BuildCorpusCellTables(db, schema, error)) return res;
