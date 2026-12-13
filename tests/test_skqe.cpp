@@ -819,6 +819,107 @@ void TestCaseInsensitiveLookups(const PatternCatalog& cat) {
     }
 }
 
+// Whether the volume itself ignores case (Windows, macOS's default APFS) or not (Linux), as the platform layer says, against what
+// std::filesystem (no case lookup of its own) finds; and the stored spelling of a name asked for in another case.
+void TestVolumeCase() {
+    namespace fs = std::filesystem;
+    const fs::path dir = tfs::P(FixtureDir() + L"volcase");
+    tfs::create_directories(dir);
+    WriteFile((dir / L"MixedCase.Txt").wstring(), "x");
+    std::error_code ec;
+    const bool fsIgnores = fs::exists(dir / L"mIXEDcASE.tXT", ec);
+    const bool ignores = skqe::platform::NamesIgnoreCase(dir);
+    CHECK(ignores == fsIgnores);
+#ifdef _WIN32
+    CHECK(ignores);
+#elif defined(__linux__)
+    CHECK(!ignores);
+#endif
+    CHECK(skqe::platform::NamesIgnoreCase(dir / L"not" / L"there") == ignores);  // the nearest folder that exists decides
+    // The name as stored, whatever the case asked for (Windows: FindFirstFileW; Linux: the case lookup; macOS: getattrlist).
+    CHECK(skqe::platform::NameOnDisk(dir / L"mixedcase.TXT") == L"MixedCase.Txt");
+    CHECK(skqe::platform::NameOnDisk(dir / L"none.txt").empty());
+    if (ignores) {
+        // A change of case only is a rename (as MoveFileExW does), not "exists".
+        CHECK(skqe::platform::MoveNoCopy(dir / L"MixedCase.Txt", dir / L"MIXEDCASE.txt"));
+        CHECK(skqe::platform::NameOnDisk(dir / L"mixedcase.txt") == L"MIXEDCASE.txt");
+        // A different file of that name is still never replaced.
+        WriteFile((dir / L"Other.txt").wstring(), "y");
+        CHECK(!skqe::platform::MoveNoCopy(dir / L"Other.txt", dir / L"mixedCASE.txt"));
+        CHECK(skqe::platform::NameOnDisk(dir / L"mixedcase.txt") == L"MIXEDCASE.txt" && skqe::platform::Exists(dir / L"Other.txt"));
+    }
+}
+
+// The Recycle Bin / Trash. A missing file is refused (no side effect, every POSIX system). The real move runs only where
+// SKQE_TEST_TRASH=1 (set by the macOS CI jobs, never on a person's machine): a file of the test's own goes to the Finder's
+// Trash through NSFileManager and is found there.
+void TestRecycleFile() {
+#ifndef _WIN32
+    namespace fs = std::filesystem;
+    std::string why;
+    uint64_t over = 1;
+    CHECK(!skqe::platform::RecycleFile(tfs::P(FixtureDir() + L"no_such_file_to_trash.txt"), 0, &why, &over) && !why.empty() && over == 0);
+#endif
+#ifdef __APPLE__
+    std::string flag;
+    if (!skqe::platform::GetEnvUtf8("SKQE_TEST_TRASH", &flag) || flag != "1") {
+        SKIP_TEST("the Finder's Trash test runs only with SKQE_TEST_TRASH=1 (CI)");
+        return;
+    }
+    wchar_t name[96];
+    swprintf(name, 96, L"skqe_trash_test_%lu_%08x.txt", skqe::platform::ProcessId(), static_cast<unsigned>(std::random_device{}()));
+    const fs::path f = tfs::P(FixtureDir() + name);
+    WriteFile(f.wstring(), "trash me");
+    CHECK(skqe::platform::Exists(f));
+    why.clear();
+    CHECK(skqe::platform::RecycleFile(f, 8, &why, &over));
+    if (!why.empty()) printf("trash: %s\n", why.c_str());
+    CHECK(!skqe::platform::Exists(f));
+    CHECK(skqe::platform::Exists(fs::path(skqe::platform::HomeDir()) / L".Trash" / name));
+#endif
+}
+
+// JSON numbers (pattern_value's parser): std::from_chars on Windows and Linux, a strtod_l fallback on macOS (from_chars for
+// double needs macOS 26). Both must accept and refuse the same texts and give the same doubles.
+void TestNumberParsing() {
+    struct Case {
+        const char* text;
+        bool ok;
+        double value;
+    };
+    const Case cases[] = {
+        {"1.5", true, 1.5},
+        {"-0.0", true, -0.0},
+        {"1.", true, 1.0},
+        {"-.5", true, -0.5},
+        {"1e308", true, 1e308},
+        {"1.7976931348623157e308", true, 1.7976931348623157e308},
+        {"2.2250738585072014e-308", true, 2.2250738585072014e-308},  // the smallest normal
+        {"4.9e-324", true, 4.9406564584124654e-324},                 // the smallest subnormal
+        {"1e-320", true, 1e-320},                                    // subnormal
+        {"0e999999", true, 0.0},
+        {"1e309", false, 0},                    // overflow
+        {"1.7976931348623159e308", false, 0},   // rounds past the largest double
+        {"1e-400", false, 0},                   // underflows to zero
+        {"-1e-400", false, 0},
+        {"1e", false, 0},
+        {"1e+", false, 0},
+        {"--1", false, 0},
+        {"-", false, 0},
+    };
+    for (const Case& c : cases) {
+        Value v;
+        std::string err;
+        const bool ok = ParseJson(std::string("[") + c.text + "]", &v, &err);
+        if (ok != c.ok) printf("number %s: %s\n", c.text, ok ? "accepted" : err.c_str());
+        CHECK(ok == c.ok);
+        if (!ok || !c.ok) continue;
+        const Value& x = v.Items().at(0);
+        const double d = x.kind() == Value::Kind::Int ? static_cast<double>(x.AsInt()) : x.AsFloat();
+        CHECK(std::memcmp(&d, &c.value, sizeof d) == 0);  // bit for bit (the sign of -0.0 too)
+    }
+}
+
 sqlite3* BuildFixture(AssetOptions opt, const std::wstring& out) {
     opt.out = out;
     opt.quiet = true;
@@ -2387,6 +2488,9 @@ int TestsMain(int argc, wchar_t** argv) {
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsStaging");
     TestBuildAssetsStaging();
     TestCaseInsensitiveLookups(cat);
+    TestVolumeCase();
+    TestNumberParsing();
+    TestRecycleFile();
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsMo2");
     TestBuildAssetsMo2();
     if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncVortex");

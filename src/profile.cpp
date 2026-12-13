@@ -161,9 +161,9 @@ struct Profiler::Impl {
         *path = cands[0];
         for (size_t i = 1; i < cands.size(); ++i) {
             std::error_code ec;
-            const std::wstring key = LowerW(cands[0]) + L"|" + LowerW(cands[i]) + L"|" + std::to_wstring(skqe::pfs::file_size(cands[0], ec)) + L"|" +
-                                     std::to_wstring(skqe::pfs::file_size(cands[i], ec)) + L"|" + std::to_wstring(skqe::pfs::last_write_time(cands[0], ec).time_since_epoch().count()) + L"|" +
-                                     std::to_wstring(skqe::pfs::last_write_time(cands[i], ec).time_since_epoch().count());
+            const std::wstring key = LowerW(cands[0]) + L"|" + LowerW(cands[i]) + L"|" + std::to_wstring(static_cast<unsigned long long>(skqe::pfs::file_size(cands[0], ec))) + L"|" +
+                                     std::to_wstring(static_cast<unsigned long long>(skqe::pfs::file_size(cands[i], ec))) + L"|" + std::to_wstring(static_cast<long long>(skqe::pfs::last_write_time(cands[0], ec).time_since_epoch().count())) + L"|" +
+                                     std::to_wstring(static_cast<long long>(skqe::pfs::last_write_time(cands[i], ec).time_since_epoch().count()));
             auto it = sameCache.find(key);
             if (it == sameCache.end()) it = sameCache.emplace(key, SameBytes(cands[0], cands[i])).first;
             if (!it->second) {

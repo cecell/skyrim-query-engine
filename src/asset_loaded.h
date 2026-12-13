@@ -64,6 +64,8 @@ struct LoadedReport {
     std::vector<std::array<uint64_t, 7>> byRuleLevel;  // per rule of AssetRules(), per level
     double peakMegabytes = 0;
     uint64_t checked[3] = {};             // nif, hkx, dds winners looked at
+    uint64_t checkedScripts = 0;          // winning compiled scripts (their Game.GetForm / GetFormEx call sites are judged from pex_form_refs)
+    uint64_t scriptCalls = 0;             // those call sites, every level
     uint64_t losersSkipped = 0;           // files whose copy does not win (counted, their facts read)
     uint64_t reread = 0;                  // files read again for bytes
     uint64_t usedForms = 0, winnerForms = 0, rootForms = 0, edges = 0;

@@ -6551,7 +6551,7 @@ std::wstring StateDir() {
         platform::MakeDir(env);
         return env;
     }
-    // %LOCALAPPDATA%\\skqe\\dbq; on Linux $XDG_DATA_HOME/skqe/dbq (~/.local/share/skqe/dbq)
+    // %LOCALAPPDATA%\\skqe\\dbq; on Linux $XDG_DATA_HOME/skqe/dbq (~/.local/share/skqe/dbq); macOS ~/Library/Application Support/skqe/dbq
     std::wstring dir = platform::LocalAppDataDir();
 #ifndef _WIN32
     std::error_code ec;

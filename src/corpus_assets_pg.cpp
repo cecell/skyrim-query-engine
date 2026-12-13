@@ -113,19 +113,12 @@ double PeakMb() {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return pmc.PeakWorkingSetSize / 1048576.0;
     return 0;
 #else
-    FILE* f = fopen("/proc/self/status", "r");
-    if (!f) return 0;
-    char line[256];
-    double mb = 0;
-    while (fgets(line, sizeof(line), f))
-        if (strncmp(line, "VmHWM:", 6) == 0) mb = atof(line + 6) / 1024.0;
-    fclose(f);
-    return mb;
+    return static_cast<double>(skqe::platform::PeakMemoryBytes()) / 1048576.0;  // VmHWM on Linux, ru_maxrss on macOS
 #endif
 }
 
 // The process's private (anonymous) memory now, in MB: what it allocated, without the BSA mappings' file pages that
-// the peak working set / VmHWM also count.
+// the peak working set / VmHWM also count. 0 where there is no /proc (macOS).
 double PrivateMb() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX pmc{};

@@ -3,6 +3,11 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#ifdef __APPLE__
+#include <cerrno>
+#include <string>
+#include <xlocale.h>  // strtod_l
+#endif
 
 namespace skqe {
 
@@ -167,8 +172,31 @@ struct Reader {
             }
         }
         double d;
+#ifdef __APPLE__
+        // libc++ has the floating-point std::from_chars only from macOS 26 on, and releases run on macOS 14: Apple's strtod (correctly
+        // rounded, as from_chars is) in the C locale, with what from_chars refuses refused too (a leading '+', a value out of range).
+        // skqe_tests' TestNumberParsing pins the cases on every system.
+        {
+            struct CLocale {  // made once, freed at exit
+                locale_t l = newlocale(LC_ALL_MASK, "C", nullptr);
+                ~CLocale() {
+                    if (l) freelocale(l);
+                }
+            };
+            static const CLocale c;
+            const std::string z(tok);
+            char* end = nullptr;
+            errno = 0;
+            d = strtod_l(z.c_str(), &end, c.l);
+            if (z.empty() || z[0] == '+' || end != z.c_str() + z.size()) return Fail("bad number");
+            // from_chars: out of range when the value overflows or underflows to zero; a subnormal result is a value (strtod may
+            // say ERANGE for it).
+            if (errno == ERANGE && (std::isinf(d) || d == 0)) return Fail("bad number");
+        }
+#else
         auto r = std::from_chars(tok.data(), tok.data() + tok.size(), d);
         if (r.ec != std::errc() || r.ptr != tok.data() + tok.size()) return Fail("bad number");
+#endif
         *out = Value::Float(d);
         return true;
     }

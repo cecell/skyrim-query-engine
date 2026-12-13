@@ -21,7 +21,7 @@ std::string Utf8(const std::wstring& w) {
 }
 
 // The folder of the default settings file (SKQE_SETTINGS_DIR, else %LOCALAPPDATA%\skqe; on Linux
-// $XDG_CONFIG_HOME/skqe, normally ~/.config/skqe), created when missing.
+// $XDG_CONFIG_HOME/skqe, normally ~/.config/skqe; on macOS ~/Library/Application Support/skqe), created when missing.
 std::wstring DefaultDir() {
     std::wstring env;
     if (platform::GetEnv("SKQE_SETTINGS_DIR", &env) && !env.empty()) {

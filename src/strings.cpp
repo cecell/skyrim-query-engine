@@ -152,11 +152,16 @@ void FindStringFile(const std::wstring& dir, const std::string& pluginBaseName, 
         out->found = true;
         out->path = loose;
         // The name as it is on disk, for messages.
-        // (Linux: the whole path as on disk, as the case-insensitive lookup found it.)
+        // (Linux: the whole path as on disk, as the case-insensitive lookup found it. macOS: a case-insensitive volume opens the
+        // name as spelled, so ResolveCase keeps that spelling; the file's own name is the one the volume stores, NameOnDisk.)
         const std::wstring real = platform::ResolveCase(loose).wstring();
         const std::wstring onDisk = platform::NameOnDisk(loose);
-        if (real != loose) out->path = real;
-        else if (!onDisk.empty()) out->path = strings + onDisk;
+        if (!onDisk.empty()) {
+            const size_t k = real.find_last_of(L"\\/");
+            out->path = (k == std::wstring::npos ? std::wstring() : real.substr(0, k + 1)) + onDisk;
+        } else if (real != loose) {
+            out->path = real;
+        }
     } else {
         for (const std::wstring& bsa : {dir + wbase + L".bsa", dir + L"Skyrim - Interface.bsa"}) {
             out->bytes.clear();

@@ -1,7 +1,7 @@
 // skqe-w check-assets: asset files Skyrim SE cannot use, on four tiers (included by skqeedit.cpp).
 
 const char* const kCheckAssetsUsage =
-    "usage: skqe-w check-assets <folder | file.nif|.hkx|.dds | archive.bsa | plugin>... [--data <Data folder>]\n"
+    "usage: skqe-w check-assets <folder | file.nif|.hkx|.dds|.pex | archive.bsa | plugin>... [--data <Data folder>]\n"
     "       [--tier 2-4] [--strict] [--json] [--csv <file>] [--summary] [--threads N]\n"
     "       skqe-w check-assets --plugin-db <x_plugin.db> --assets-db <x_assets.db> [--loaded proven|possible|all]\n"
     "       [--tier 2-4] [--strict] [--json] [--csv <file>] [--summary] [--threads N]\n"
@@ -40,6 +40,7 @@ std::string AssetReportJson(const skqe::assets::AssetCheckReport& rep, skqe::che
     checked.Set("nif", num(rep.nif));
     checked.Set("hkx", num(rep.hkx));
     checked.Set("dds", num(rep.dds));
+    checked.Set("pex", num(rep.pex));
     checked.Set("loose_files", num(rep.looseFiles));
     checked.Set("archives", num(rep.archives));
     top.Set("checked", std::move(checked));
@@ -103,6 +104,8 @@ std::string LoadedReportJson(const skqe::assets::LoadedReport& rep, const skqe::
     checked.Set("nif", num(rep.checked[0]));
     checked.Set("hkx", num(rep.checked[1]));
     checked.Set("dds", num(rep.checked[2]));
+    checked.Set("pex", num(rep.checkedScripts));
+    checked.Set("script_form_calls", num(rep.scriptCalls));
     checked.Set("read_again", num(rep.reread));
     top.Set("checked", std::move(checked));
     Value used = Value::Map();
@@ -298,9 +301,9 @@ int CmdCheckAssetsLoaded(skqe::assets::LoadedOptions opt, const std::wstring& cs
                 if (!f.via.empty()) printf("      via: %s\n", f.via.c_str());
             }
         }
-        printf("checked %" PRIu64 " nif, %" PRIu64 " hkx, %" PRIu64 " dds winning file(s) in %.1f s (used set %.1f s, file graph %.1f s, checks %.1f s; %" PRIu64
+        printf("checked %" PRIu64 " nif, %" PRIu64 " hkx, %" PRIu64 " dds, %" PRIu64 " pex winning file(s) in %.1f s (used set %.1f s, file graph %.1f s, checks %.1f s; %" PRIu64
                " read again; peak %.0f MB)\n",
-               rep.checked[0], rep.checked[1], rep.checked[2], seconds, rep.secondsUsed, rep.secondsFiles, rep.secondsChecks, rep.reread, rep.peakMegabytes);
+               rep.checked[0], rep.checked[1], rep.checked[2], rep.checkedScripts, seconds, rep.secondsUsed, rep.secondsFiles, rep.secondsChecks, rep.reread, rep.peakMegabytes);
         printf("used forms: %" PRIu64 " of %" PRIu64 " winning (%" PRIu64 " roots, %" PRIu64 " fetched by script literal, %" PRIu64 " possibly fetched)\n", rep.usedForms,
                rep.winnerForms, rep.rootForms, rep.scriptExact, rep.scriptPossibleRoots);
         uint64_t shown = 0, hiddenTier = 0, hiddenLevel = 0;
@@ -499,8 +502,8 @@ int CmdCheckAssets(const std::vector<std::wstring>& args) {
                 printf("  %s%s%s: %s\n", f.file.c_str(), f.entry.empty() ? "" : ":", f.entry.c_str(), f.detail.c_str());
             }
         }
-        printf("checked %" PRIu64 " nif, %" PRIu64 " hkx, %" PRIu64 " dds (%" PRIu64 " loose file(s), %" PRIu64 " archive(s)) in %.1f s\n", rep.nif, rep.hkx,
-               rep.dds, rep.looseFiles, rep.archives, seconds);
+        printf("checked %" PRIu64 " nif, %" PRIu64 " hkx, %" PRIu64 " dds, %" PRIu64 " pex (%" PRIu64 " loose file(s), %" PRIu64 " archive(s)) in %.1f s\n", rep.nif, rep.hkx,
+               rep.dds, rep.pex, rep.looseFiles, rep.archives, seconds);
         uint64_t shown = 0, hidden = 0;
         for (size_t i = 0; i < rules.size() && i < rep.counts.size(); ++i) {
             if (!rep.counts[i]) continue;

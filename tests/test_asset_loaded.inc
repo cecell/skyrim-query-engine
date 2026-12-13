@@ -5,6 +5,7 @@
 // chain with ..\ , FaceGen / terrain / interface / DAR and OAR conventions. Then the command (skqe-w beside the tests): arguments,
 // exit codes, tiers, --loaded, JSON, CSV, --build and the refusals. Included from tests/test_skqe.cpp after test_asset_refs.inc.
 #include "asset_loaded.h"
+#include "test_pex_fixture.inc"
 
 namespace assetloaded {
 
@@ -88,62 +89,17 @@ inline std::string Hkx32() {
     return b;
 }
 
-// One static call of a compiled test script: Class.Function(arguments). A text argument is {kind 's', text}, a number {kind 'i', n}, a
-// variable {kind 'v', name}.
-struct CallArg {
-    char kind;
-    std::string text;
-    int32_t number = 0;
-};
-struct StaticCall {
-    std::string cls, fn;
-    std::vector<CallArg> args;
-};
-
-// A compiled script whose OnInit makes the given calls.
-inline std::string ScriptOf(const char* name, const std::vector<StaticCall>& calls) {
-    namespace pex = papyrus::pex;
-    pex::Script sc;
-    auto str = [&](const std::string& t) {
-        pex::StrIdx i = 0;
-        sc.intern(t.c_str(), i);
-        return i;
-    };
-    const pex::StrIdx empty = str("");
-    sc.header.sourceName = std::string(name) + ".psc";
-    sc.header.userName = "user";
-    sc.header.computerName = "machine";
-    pex::Object o;
-    o.name = str(name);
-    o.parent = empty;
-    o.docString = empty;
-    o.autoState = empty;
-    pex::State st;
-    st.name = empty;
-    pex::NamedFunction nf;
-    nf.name = str("OnInit");
-    nf.body.returnType = str("None");
-    nf.body.docString = empty;
-    for (const StaticCall& c : calls) {
-        pex::Instruction ins;
-        ins.op = pex::Opcode::CallStatic;
-        ins.args = {pex::Value::identifier(str(c.cls)), pex::Value::identifier(str(c.fn)), pex::Value::identifier(str("::temp0"))};
-        for (const CallArg& a : c.args)
-            ins.args.push_back(a.kind == 's' ? pex::Value::string(str(a.text)) : a.kind == 'i' ? pex::Value::integer(a.number) : pex::Value::identifier(str(a.text)));
-        nf.body.code.push_back(ins);
-    }
-    st.functions.push_back(nf);
-    o.states.push_back(st);
-    sc.objects.push_back(o);
-    std::vector<uint8_t> bytes;
-    std::string err;
-    CHECK(pex::write(sc, bytes, &err) == pex::Status::Ok);
-    return std::string(bytes.begin(), bytes.end());
-}
-
-inline CallArg S(const char* t) { return {'s', t, 0}; }
-inline CallArg N(uint32_t v) { return {'i', "", static_cast<int32_t>(v)}; }
-inline CallArg V(const char* t) { return {'v', t, 0}; }
+// The compiled test scripts (tests/test_pex_fixture.inc).
+using pexfx::CallArg;
+using pexfx::N;
+using pexfx::S;
+using pexfx::ScriptOf;
+using pexfx::StaticCall;
+using pexfx::V;
+using pexfx::Assign;
+using pexfx::Call;
+using pexfx::Fn;
+using pexfx::ScriptWith;
 
 // The lookups of the plain script: a literal, a literal for a form that is also placed, a computed id of Dyn.esp.
 inline std::string FetchScript(const char* name) {
@@ -217,6 +173,14 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     stats.add(Stat(0x80B, "AnyStat", "ref\\anystat.nif"));
     stats.add(Stat(0x80C, "SharedKw", "ref\\sharedkw.nif"));
     used.add(Group("STAT", 0, stats));
+    {
+        // ACTIs whose VMAD attaches the Game.GetForm test scripts: a placed one (its scripts are proven loaded), one nothing places, and one
+        // Over.esp overrides without the script.
+        Bytes actis = Rec("ACTI", 0x8A0, Sub("EDID", Zstring("GfActi")).add(Sub("VMAD", assetrefs::Vmad({"GfLit", "GfChild", "GfArch"}))));
+        actis.add(Rec("ACTI", 0x8A1, Sub("EDID", Zstring("GfUnusedActi")).add(Sub("VMAD", assetrefs::Vmad({"GfUnused"})))));
+        actis.add(Rec("ACTI", 0x8A2, Sub("EDID", Zstring("GfOverActi")).add(Sub("VMAD", assetrefs::Vmad({"GfOver"})))));
+        used.add(Group("ACTI", 0, actis));
+    }
     used.add(Group("QUST", 0, Rec("QUST", 0x870, Sub("EDID", Zstring("SharedName")))));
     used.add(Group("KYWD", 0, Rec("KYWD", 0x872, Sub("EDID", Zstring("SharedKw")))));
     Bytes kids = Placed("REFR", 0x811, 0x800);
@@ -225,6 +189,7 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     kids.add(Placed("REFR", 0x814, 0x805, 0x20));    // deleted: no root
     kids.add(Placed("REFR", 0x815, 0x806, 0x800));   // initially disabled: still placed
     kids.add(Placed("REFR", 0x816, 0x807));          // placed, and a script fetches it too
+    kids.add(Placed("REFR", 0x817, 0x8A0));          // an ACTI whose scripts call Game.GetForm
     const std::string cl = Label(0x810);
     Bytes cell = Rec("CELL", 0x810, Sub("EDID", Zstring("UsedCell")).add(Sub("DATA", Bytes().u16(1))));
     cell.add(Group(cl.c_str(), 6, Group(cl.c_str(), 9, kids)));
@@ -242,6 +207,7 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
     // Over.esp: overrides OverStat's model.
     Bytes over = Header({"Used.esp"});
     over.add(Group("STAT", 0, Stat(0x00000802, "OverStat", "ref\\other.nif")));
+    over.add(Group("ACTI", 0, Rec("ACTI", 0x000008A2, Sub("EDID", Zstring("GfOverActi")))));  // (no VMAD: GfOver is no longer attached)
     WriteFile(w->data + L"Over.esp", std::string(over.b.begin(), over.b.end()));
     // Dyn.esp: its forms may be fetched by a script that computes the id.
     Bytes dyn = Header({});
@@ -382,7 +348,33 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
                                       {"keyword", "getkeyword", {S("SharedKw")}},
                                       {"Game", "GetFormFromEditorID", {S("AnyStat")}}}));
         WriteFile(w->data + L"scripts\\loose.pex", ScriptOf("Loose", {{"Game", "GetFormFromFile", {N(0x80A), V("::pl")}}}));
-        WriteFile(w->data + L"Own.bsa", Bsa("scripts", {{"ownscript.pex", ScriptOf("OwnScript", {{"Game", "GetFormFromFile", {N(0x800), V("::pl")}}})}}));
+        // The Game.GetForm / GetFormEx scripts (AS-PEX-*). GfLit has every kind of call (three of each rule); GfChild extends GfParent; GfArch
+        // is in Own.bsa; GfShadow is in Own.bsa too, with a loose copy that beats it (and has no such call).
+        WriteFile(w->data + L"scripts\\gflit.pex",
+                  ScriptWith("GfLit", {{"::MyId_var", 0x0C00ABCD}, {"myId", 0x0D00ABCD}},
+                             {{"OnInit", {Call({"Game", "GetForm", {N(0x00001234)}}),
+                                          Call({"Game", "GetForm", {N(0x04001234)}}),
+                                          Call({"Game", "GetFormEx", {N(0x00000F00)}}),
+                                          Call({"Game", "GetForm", {N(0x05001234)}}),
+                                          Call({"Game", "GetForm", {N(0xFD001234)}}),
+                                          Call({"Game", "GetFormEx", {N(0xFE005801u)}}),
+                                          Call({"Game", "GetForm", {V("::x")}}),
+                                          Call({"Game", "GetFormEx", {V("::y")}}),
+                                          Call({"Game", "GetFormFromFile", {N(0x05001234), S("Used.esp")}}),  // not a GetForm: AS-PEX-* ignore it
+                                          Call({"MyLib", "GetForm", {N(0x05001234)}}),                        // nor a GetForm of another class
+                                          Assign("::id", N(0x0B00ABCD)),
+                                          Call({"Game", "GetForm", {V("::id")}}),        // propagated
+                                          Call({"Game", "GetForm", {V("::MyId_var")}}),  // an auto property's default
+                                          Call({"Game", "GetForm", {V("myId")}})}}}));   // a script variable's initial value
+        WriteFile(w->data + L"scripts\\gfchild.pex", ScriptOf("GfChild", {{"Game", "GetForm", {N(0x07001234)}}}, "GfParent"));
+        WriteFile(w->data + L"scripts\\gfparent.pex", ScriptOf("GfParent", {{"Game", "GetFormEx", {V("::z")}}}));
+        WriteFile(w->data + L"scripts\\gfunused.pex", ScriptOf("GfUnused", {{"Game", "GetForm", {N(0x06000800)}}}));
+        WriteFile(w->data + L"scripts\\gfover.pex", ScriptOf("GfOver", {{"Game", "GetForm", {V("::o")}}}));
+        WriteFile(w->data + L"scripts\\gflone.pex", ScriptOf("GfLone", {{"Game", "GetForm", {N(0x08000800)}}}));
+        WriteFile(w->data + L"scripts\\gfshadow.pex", ScriptOf("GfShadow", {{"Debug", "Trace", {S("no form lookup here")}}}));
+        WriteFile(w->data + L"Own.bsa", Bsa("scripts", {{"ownscript.pex", ScriptOf("OwnScript", {{"Game", "GetFormFromFile", {N(0x800), V("::pl")}}})},
+                                                        {"gfarch.pex", ScriptOf("GfArch", {{"Game", "GetForm", {N(0x09001234)}}})},
+                                                        {"gfshadow.pex", ScriptOf("GfShadow", {{"Game", "GetForm", {N(0x0A001234)}}})}}));
     }
     AssetOptions a;
     a.out = w->assetsDb;
@@ -489,11 +481,12 @@ inline void RunLevels(const World& w) {
     CHECK(level("textures\\ref\\ownstat_d.dds", "AS-DDS-002") == "possible-script");
     CHECK(Has(via("textures\\ref\\ownstat_d.dds", "AS-DDS-002"), "script scripts\\ownscript.pex (Game.GetFormFromFile in OnInit) names its id and a computed plugin; its own mod's Own.esp -> STAT Own.esp:000800 (OwnStat) MODL"));
     CHECK(level("textures\\ref\\ownother_d.dds", "AS-DDS-002") == "unused-records");
-    // a loose script has no known mod: nothing is rooted, and the note says how many lookups that is
+    // a loose script has no known mod: nothing is rooted, and the note says how many lookups that is (Loose.pex' one, and the four computed
+    // Game.GetForm / GetFormEx calls of the loose GfLit, GfParent and GfOver: no plugin is named, so the plugin counts as computed)
     CHECK(level("textures\\ref\\loosestat_d.dds", "AS-DDS-002") == "unused-records");
     {
         bool note = false;
-        for (const auto& n : rep.notes) note = note || n.rfind("1 script lookup(s) compute the plugin or the EditorID and sit in a script whose mod is not known", 0) == 0;
+        for (const auto& n : rep.notes) note = note || n.rfind("5 script lookup(s) compute the plugin or the EditorID and sit in a script whose mod is not known", 0) == 0;
         CHECK(note);
     }
     // a script the Papyrus reader refuses: the note says how many
@@ -531,6 +524,65 @@ inline void RunLevels(const World& w) {
     // a mesh with LE geometry that no record names
     CHECK(level("meshes\\ref\\orphan.nif", "AS-NIF-001") == "unreferenced");
     CHECK(via("meshes\\ref\\orphan.nif", "AS-NIF-001").empty());
+    // Game.GetForm / GetFormEx call sites (AS-PEX-*): the script is as loaded as a record that attaches it (VMAD) makes it
+    {
+        struct Site {
+            std::string id, level, detail, via, file, entry;
+            int tier = 0;
+        };
+        auto sites = [&](const char* path) {
+            std::vector<Site> v;
+            for (const auto& f : rep.findings)
+                if (f.path == path && std::string(f.rule->type) == "pex") v.push_back({f.rule->id, skqe::assets::LoadedName(f.loaded), f.detail, f.via, f.file, f.entry, f.tier});
+            return v;
+        };
+        auto count = [&](const std::vector<Site>& v, const char* id, const char* lvl, int tier) {
+            int n = 0;
+            for (const Site& x : v) n += x.id == id && x.level == lvl && x.tier == tier;
+            return n;
+        };
+        auto detailOf = [&](const std::vector<Site>& v, const char* part) {
+            for (const Site& x : v)
+                if (Has(x.detail, part)) return x.detail;
+            return std::string("MISSING ") + part;
+        };
+        // a placed ACTI attaches GfLit: proven; three calls of each kind, the GetFormFromFile and the other class' GetForm are not sites
+        const std::vector<Site> lit = sites("scripts\\gflit.pex");
+        CHECK(lit.size() == 11);
+        CHECK(count(lit, "AS-PEX-001", "proven", 2) == 6 && count(lit, "AS-PEX-002", "proven", 2) == 2 && count(lit, "AS-PEX-003", "proven", 1) == 3);
+        for (const Site& x : lit) CHECK(x.via == "REFR Used.esp:000817 -> ACTI Used.esp:0008A0 (GfActi) VMAD -> scripts\\gflit.pex");
+        CHECK(detailOf(lit, "0x00001234") == "Game.GetForm(0x00001234) in GfLit.OnInit, instruction 0: load-order byte 00 is Skyrim.esm, a fixed position, so it works; "
+                                              "Game.GetFormFromFile(0x001234, \"Skyrim.esm\") would be clearer");
+        CHECK(Has(detailOf(lit, "0x04001234"), "instruction 1: load-order byte 04 is Dragonborn.esm"));
+        CHECK(Has(detailOf(lit, "Game.GetFormEx(0x00000F00)"), "instruction 2: load-order byte 00 is Skyrim.esm"));
+        CHECK(detailOf(lit, "0x05001234") == "Game.GetForm(0x05001234) in GfLit.OnInit, instruction 3: load-order byte 05 (which plugin holds it depends on the load order); "
+                                              "use Game.GetFormFromFile(0x001234, \"<plugin>.esp\")");
+        CHECK(Has(detailOf(lit, "0xFD001234"), "instruction 4: load-order byte FD (which plugin holds it depends on the load order)"));
+        CHECK(Has(detailOf(lit, "Game.GetFormEx(0xFE005801)"), "instruction 5: load-order byte FE, light slot 0x005 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x801, \"<plugin file name>\")"));
+        CHECK(Has(detailOf(lit, "0x0B00ABCD"), "instruction 11: load-order byte 0B"));
+        CHECK(Has(detailOf(lit, "0x0C00ABCD"), "instruction 12 (the default of a property: the plugin can set another)"));
+        CHECK(Has(detailOf(lit, "0x0D00ABCD"), "instruction 13 (a script variable's initial value)"));
+        CHECK(Has(detailOf(lit, "Game.GetForm(<computed FormID>)"), "instruction 6: the argument is not a constant, so its load-order byte cannot be checked statically"));
+        CHECK(Has(detailOf(lit, "Game.GetFormEx(<computed FormID>)"), "instruction 7"));
+        // a script that extends another: the parent is loaded with the child
+        const std::vector<Site> child = sites("scripts\\gfchild.pex"), parent = sites("scripts\\gfparent.pex");
+        CHECK(child.size() == 1 && child[0].level == "proven" && child[0].id == "AS-PEX-001" && child[0].tier == 2);
+        CHECK(parent.size() == 1 && parent[0].level == "proven" && parent[0].id == "AS-PEX-002" && parent[0].tier == 2);
+        CHECK(parent.size() == 1 && Has(parent[0].via, "VMAD -> scripts\\gfchild.pex -> scripts\\gfparent.pex"));
+        // the other levels: an ACTI nothing places, an override that dropped the script, a script nothing attaches (tier 1: not proven)
+        const std::vector<Site> unusedS = sites("scripts\\gfunused.pex"), overS = sites("scripts\\gfover.pex"), loneS = sites("scripts\\gflone.pex");
+        CHECK(unusedS.size() == 1 && unusedS[0].level == "unused-records" && unusedS[0].tier == 1 && Has(unusedS[0].via, "unused ACTI Used.esp:0008A1 (GfUnusedActi) VMAD"));
+        CHECK(overS.size() == 1 && overS[0].level == "overridden-only" && overS[0].tier == 1 && Has(overS[0].via, "overridden: ACTI Used.esp:0008A2 (GfOverActi)"));
+        CHECK(loneS.size() == 1 && loneS[0].level == "unreferenced" && loneS[0].tier == 1 && loneS[0].via.empty());
+        // in an archive: the archive and the entry are named; a loose copy that beats the archive's leaves the archive copy not-winner
+        const std::vector<Site> arch = sites("scripts\\gfarch.pex"), shadow = sites("scripts\\gfshadow.pex");
+        CHECK(arch.size() == 1 && arch[0].level == "proven" && arch[0].id == "AS-PEX-001" && Has(arch[0].file, "own.bsa") && arch[0].entry == "scripts\\gfarch.pex");
+        CHECK(shadow.size() == 1 && shadow[0].level == "not-winner" && shadow[0].tier == 1 && Has(shadow[0].file, "own.bsa") && Has(shadow[0].detail, "Game.GetForm(0x0A001234)"));
+        // Fixer3's calls (GetForm with the byte of Used.esp, which is the first plugin here, GetFormEx with a light slot): nothing attaches it
+        const std::vector<Site> fix = sites("scripts\\fixer3.pex");
+        CHECK(fix.size() == 2 && fix[0].level == "unreferenced" && fix[1].level == "unreferenced");
+        CHECK(rep.checkedScripts >= 12 && rep.scriptCalls == 11 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 2);
+    }
     // what was found in the world
     CHECK(rep.conventions[1] == 2);  // FaceGen: two NPCs
     CHECK(rep.conventions[2] == 1);  // voice: one line
@@ -540,7 +592,7 @@ inline void RunLevels(const World& w) {
     // (ScriptStat, BothStat, LoadByteStat, LightStat, LightMaskStat, AnyStat, the quest and the keyword; Dyn.esp's form and OwnStat)
     CHECK(rep.scriptExact == 8 && rep.scriptPossibleRoots == 2);
     CHECK(rep.scriptPossibleRoots <= rep.winnerForms && rep.scriptExact <= rep.winnerForms);
-    CHECK(rep.perLevel[static_cast<int>(skqe::assets::Loaded::NotWinner)] == 2);
+    CHECK(rep.perLevel[static_cast<int>(skqe::assets::Loaded::NotWinner)] == 3);  // (the skinned mesh, a texture, and the archive copy of GfShadow)
     CHECK(rep.reread > 0 && rep.errors.empty());
     CHECK(rep.counts.size() == skqe::assets::AssetRules().size());
 }
@@ -560,6 +612,18 @@ inline void RunDefaults(const World& w) {
     const auto m = Index(rep);
     CHECK(m.count("textures\\ref\\used_d.dds AS-DDS-002") == 1 && m.count("textures\\ref\\dynstat_d.dds AS-DDS-002") == 0 && m.count("textures\\ref\\unusedstat_d.dds AS-DDS-002") == 0);
     CHECK(m.count("meshes\\actors\\x\\animations\\clip.hkx AS-HKX-001") == 1);
+    // the script checks: the warnings of a proven script show (tier 2), the reliable GetForm (tier 1) and the unattached script do not
+    {
+        int p1 = 0, p2 = 0, p3 = 0, other = 0;
+        for (const auto& f : rep.findings) {
+            if (std::string(f.rule->type) != "pex") continue;
+            p1 += std::string(f.rule->id) == "AS-PEX-001";
+            p2 += std::string(f.rule->id) == "AS-PEX-002";
+            p3 += std::string(f.rule->id) == "AS-PEX-003";
+            other += f.path != "scripts\\gflit.pex" && f.path != "scripts\\gfchild.pex" && f.path != "scripts\\gfparent.pex" && f.path != "scripts\\gfarch.pex";
+        }
+        CHECK(p1 == 8 && p2 == 3 && p3 == 0 && other == 0);  // GfLit 6 + 2, GfChild 1, GfParent 1, GfArch 1
+    }
     // the first finding is the highest tier
     CHECK(!rep.findings.empty() && rep.findings.front().tier == 4);
     // --loaded possible adds the possible-script ones, flagged, with their own tier
@@ -600,8 +664,11 @@ inline void RunFilters(const World& w) {
         CHECK(skqe::assets::CheckAssetsLoaded(opt, &rep, &err));
         if (i == 0) {
             base = rep;
-            baseIndex = Index(rep);
-            for (const auto& f : rep.findings) baseDetail[f.path + " " + f.rule->id] = f.detail;
+            for (const auto& f : rep.findings) {
+                const std::string key = f.path + " " + f.rule->id + " " + f.detail;  // (a script has several call sites of one check)
+                baseIndex[key] = {f.rule->id, skqe::assets::LoadedName(f.loaded), f.via, f.file, f.entry, f.tier, f.records};
+                baseDetail[key] = f.detail;
+            }
             CHECK(!base.findings.empty() && base.counts.size() == skqe::assets::AssetRules().size());
             continue;
         }
@@ -609,7 +676,7 @@ inline void RunFilters(const World& w) {
         for (int l = 0; l < 7; ++l) CHECK(rep.perLevel[l] == base.perLevel[l]);
         CHECK(rep.reread == base.reread);
         for (const auto& f : rep.findings) {
-            const std::string key = f.path + " " + f.rule->id;
+            const std::string key = f.path + " " + f.rule->id + " " + f.detail;
             auto it = baseIndex.find(key);
             CHECK(it != baseIndex.end());
             if (it == baseIndex.end()) continue;
@@ -771,7 +838,8 @@ inline void RunCli(const World& w) {
     bool sawUnused = false;
     if (const skqe::Value* list = v.Find("findings"))
         for (const skqe::Value& f : list->Items()) {
-            CHECK(f.Find("tier")->AsInt() == 1 && f.Find("loaded")->AsString() != "proven" && f.Find("loaded")->AsString() != "possible-script");
+            const bool ruleIsTier1 = f.Find("rule_tier")->AsInt() == 1;  // (AS-PEX-003 is tier 1 of its own: proven or not)
+            CHECK(f.Find("tier")->AsInt() == 1 && (ruleIsTier1 || (f.Find("loaded")->AsString() != "proven" && f.Find("loaded")->AsString() != "possible-script")));
             sawUnused = sawUnused || f.Find("loaded")->AsString() == "unused-records";
         }
     CHECK(sawUnused);
@@ -802,6 +870,49 @@ inline void RunCli(const World& w) {
         ss << f.rdbuf();
         const std::string t = ss.str();
         CHECK(t.rfind("tier,id,file,entry,detail,what,loaded,via,records\n", 0) == 0 && Has(t, ",proven,\"IDLE Used.esp:000850") || Has(t, ",proven,IDLE Used.esp:000850"));
+    }
+    // the script checks (AS-PEX-*): tier 2 never fails the run, even with --strict; tier 1 (the reliable GetForm) shows only when asked
+    rc = run(pair + L" --tier 2 --strict --json", &out, &err);
+    CHECK(rc == 0);
+    CHECK(skqe::ParseJson(out, &v, &why));
+    {
+        int p1 = 0, p2 = 0, others = 0;
+        if (const skqe::Value* list = v.Find("findings"))
+            for (const skqe::Value& f : list->Items()) {
+                const std::string id = f.Find("id")->AsString();
+                p1 += id == "AS-PEX-001";
+                p2 += id == "AS-PEX-002";
+                others += id.rfind("AS-PEX-", 0) != 0;
+                CHECK(f.Find("tier")->AsInt() == 2);
+            }
+        CHECK(p1 == 8 && p2 == 3);
+        CHECK(v.Find("checked") && v.Find("checked")->Find("pex") && v.Find("checked")->Find("pex")->AsInt() >= 12 && v.Find("checked")->Find("script_form_calls")->AsInt() == 20);
+        (void)others;
+    }
+    rc = run(pair + L" --tier 1 --loaded all --json", &out, &err);
+    CHECK(rc == 0 && skqe::ParseJson(out, &v, &why));
+    {
+        int p3 = 0, p1 = 0;
+        if (const skqe::Value* list = v.Find("findings"))
+            for (const skqe::Value& f : list->Items()) {
+                p3 += f.Find("id")->AsString() == "AS-PEX-003" && f.Find("loaded")->AsString() == "proven";
+                p1 += f.Find("id")->AsString() == "AS-PEX-001" && f.Find("loaded")->AsString() == "proven";
+            }
+        CHECK(p3 == 3 && p1 == 0);  // GfLit's three byte 00-04 calls; the tier 2 ones are not in tier 1
+    }
+    rc = run(pair + L" --tier 2 --summary", &out, &err);
+    CHECK(rc == 0 && Has(out, "AS-PEX-001") && Has(out, "AS-PEX-002") && Has(out, "pex winning file(s)"));
+    {
+        const fs::path pcsv = w.dir / "pex.csv";
+        rc = run(pair + L" --tier 2 --csv \"" + pcsv.wstring() + L"\"", &out, &err);
+        CHECK(rc == 0);
+        std::ifstream f(pcsv, std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const std::string t = ss.str();
+        CHECK(t.rfind("tier,id,file,entry,detail,what,loaded,via,records\n", 0) == 0);
+        CHECK(Has(t, "2,AS-PEX-001,") && Has(t, "scripts\\gflit.pex") && Has(t, ",proven,") && Has(t, "Game.GetForm(0x05001234) in GfLit.OnInit, instruction 3"));
+        CHECK(Has(t, "2,AS-PEX-002,") && Has(t, "Game.GetFormEx(<computed FormID>)") && Has(t, "own.bsa") && Has(t, "scripts\\gfarch.pex"));
     }
     // arguments
     for (const std::wstring& bad : {std::wstring(L"--plugin-db \"") + w.pluginDb + L"\"", std::wstring(L"--assets-db \"") + w.assetsDb + L"\"", pair + L" --loaded some",

@@ -1,6 +1,7 @@
 // skqe-w check-assets: asset files that Skyrim Special Edition cannot use, or may not, on four tiers (check_tiers.h).
 // Meshes (.nif), Havok files (.hkx) and textures (.dds), loose or inside BSA archives. The facts come from
-// beth-asset-metadata (headers; no asset body is decoded). Everything is read only.
+// beth-asset-metadata (headers; no asset body is decoded). Compiled scripts (.pex) are read with the Papyrus reader
+// (skqe-papyrus-tools) for their Game.GetForm / Game.GetFormEx calls (AS-PEX-*). Everything is read only.
 #pragma once
 
 #include <cstddef>
@@ -17,7 +18,7 @@ namespace assets {
 struct AssetRule {
     const char* id;    // stable: AS-<TYPE>-<n>
     int tier;          // 1-4
-    const char* type;  // "nif", "hkx", "dds"
+    const char* type;  // "nif", "hkx", "dds", "pex"
     const char* what;  // what is wrong, in a few words
     const char* why;   // why it has this tier, one line
 };
@@ -28,10 +29,26 @@ struct AssetProblem {
     std::string detail;
 };
 
-// The extensions that are checked: "nif", "hkx", "dds" (lower case).
+// The extensions that are checked: "nif", "hkx", "dds", "pex" (lower case).
 bool IsCheckedAsset(const std::string& ext);
-// How many bytes of a file the checks of this extension need (the whole file for nif and hkx, the header for dds).
+// How many bytes of a file the checks of this extension need (the whole file for nif, hkx and pex, the header for dds).
 size_t AssetBytesNeeded(const std::string& ext);
+
+// One Game.GetForm / Game.GetFormEx call site of a compiled script (what the Papyrus reader and build-assets' pex_form_refs hold).
+struct ScriptFormCall {
+    std::string callee;    // "Game.GetForm" (any spelling)
+    std::string object, state, function;  // where the call is; function is "Prop.get" for an accessor
+    uint32_t ip = 0;       // the instruction of the call
+    std::string kind;      // literal | propagated | property_default | dynamic (a '-' for '_' is accepted)
+    uint32_t rawId = 0;    // the integer the script holds; valid unless kind is dynamic
+    std::string variable;  // the variable that holds the number (propagated, property_default); empty for a literal
+};
+// The AS-PEX-* problem of one call site: AS-PEX-001 (a literal with load-order byte 05-FD or FE, or FF), AS-PEX-002 (a computed
+// FormID), AS-PEX-003 (a literal with byte 00-04). False when the call is not Game.GetForm / Game.GetFormEx.
+bool CheckScriptCall(const ScriptFormCall& call, AssetProblem* out);
+// The AS-PEX-* problems of a compiled script (its whole bytes). A script the Papyrus reader refuses gives none and sets *unreadable
+// (when not null) to the reader's status.
+std::vector<AssetProblem> CheckScript(const uint8_t* d, size_t n, std::string* unreadable = nullptr);
 
 // The checks of one file. `d`/`n` are its first bytes, `fileSize` its size: n must be min(fileSize,
 // AssetBytesNeeded(ext)) or more. `path` is the file's path (a 24-bit texture is expected in a tint mask folder).
@@ -89,7 +106,7 @@ struct AssetFinding {
 struct AssetCheckReport {
     std::vector<AssetFinding> findings;  // of the tiers asked for: highest tier first, then check, file, entry
     std::vector<uint64_t> counts;        // per rule of AssetRules(), every tier (the hidden ones too)
-    uint64_t nif = 0, hkx = 0, dds = 0;  // files checked
+    uint64_t nif = 0, hkx = 0, dds = 0, pex = 0;  // files checked (pex: compiled scripts the Papyrus reader could read)
     uint64_t looseFiles = 0, archives = 0;
     std::vector<std::string> errors;     // something that could not be read (an archive, a folder, a file)
     std::vector<std::string> notes;      // e.g. a plugin with no assets of its own
