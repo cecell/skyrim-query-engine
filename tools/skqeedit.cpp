@@ -2678,7 +2678,8 @@ was not asked to change as it was.
   skqe-w check-assets --build [--data <Data>] [--load-order <plugins.txt>] [--out-dir <folder>] [--loaded ..] [--tier ..]
 )" R"(      Read-only. Asset files Skyrim SE cannot use, or may not: meshes with Skyrim LE geometry, 32-bit (LE) or
       unreadable Havok files, damaged or odd textures, and compiled scripts (.pex) that call Game.GetForm or
-      Game.GetFormEx (AS-PEX-001 a hard-coded id with load-order byte 05-FD, FE or FF, AS-PEX-002 a computed id, both tier 2:
+      Game.GetFormEx (AS-PEX-001 a hard-coded id with load-order byte 05-FD, FE or FF, AS-PEX-002 a computed id, AS-PEX-004 a
+      GetForm literal above 0x80000000, which always returns None (GetForm takes a signed int; GetFormEx does not), all tier 2:
       the byte is the plugin's position in the load order, which differs per installation, so use Game.GetFormFromFile;
       AS-PEX-003 a literal with byte 00-04, an official master, tier 1: reliable). In database mode a script is loaded
       when a used record attaches it (VMAD) or an attached script extends it; a global-function library (a shared GetForm

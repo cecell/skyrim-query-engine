@@ -689,7 +689,9 @@ bool ScriptRoots(sqlite3* ph, sqlite3* ah, World* w, std::vector<uint32_t>* exac
             continue;
         }
         if (pluginKind == "none" && haveId) {
-            // Game.GetForm / GetFormEx: the number carries the load order byte.
+            // Game.GetForm / GetFormEx: the number carries the load order byte. GetForm cannot take an id above kGetFormMax (the call
+            // returns None at run time), so it fetches nothing.
+            if (Lower(callee) == "game.getform" && static_cast<uint32_t>(rawId) > kGetFormMax) continue;
             const int64_t hi = (rawId >> 24) & 0xFF;
             const PluginRow* p = nullptr;
             int64_t obj = rawId & 0xFFFFFF;

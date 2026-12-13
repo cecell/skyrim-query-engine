@@ -141,10 +141,11 @@ void TestRuleTable() {
         // The script checks: a hard-coded id that depends on the load order and a computed one are warnings, the fixed official masters are tier 1.
         if (id.rfind("AS-PEX-", 0) == 0) {
             CHECK(std::string(r.type) == "pex" && r.tier == (id == "AS-PEX-003" ? 1 : 2));
+            CHECK(id != "AS-PEX-004" || std::string(r.what) == "Game.GetForm with a literal FormID above 0x80000000 always returns None");
             CHECK(std::string(r.why).find("GetFormFromFile") != std::string::npos);
         }
     }
-    CHECK(ids.size() == 19 && ids.count("AS-PEX-001") && ids.count("AS-PEX-002") && ids.count("AS-PEX-003"));
+    CHECK(ids.size() == 20 && ids.count("AS-PEX-001") && ids.count("AS-PEX-002") && ids.count("AS-PEX-003") && ids.count("AS-PEX-004"));
 }
 
 // The AS-PEX-* classification of one call site, byte by byte.
@@ -163,10 +164,13 @@ void TestScriptCalls() {
         return CheckScriptCall(c, &p) ? std::string(p.rule->id) : std::string("none");
     };
     for (uint32_t b : {0x00u, 0x01u, 0x02u, 0x03u, 0x04u}) CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-003");
-    for (uint32_t b : {0x05u, 0x06u, 0x7Fu, 0xFDu, 0xFEu, 0xFFu}) {
-        CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
-        CHECK(id("Game.GetFormEx", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
-    }
+    for (uint32_t b : {0x05u, 0x06u, 0x7Fu}) CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
+    for (uint32_t b : {0x80u, 0xFDu, 0xFEu, 0xFFu}) CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-004");
+    for (uint32_t b : {0x05u, 0x06u, 0x7Fu, 0x80u, 0xFDu, 0xFEu, 0xFFu}) CHECK(id("Game.GetFormEx", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
+    // the edge of GetForm's signed int: 0x80000000 is the last id it takes
+    CHECK(id("Game.GetForm", "literal", 0x7FFFFFFF) == "AS-PEX-001" && id("Game.GetForm", "literal", 0x80000000u) == "AS-PEX-001");
+    CHECK(id("Game.GetForm", "literal", 0x80000001u) == "AS-PEX-004" && id("Game.GetFormEx", "literal", 0x80000001u) == "AS-PEX-001");
+    CHECK(id("game.getform", "propagated", 0xFE000800u) == "AS-PEX-004" && id("Game.GetForm", "property_default", 0xFE000800u) == "AS-PEX-004");
     CHECK(id("game.getformex", "propagated", 0x04000800) == "AS-PEX-003" && id("GAME.GETFORM", "property_default", 0x05000800) == "AS-PEX-001");
     CHECK(id("Game.GetForm", "property-default", 0x00000800) == "AS-PEX-003");
     CHECK(id("Game.GetForm", "dynamic", 0) == "AS-PEX-002" && id("Game.GetFormEx", "dynamic", 0x05000800) == "AS-PEX-002");
@@ -183,6 +187,19 @@ void TestScriptCalls() {
     AssetProblem p;
     CHECK(CheckScriptCall(c, &p) && p.detail == "Game.GetForm(0x05012345) in Obj.Fn (state Busy), instruction 7 (the default of a property: the plugin can set another): load-order byte 05 "
                                                 "(which plugin holds it depends on the load order); use Game.GetFormFromFile(0x012345, \"<plugin>.esp\")");
+    // AS-PEX-004: the call, the literal, its byte and the advice
+    c.state = "";
+    c.kind = "literal";
+    c.variable = "";
+    const std::string never = "; Game.GetForm takes a signed int and cannot take a FormID above 0x80000000, so this call always returns None; use Game.GetFormEx";
+    auto detail = [&](uint32_t raw) {
+        c.rawId = raw;
+        AssetProblem q;
+        return CheckScriptCall(c, &q) ? q.detail : std::string();
+    };
+    CHECK(detail(0x80000001u) == "Game.GetForm(0x80000001) in Obj.Fn, instruction 7: load-order byte 80" + never + ", or better Game.GetFormFromFile(0x000001, \"<plugin>.esp\")");
+    CHECK(detail(0xFE005801u) == "Game.GetForm(0xFE005801) in Obj.Fn, instruction 7: load-order byte FE, light slot 0x005" + never + ", or better Game.GetFormFromFile(0x801, \"<plugin file name>\")");
+    CHECK(detail(0xFF000800u) == "Game.GetForm(0xFF000800) in Obj.Fn, instruction 7: load-order byte FF" + never);
 }
 
 void TestNifChecks() {
@@ -346,7 +363,7 @@ void TestScriptFiles() {
     Value v = Json(Q(mod), &rc);
     CHECK(rc == 0);
     CHECK(Count(v, "pex") == 9 && Count(v, "nif") == 0 && Count(v, "archives") == 1 && Count(v, "loose_files") == 8);
-    CHECK(Findings(v) == (std::set<std::string>{"AS-PEX-001 lit05.pex", "AS-PEX-001 litfd.pex", "AS-PEX-001 litfe.pex", "AS-PEX-002 comp.pex", "AS-PEX-001 packed.bsa:scripts\\inbsa.pex"}));
+    CHECK(Findings(v) == (std::set<std::string>{"AS-PEX-001 lit05.pex", "AS-PEX-004 litfd.pex", "AS-PEX-001 litfe.pex", "AS-PEX-002 comp.pex", "AS-PEX-001 packed.bsa:scripts\\inbsa.pex"}));
     if (const Value* list = v.Find("findings"))
         for (const Value& f : list->Items()) CHECK(f.Find("tier")->AsInt() == 2 && f.Find("loaded")->AsString() == "unknown");
     CHECK(v.Find("notes") && v.Find("notes")->Items().size() == 1 && v.Find("notes")->Items()[0].AsString().rfind("2 script(s) could not be read by the Papyrus reader", 0) == 0);
@@ -362,7 +379,7 @@ void TestScriptFiles() {
         }
         CHECK(lit05 == "Game.GetForm(0x05000800) in Lit05.OnInit, instruction 0: load-order byte 05 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x000800, \"<plugin>.esp\")");
         CHECK(comp == "Game.GetForm(<computed FormID>) in Comp.OnInit, instruction 0: the argument is not a constant, so its load-order byte cannot be checked statically; if it is built from a hard-coded id, "
-                      "use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")");
+                      "use Game.GetFormFromFile(<object id>, \"<plugin>.esp\"); Game.GetForm cannot take ids above 0x80000000 (light-plugin FE ids included), so if the id can reach them use Game.GetFormEx");
         CHECK(Has(fe, "Game.GetFormEx(0xFE001801) in LitFe.OnInit") && Has(fe, "light slot 0x001") && Has(fe, "Game.GetFormFromFile(0x801, \"<plugin file name>\")"));
     }
     // Tier 1 (the reliable ones: the official masters' bytes) shows only when asked; --strict does not change what tier 2 does.
@@ -370,16 +387,16 @@ void TestScriptFiles() {
     CHECK(rc == 0 && Findings(v) == (std::set<std::string>{"AS-PEX-003 lit00.pex", "AS-PEX-003 lit04.pex", "AS-PEX-003 packed.bsa:scripts\\inbsa00.pex"}));
     v = Json(Q(mod) + L" --tier 1-4 --strict", &rc);
     CHECK(rc == 0 && Findings(v).size() == 8);
-    CHECK(v.Find("counts") && v.Find("counts")->Items().size() == 3);
+    CHECK(v.Find("counts") && v.Find("counts")->Items().size() == 4);
     v = Json(Q(mod) + L" --summary", &rc);
-    CHECK(rc == 0 && !v.Find("findings") && v.Find("counts")->Items().size() == 3);
+    CHECK(rc == 0 && !v.Find("findings") && v.Find("counts")->Items().size() == 4);
     // One script named alone, and the same file named twice is read once.
     v = Json(Q(mod / L"scripts" / L"lit05.pex") + L" " + Q(mod / L"scripts" / L"lit05.pex"), &rc);
     CHECK(rc == 0 && Findings(v) == (std::set<std::string>{"AS-PEX-001 lit05.pex"}) && Count(v, "pex") == 1);
     // The text report.
     std::string err;
     const std::string text = nif_tests::RunSkqeeditRc(L"check-assets " + Q(mod), &rc, &err);
-    CHECK(rc == 0 && Has(text, "tier 2 warning  AS-PEX-001") && Has(text, "tier 2 warning  AS-PEX-002") && Has(text, "Game.GetFormFromFile(<object id>") && Has(text, " pex ("));
+    CHECK(rc == 0 && Has(text, "tier 2 warning  AS-PEX-001") && Has(text, "tier 2 warning  AS-PEX-002") && Has(text, "tier 2 warning  AS-PEX-004") && Has(text, "Game.GetFormFromFile(<object id>") && Has(text, " pex ("));
     // CSV: the usual columns.
     const fs::path csv = dir / L"pex.csv";
     nif_tests::RunSkqeeditRc(L"check-assets " + Q(mod) + L" --csv " + Q(csv), &rc, &err);
@@ -427,10 +444,28 @@ void TestScriptFiles() {
     CHECK(Has(got["cast.pex"], "AS-PEX-002 ") && Has(got["cast.pex"], "instruction 1" + computed));
     CHECK(got["autoprop.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in autoprop.OnInit, instruction 0 (the default of a property: the plugin can set another)" + advice);
     CHECK(got["plainvar.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in plainvar.OnInit, instruction 0 (a script variable's initial value)" + advice);
-    CHECK(got["litff.pex"] == "AS-PEX-001 Game.GetForm(0xFF000800) in litff.OnInit, instruction 0: load-order byte FF, a form created during play (it exists only in that save), "
-                              "not a plugin's; for a plugin's form use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")");
+    CHECK(got["litff.pex"] == "AS-PEX-004 Game.GetForm(0xFF000800) in litff.OnInit, instruction 0: load-order byte FF; Game.GetForm takes a signed int and cannot take a FormID above "
+                              "0x80000000, so this call always returns None; use Game.GetFormEx");
     CHECK(got["stated.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in stated.OnActivate (state Busy), instruction 0" + advice);
     CHECK(got["getter.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in getter.Target.get, instruction 0" + advice);
+    // The edge of GetForm's signed int, through the real reader (the pex literal is stored signed): 0x7F.., 0x80000000 and
+    // 0x80000001, 0xFE.., 0xFF.. for both calls.
+    const fs::path limit = dir / L"limit";
+    const std::pair<const char*, uint32_t> ids[] = {{"7f", 0x7F000800u}, {"80", 0x80000000u}, {"81", 0x80000001u}, {"fe", 0xFE000800u}, {"ff", 0xFF000800u}};
+    for (const auto& [tag, raw] : ids)
+        for (const char* fn : {"GetForm", "GetFormEx"}) {
+            const std::string name = std::string(fn) + "_" + tag;
+            Put(limit / L"scripts" / (skqe::platform::FromUtf8(name) + L".pex"), Chars(ScriptOf(name.c_str(), {{"Game", fn, {N(raw)}}})));
+        }
+    v = Json(Q(limit), &rc);
+    CHECK(rc == 0 && Count(v, "pex") == 10);
+    CHECK(Findings(v) == (std::set<std::string>{"AS-PEX-001 GetForm_7f.pex", "AS-PEX-001 GetForm_80.pex", "AS-PEX-004 GetForm_81.pex", "AS-PEX-004 GetForm_fe.pex", "AS-PEX-004 GetForm_ff.pex",
+                                               "AS-PEX-001 GetFormEx_7f.pex", "AS-PEX-001 GetFormEx_80.pex", "AS-PEX-001 GetFormEx_81.pex", "AS-PEX-001 GetFormEx_fe.pex", "AS-PEX-001 GetFormEx_ff.pex"}));
+    if (const Value* list = v.Find("findings"))
+        for (const Value& f : list->Items())
+            if (f.Find("id")->AsString() == "AS-PEX-004") CHECK(f.Find("tier")->AsInt() == 2 && Has(f.Find("detail")->AsString(), "always returns None"));
+    v = Json(Q(limit) + L" --summary", &rc);
+    CHECK(rc == 0 && v.Find("counts") && v.Find("counts")->Items().size() == 2);
     fs::remove_all(dir, ec);
 }
 
