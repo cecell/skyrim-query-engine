@@ -220,7 +220,7 @@ inline bool Build(World* w, const char* name, bool skipAssetRefs = false) {
         Bytes light = Rec("TES4", 0, Sub("HEDR", hedr), 0x200);
         Bytes lstats = Stat(0x801, "LightStat", "ref\\lightstat.nif");
         lstats.add(Stat(0x802, "LightMaskStat", "ref\\lightmask.nif"));
-        lstats.add(Stat(0x803, "NoGetFormStat", "ref\\nogetform.nif"));  // only a Game.GetForm names it (above 0x80000000: None)
+        lstats.add(Stat(0x803, "NoGetFormStat", "ref\\nogetform.nif"));  // only a Game.GetForm names it (0x80000000 or above: None)
         light.add(Group("STAT", 0, lstats));
         WriteFile(w->data + L"Light.esl", std::string(light.b.begin(), light.b.end()));
         Bytes own = Header({});
@@ -470,7 +470,7 @@ inline void RunLevels(const World& w) {
     CHECK(Has(via("textures\\ref\\lbstat_d.dds", "AS-DDS-002"), "(Game.GetForm in OnInit) fetches it by load order number -> STAT Used.esp:000808 (LoadByteStat) MODL -> meshes\\ref\\lbstat.nif"));
     CHECK(level("textures\\ref\\lightstat_d.dds", "AS-DDS-002") == "proven");
     CHECK(Has(via("textures\\ref\\lightstat_d.dds", "AS-DDS-002"), "(Game.GetFormEx in OnInit) fetches it by load order number -> STAT Light.esl:000801 (LightStat) MODL"));
-    // the same kind of id through Game.GetForm (above 0x80000000) returns None at run time: it roots nothing
+    // the same kind of id through Game.GetForm (0x80000000 or above) returns None at run time: it roots nothing
     CHECK(level("textures\\ref\\nogetform_d.dds", "AS-DDS-002") == "unused-records");
     CHECK(Has(via("textures\\ref\\nogetform_d.dds", "AS-DDS-002"), "unused STAT Light.esl:000803 (NoGetFormStat)"));
     // a light plugin keeps 12 bits of the id a script names (0x00AB5802 is Light.esl:000802)

@@ -141,7 +141,7 @@ void TestRuleTable() {
         // The script checks: a hard-coded id that depends on the load order and a computed one are warnings, the fixed official masters are tier 1.
         if (id.rfind("AS-PEX-", 0) == 0) {
             CHECK(std::string(r.type) == "pex" && r.tier == (id == "AS-PEX-003" ? 1 : 2));
-            CHECK(id != "AS-PEX-004" || std::string(r.what) == "Game.GetForm with a literal FormID above 0x80000000 always returns None");
+            CHECK(id != "AS-PEX-004" || std::string(r.what) == "Game.GetForm with a literal FormID of 0x80000000 or above always returns None");
             CHECK(std::string(r.why).find("GetFormFromFile") != std::string::npos);
         }
     }
@@ -167,8 +167,8 @@ void TestScriptCalls() {
     for (uint32_t b : {0x05u, 0x06u, 0x7Fu}) CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
     for (uint32_t b : {0x80u, 0xFDu, 0xFEu, 0xFFu}) CHECK(id("Game.GetForm", "literal", (b << 24) | 0x1234) == "AS-PEX-004");
     for (uint32_t b : {0x05u, 0x06u, 0x7Fu, 0x80u, 0xFDu, 0xFEu, 0xFFu}) CHECK(id("Game.GetFormEx", "literal", (b << 24) | 0x1234) == "AS-PEX-001");
-    // the edge of GetForm's signed int: 0x80000000 is the last id it takes
-    CHECK(id("Game.GetForm", "literal", 0x7FFFFFFF) == "AS-PEX-001" && id("Game.GetForm", "literal", 0x80000000u) == "AS-PEX-001");
+    // the edge of GetForm's signed int: 0x7FFFFFFF is the last id it takes
+    CHECK(id("Game.GetForm", "literal", 0x7FFFFFFF) == "AS-PEX-001" && id("Game.GetForm", "literal", 0x80000000u) == "AS-PEX-004");
     CHECK(id("Game.GetForm", "literal", 0x80000001u) == "AS-PEX-004" && id("Game.GetFormEx", "literal", 0x80000001u) == "AS-PEX-001");
     CHECK(id("game.getform", "propagated", 0xFE000800u) == "AS-PEX-004" && id("Game.GetForm", "property_default", 0xFE000800u) == "AS-PEX-004");
     CHECK(id("game.getformex", "propagated", 0x04000800) == "AS-PEX-003" && id("GAME.GETFORM", "property_default", 0x05000800) == "AS-PEX-001");
@@ -191,7 +191,7 @@ void TestScriptCalls() {
     c.state = "";
     c.kind = "literal";
     c.variable = "";
-    const std::string never = "; Game.GetForm takes a signed int and cannot take a FormID above 0x80000000, so this call always returns None; use Game.GetFormEx";
+    const std::string never = "; Game.GetForm takes a signed int and cannot take a FormID of 0x80000000 or above, so this call always returns None; use Game.GetFormEx";
     auto detail = [&](uint32_t raw) {
         c.rawId = raw;
         AssetProblem q;
@@ -379,7 +379,7 @@ void TestScriptFiles() {
         }
         CHECK(lit05 == "Game.GetForm(0x05000800) in Lit05.OnInit, instruction 0: load-order byte 05 (which plugin holds it depends on the load order); use Game.GetFormFromFile(0x000800, \"<plugin>.esp\")");
         CHECK(comp == "Game.GetForm(<computed FormID>) in Comp.OnInit, instruction 0: the argument is not a constant, so its load-order byte cannot be checked statically; if it is built from a hard-coded id, "
-                      "use Game.GetFormFromFile(<object id>, \"<plugin>.esp\"); Game.GetForm cannot take ids above 0x80000000 (light-plugin FE ids included), so if the id can reach them use Game.GetFormEx");
+                      "use Game.GetFormFromFile(<object id>, \"<plugin>.esp\"); Game.GetForm cannot take ids of 0x80000000 or above (light-plugin FE ids included), so if the id can reach them use Game.GetFormEx");
         CHECK(Has(fe, "Game.GetFormEx(0xFE001801) in LitFe.OnInit") && Has(fe, "light slot 0x001") && Has(fe, "Game.GetFormFromFile(0x801, \"<plugin file name>\")"));
     }
     // Tier 1 (the reliable ones: the official masters' bytes) shows only when asked; --strict does not change what tier 2 does.
@@ -459,7 +459,7 @@ void TestScriptFiles() {
         }
     v = Json(Q(limit), &rc);
     CHECK(rc == 0 && Count(v, "pex") == 10);
-    CHECK(Findings(v) == (std::set<std::string>{"AS-PEX-001 GetForm_7f.pex", "AS-PEX-001 GetForm_80.pex", "AS-PEX-004 GetForm_81.pex", "AS-PEX-004 GetForm_fe.pex", "AS-PEX-004 GetForm_ff.pex",
+    CHECK(Findings(v) == (std::set<std::string>{"AS-PEX-001 GetForm_7f.pex", "AS-PEX-004 GetForm_80.pex", "AS-PEX-004 GetForm_81.pex", "AS-PEX-004 GetForm_fe.pex", "AS-PEX-004 GetForm_ff.pex",
                                                "AS-PEX-001 GetFormEx_7f.pex", "AS-PEX-001 GetFormEx_80.pex", "AS-PEX-001 GetFormEx_81.pex", "AS-PEX-001 GetFormEx_fe.pex", "AS-PEX-001 GetFormEx_ff.pex"}));
     if (const Value* list = v.Find("findings"))
         for (const Value& f : list->Items())

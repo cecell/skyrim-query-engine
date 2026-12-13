@@ -45,9 +45,9 @@ struct ScriptFormCall {
 };
 // Game.GetForm takes a signed int: a FormID above this (as unsigned) cannot be passed to it and the call returns None.
 // Game.GetFormEx is not affected.
-constexpr uint32_t kGetFormMax = 0x80000000u;
+constexpr uint32_t kGetFormMax = 0x7FFFFFFFu;  // a signed int: the last FormID Game.GetForm can take
 // The AS-PEX-* problem of one call site: AS-PEX-001 (a literal with load-order byte 05-FD or FE, or FF), AS-PEX-002 (a computed
-// FormID), AS-PEX-003 (a literal with byte 00-04), AS-PEX-004 (a Game.GetForm literal above kGetFormMax, in place of 001). False when the call is not Game.GetForm / Game.GetFormEx.
+// FormID), AS-PEX-003 (a literal with byte 00-04), AS-PEX-004 (a Game.GetForm literal above kGetFormMax, i.e. 0x80000000 or more, in place of 001). False when the call is not Game.GetForm / Game.GetFormEx.
 bool CheckScriptCall(const ScriptFormCall& call, AssetProblem* out);
 // The AS-PEX-* problems of a compiled script (its whole bytes). A script the Papyrus reader refuses gives none and sets *unreadable
 // (when not null) to the reader's status.

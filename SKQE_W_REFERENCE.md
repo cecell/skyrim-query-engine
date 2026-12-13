@@ -1632,16 +1632,16 @@ Creation Club ones: 25433 meshes, 7705 Havok files, 35665 textures) the check fi
 | AS-DDS-007 | 1 | width or height not a power of two | 2 |
 | AS-DDS-008 | 1 | not square (normal; there is no such requirement) | 1085 |
 | AS-DDS-009 | 2 | a 24-bit RGB texture outside a `tintmasks` folder (Bethesda's 188 face tint masks are 24-bit and not reported) | 0 |
-| AS-PEX-001 | 2 | `Game.GetForm` (byte 05 up to 0x80000000) / `Game.GetFormEx` (byte 05-FD, FE light slot, FF a form created during play) with a hard-coded FormID | 0 |
+| AS-PEX-001 | 2 | `Game.GetForm` (byte 05 up to 0x7FFFFFFF) / `Game.GetFormEx` (byte 05-FD, FE light slot, FF a form created during play) with a hard-coded FormID | 0 |
 | AS-PEX-002 | 2 | `Game.GetForm` / `Game.GetFormEx` with a computed FormID (cannot be checked statically) | 0 |
 | AS-PEX-003 | 1 | `Game.GetForm` / `Game.GetFormEx` with a hard-coded FormID whose byte is 00-04 (the five official masters: reliable) | 2 scripts, 8 calls |
-| AS-PEX-004 | 2 | `Game.GetForm` with a hard-coded FormID above 0x80000000: always returns None | 0 |
+| AS-PEX-004 | 2 | `Game.GetForm` with a hard-coded FormID of 0x80000000 or above: always returns None | 0 |
 
 Script checks (AS-PEX-*): `Game.GetForm(id)` takes a runtime FormID whose top byte is the plugin's position in the load order. That
 position differs per installation, so a hard-coded id can point at another plugin's form, or at nothing; only the five official
 masters (Skyrim.esm, Update.esm, Dawnguard.esm, HearthFires.esm, Dragonborn.esm, bytes 00-04) always load first in that order. Use
 `Game.GetFormFromFile(<object id>, "<plugin>.esp")` instead. Creation Club content has no fixed position either: its .esm masters take slots from 05 up (by Skyrim.ccc and what is installed) and its .esl files are light plugins in the FE slot, so both are AS-PEX-001. Byte FF is the range of forms created during play, kept in the save, so a literal FF id depends on the save.
-`Game.GetForm` takes a signed int, so it cannot take a FormID above 0x80000000 (unsigned; light-plugin FE ids and byte FF included): such a literal always returns None and is AS-PEX-004 instead of AS-PEX-001 (0x80000000 itself and below are fine; `Game.GetFormEx` is not affected). Use `Game.GetFormEx`, or better `Game.GetFormFromFile`. A computed id passed to `GetForm` that can reach that range needs `GetFormEx` too (said in AS-PEX-002).
+`Game.GetForm` takes a signed int, so it cannot take a FormID of 0x80000000 or above (unsigned; light-plugin FE ids and byte FF included): such a literal always returns None and is AS-PEX-004 instead of AS-PEX-001 (0x80000000 itself and below are fine; `Game.GetFormEx` is not affected). Use `Game.GetFormEx`, or better `Game.GetFormFromFile`. A computed id passed to `GetForm` that can reach that range needs `GetFormEx` too (said in AS-PEX-002).
 One finding per call site: the script, the object, function and state, the instruction, the literal id (or `<computed FormID>`),
 and the advice. A literal is a constant at the call, a local assigned a constant, or the initial value of an auto property or of a script variable the script never assigns (the finding says which: a plugin can set another value for a property, not for a plain variable). Only
 `Game.GetForm` and `Game.GetFormEx` count (not `GetFormFromFile`, nor another class's `GetForm`). A script the Papyrus reader
@@ -1675,7 +1675,7 @@ Used forms (reachable from the roots over the form references of the winning rec
 PARW PBAR PBEA PCON PFLA; initially disabled ones count, deleted ones do not), CELL, WRLD, LAND, LSCR, COBJ, IDLE, SMBN, SMQN,
 SMEN, EQUP, MOVT, DOBJ, CLFM, WOOP, quests with Start Game Enabled (and the dialogue of used quests), playable RACE and HDPT, the
 engine's forms, every Skyrim.esm form below 0x800, and forms a script fetches by literal: `GetFormFromFile` with a literal id and
-plugin, `GetForm` / `GetFormEx` with a literal (the load order byte decides; a `GetForm` literal above 0x80000000 fetches nothing), `Quest.GetQuest` / `Keyword.GetKeyword` /
+plugin, `GetForm` / `GetFormEx` with a literal (the load order byte decides; a `GetForm` literal of 0x80000000 or above fetches nothing), `Quest.GetQuest` / `Keyword.GetKeyword` /
 `GetFormFromEditorID` with a literal. Every winning script counts (loose or in an archive).
 
 File graph: a winning record's `asset_refs` names (only its final values), a mesh's textures and extra data names, a Havok file's

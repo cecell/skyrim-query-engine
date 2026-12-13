@@ -81,19 +81,19 @@ const AssetRule kRules[] = {
     {"AS-HKX-003", 1, "hkx", "Havok tagfile instead of a packfile", "rare, but Bethesda ships some (Creation Club fishing)"},
     {"AS-NIF-004", 3, "nif", "skinned mesh still in the LE layout (NiTriShape with a skin, no strips)",
      "reported to be invisible or to crash in SE until converted; not proven here"},
-    {"AS-PEX-001", 2, "pex", "Game.GetForm (byte 05 up to 0x80000000) / GetFormEx (byte 05-FD, FE the light slot, or FF a form created during play) with a hard-coded FormID",
+    {"AS-PEX-001", 2, "pex", "Game.GetForm (byte 05 up to 0x7FFFFFFF) / GetFormEx (byte 05-FD, FE the light slot, or FF a form created during play) with a hard-coded FormID",
      "Game.GetForm takes a runtime FormID whose top byte is the plugin's position in the load order; that position differs per installation, so a hard-coded id can point at another "
      "plugin's form or at nothing (Creation Club masters take slots from 05 up and Creation Club .esl files sit in the FE light slot; byte FF is a form created during play, so it depends on the save): use "
      "Game.GetFormFromFile(<object id>, \"<plugin>.esp\") instead"},
     {"AS-PEX-002", 2, "pex", "Game.GetForm / GetFormEx with a computed FormID (cannot be checked statically)",
      "the argument is not a constant, so its load-order byte cannot be known from the script; if it is built from a hard-coded id it is as unreliable as AS-PEX-001 (use "
-     "Game.GetFormFromFile(<object id>, \"<plugin>.esp\")), if it comes from a form's own GetFormID() it is fine. Game.GetForm cannot take ids above 0x80000000 (light-plugin FE ids included), so a computed "
+     "Game.GetFormFromFile(<object id>, \"<plugin>.esp\")), if it comes from a form's own GetFormID() it is fine. Game.GetForm cannot take ids of 0x80000000 or above (light-plugin FE ids included), so a computed "
      "id that can reach them needs Game.GetFormEx"},
     {"AS-PEX-003", 1, "pex", "Game.GetForm / GetFormEx with a hard-coded FormID whose load-order byte is 00-04 (an official master)",
      "reliable: Skyrim.esm, Update.esm, Dawnguard.esm, HearthFires.esm and Dragonborn.esm always load first in this order, so the byte is fixed; Game.GetFormFromFile(<object id>, "
      "\"<master>.esm\") is clearer about which plugin is meant"},
-    {"AS-PEX-004", 2, "pex", "Game.GetForm with a literal FormID above 0x80000000 always returns None",
-     "Game.GetForm takes a signed int, so a FormID above 0x80000000 cannot be passed to it (light-plugin FE ids and byte FF included; 0x80000000 and below are fine, "
+    {"AS-PEX-004", 2, "pex", "Game.GetForm with a literal FormID of 0x80000000 or above always returns None",
+     "Game.GetForm takes a signed int, so a FormID of 0x80000000 or above cannot be passed to it (light-plugin FE ids and byte FF included; 0x7FFFFFFF and below are fine, "
      "Game.GetFormEx is not affected): use Game.GetFormEx, or better Game.GetFormFromFile(<object id>, \"<plugin>\")"},
 };
 static_assert(sizeof(kRules) / sizeof(kRules[0]) == kRuleCount, "one row per RuleIndex");
@@ -274,7 +274,7 @@ bool CheckScriptCall(const ScriptFormCall& c, AssetProblem* out) {
         out->rule = &AssetRules()[kPexComputed];
         out->detail = call + "(<computed FormID>) in " + where + ": the argument is not a constant, so its load-order byte cannot be checked statically; "
                       "if it is built from a hard-coded id, use Game.GetFormFromFile(<object id>, \"<plugin>.esp\")";
-        if (fn == "getform") out->detail += "; Game.GetForm cannot take ids above 0x80000000 (light-plugin FE ids included), so if the id can reach them use Game.GetFormEx";
+        if (fn == "getform") out->detail += "; Game.GetForm cannot take ids of 0x80000000 or above (light-plugin FE ids included), so if the id can reach them use Game.GetFormEx";
         return true;
     }
     const uint32_t raw = c.rawId, hi = raw >> 24;
@@ -289,7 +289,7 @@ bool CheckScriptCall(const ScriptFormCall& c, AssetProblem* out) {
         out->rule = &AssetRules()[kPexGetFormLimit];
         out->detail = text + ": load-order byte " + Hex(hi, 2).substr(2);
         if (hi == 0xFE) out->detail += ", light slot " + Hex((raw >> 12) & 0xFFF, 3);
-        out->detail += "; Game.GetForm takes a signed int and cannot take a FormID above 0x80000000, so this call always returns None; use Game.GetFormEx";
+        out->detail += "; Game.GetForm takes a signed int and cannot take a FormID of 0x80000000 or above, so this call always returns None; use Game.GetFormEx";
         if (hi == 0xFE)
             out->detail += ", or better Game.GetFormFromFile(" + Hex(raw & 0xFFF, 3) + ", \"<plugin file name>\")";
         else if (hi != 0xFF)  // (FF is a form created during play: no plugin to name)
