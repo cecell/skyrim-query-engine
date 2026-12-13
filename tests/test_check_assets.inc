@@ -444,8 +444,8 @@ void TestScriptFiles() {
     CHECK(Has(got["cast.pex"], "AS-PEX-002 ") && Has(got["cast.pex"], "instruction 1" + computed));
     CHECK(got["autoprop.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in autoprop.OnInit, instruction 0 (the default of a property: the plugin can set another)" + advice);
     CHECK(got["plainvar.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in plainvar.OnInit, instruction 0 (a script variable's initial value)" + advice);
-    CHECK(got["litff.pex"] == "AS-PEX-004 Game.GetForm(0xFF000800) in litff.OnInit, instruction 0: load-order byte FF; Game.GetForm takes a signed int and cannot take a FormID above "
-                              "0x80000000, so this call always returns None; use Game.GetFormEx");
+    CHECK(got["litff.pex"] == "AS-PEX-004 Game.GetForm(0xFF000800) in litff.OnInit, instruction 0: load-order byte FF; Game.GetForm takes a signed int and cannot take a FormID of 0x80000000 or "
+                              "above, so this call always returns None; use Game.GetFormEx");
     CHECK(got["stated.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in stated.OnActivate (state Busy), instruction 0" + advice);
     CHECK(got["getter.pex"] == "AS-PEX-001 Game.GetForm(0x05000800) in getter.Target.get, instruction 0" + advice);
     // The edge of GetForm's signed int, through the real reader (the pex literal is stored signed): 0x7F.., 0x80000000 and
