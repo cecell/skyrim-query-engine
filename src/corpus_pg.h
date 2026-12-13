@@ -162,6 +162,8 @@ struct CorpusPruneResult {
     int64_t unlinkedRecent = 0;   // arch_out rows of the fed files newer than `grace` without a link (the watcher's backlog; with no
                                   // public.arch_out.added_at, every unlinked fed row: unknown, --apply refuses)
     int64_t leftOver = 0;         // removable but past maxContents
+    int64_t unextracted = 0;      // fed files older than `grace` never extracted (out IS NULL): reported, not the backlog
+    int64_t fedArchives = 0;      // archives whose output folder matches feedPaths (0: --apply refuses)
 };
 CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt);
 

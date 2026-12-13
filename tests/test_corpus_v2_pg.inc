@@ -236,6 +236,8 @@ inline void Run(const std::wstring& patterns) {
         const CorpusPgSchemaResult other = CorpusPgSchema(db.conninfo, patterns);
         CHECK(other.exitCode == 1 && other.error.find("belong to another role than its owner") != std::string::npos &&
               other.error.find("alien (skqe_test_nas)") != std::string::npos);
+        const CorpusStatusResult pf = CorpusPgPreflight(db.conninfo);  // R4-S3: preflight says it first
+        CHECK(pf.exitCode == 1 && pf.text.find("STOP  skyrim.alien (table) belongs to skqe_test_nas, not the schema's owner") != std::string::npos);
         CHECK(CorpusPgQuery(db.conninfo, "DROP TABLE skyrim.alien", nullptr, &err));
     }
 
@@ -787,13 +789,34 @@ inline void Run(const std::wstring& patterns) {
                             nullptr, &err));
         CHECK(prune(false, 7 * 86400, 1000, false, true).unlinkedRecent == 0);
         CHECK(CorpusPgQuery(db.conninfo, "UPDATE arch_out SET out = NULL WHERE id = 905", nullptr, &err));
-        CHECK(prune(false, 7 * 86400, 1000, false, true).unlinkedRecent == 1);
+        {
+            // R4-S2: an old row never extracted is not the backlog (nas-corpus leaves such files so for ever): reported, not blocking.
+            const CorpusPruneResult ux = prune(false, 7 * 86400, 1000, false, true);
+            CHECK(ux.unlinkedRecent == 0 && ux.unextracted == 1 && ux.message.find("1 fed files never extracted") != std::string::npos);
+        }
+        // R4-S4: a --feed-paths that names no archive: --apply refuses (the backlog check would count nothing).
+        {
+            CorpusPruneOptions nf;
+            nf.conninfo = db.conninfo;
+            nf.apply = true;
+            nf.feedPaths = "no/such/folder/%";
+            const CorpusPruneResult r = CorpusPgPruneOrphans(nf);
+            CHECK(r.exitCode == 1 && r.error.find("matches no archive") != std::string::npos);
+            nf.apply = false;
+            const CorpusPruneResult dr = CorpusPgPruneOrphans(nf);
+            CHECK(dr.exitCode == 0 && dr.fedArchives == 0 && dr.message.find("0 archives under --feed-paths") != std::string::npos);
+        }
         CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id = 905; UPDATE arch_out SET size = size + 1, out = now() WHERE id = 1", nullptr,
                             &err));
         CHECK(prune(false, 7 * 86400, 1000, false, true).unlinkedRecent == 1 && prune(true, 7 * 86400, 1000, false, true).exitCode == 1);
         CHECK(CorpusPgQuery(db.conninfo, "UPDATE arch_out SET size = size - 1 WHERE id = 1", nullptr, &err));
+        // R4-S1: an unlinked, old, extracted Orph.esm of Orph.esp's size (a re-release renamed): Orph.esp, which has no logged
+        // link, is kept even with --include-unlogged.
+        CHECK(CorpusPgQuery(db.conninfo, "INSERT INTO arch_out (id, fk_arch, rel_path, filename, size, added_at, out) VALUES (906, 1, 'Data', "
+                                         "'Orph.esm', " + std::to_string(orph.b.size()) + ", '2000-01-01 00:00:00+00', now())",
+                            nullptr, &err));
         // Then the rest, unlogged ones included, one at a time (--max 1): inner.dds (no logged link of its own), Loc2.esp, its
-        // string file, Gone.esp, Orph.esp.
+        // string file, Gone.esp; Orph.esp once its look-alike is gone.
         int64_t texts = 0, plugins = 0, contents = 0;
         for (int i = 0; i < 6; ++i) {
             const CorpusPruneResult r = prune(true, 7 * 86400, 1, false, true);
@@ -802,7 +825,16 @@ inline void Run(const std::wstring& patterns) {
             plugins += r.plugins;
             contents += r.contents;
             if (r.contents == 0) break;
-            CHECK(r.contents == 1 && (r.leftOver == 4 - i || i >= 4));
+            CHECK(r.contents == 1 && (r.leftOver == 3 - i || i >= 3));
+        }
+        CHECK(contents == 4 && plugins == 2 && texts == 2 && db.N("SELECT count(*) FROM skyrim.plugin WHERE plugin_id = " + std::to_string(orr.pluginId)) == 1);
+        CHECK(CorpusPgQuery(db.conninfo, "DELETE FROM arch_out WHERE id = 906", nullptr, &err));
+        {
+            const CorpusPruneResult r = prune(true, 7 * 86400, 1, false, true);
+            CHECK(r.exitCode == 0 && r.contents == 1 && r.plugins == 1);
+            texts += r.texts;
+            plugins += r.plugins;
+            contents += r.contents;
         }
         CHECK(contents == 5 && plugins == 3 && texts == 3);  // "Only Orphan Text", "Second Sword", "Gone Text"
         // The shared text and its embedding stay (the held plugin uses it); the orphan-only texts and their embeddings go.
