@@ -163,6 +163,9 @@ inline void Run(const std::wstring& patterns) {
         skqe::WatchOptions small = wo;
         small.bufferBytes = 4096;
         small.slowReaderMs = 300;  // the reader falls behind, as on a busy disk
+        // The real quiet time, not the suite's 400 ms: writing 3000 files can stall for more than 400 ms (antivirus on a CI
+        // runner), which is a real pause in the burst and would rightly give two reports.
+        small.quietMs = 3000;
         Inbox burst;
         skqe::DbWatcher w2;
         SYNC_CHECK(w2.Start(small, [&](const skqe::WatchChange& c) { burst.Push(c); }, &err), "watch: start small");

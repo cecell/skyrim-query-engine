@@ -2408,6 +2408,13 @@ int TestsMain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "dbwatch") {  // the database watcher tests
+        watchtest::Run(patterns);
+        g_passed += synctest::passed;
+        g_failed += synctest::failed;
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "dbqfields") {  // the dbq question tests
         dbqfields::Run();
         printf("%d passed, %d failed\n", g_passed, g_failed);
