@@ -247,8 +247,23 @@ bool FlagInput(const LeafSpec& s, const Value& in, uint64_t raw, Value* out, std
 
 // ---- the dictionary -----------------------------------------------------------------------------------------------
 
+namespace {
+// A value known by its position ("[3]" of REFR XLOC): it has no leaf name. A link names it by subrecord and
+// position ("XLOC[3]"), and the naming rule for a subrecord that is one value is not for it.
+bool Positional(const std::string& path) { return !path.empty() && path.back() == ']'; }
+}  // namespace
+
 std::string Dictionary::FlagKindOf(const std::string& rt, const std::string& fs, const std::string& path, bool* isEnum) const {
     *isEnum = false;
+    if (Positional(path)) {
+        // Only a flag link: an enumeration on a position (XLOC[0], the lock level) is names to show
+        // (ut_value_links), the value stays a number.
+        for (const std::string& key : {rt + "|" + fs + "|" + fs + path, "*|" + fs + "|" + fs + path}) {
+            auto it = linkKinds.find(key);
+            if (it != linkKinds.end() && !it->second.second.empty()) return it->second.second;
+        }
+        return std::string();
+    }
     const std::string leaf = LeafName(path);
     for (const std::string& key : {rt + "|" + fs + "|" + leaf, "*|" + fs + "|" + leaf}) {
         auto it = linkKinds.find(key);
@@ -270,6 +285,7 @@ std::string Dictionary::FlagKindOf(const std::string& rt, const std::string& fs,
 }
 
 bool Dictionary::Coded(const std::string& rt, const std::string& fs, const std::string& path) const {
+    if (Positional(path)) return links.count(rt + "|" + fs + "|" + fs + path) || links.count("*|" + fs + "|" + fs + path);
     const std::string leaf = LeafName(path);
     if (links.count(rt + "|" + fs + "|" + leaf) || links.count("*|" + fs + "|" + leaf)) return true;
     const std::string rf = Lower(rt) + "_" + Lower(fs);

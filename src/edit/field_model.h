@@ -18,7 +18,8 @@ namespace skqe::edit {
 
 // The lookup tables (data/ut_reference.sql): fields bound to a flag list or an enumeration, with their labels.
 // Bound as build-db binds them: ut_field_links first ("RT|FS|leaf", "*|FS|leaf"), then the naming rule
-// {rt}_{fs}_{leaf} (flags or enumeration), and {rt}_{fs} (flags) for a subrecord that is one value.
+// {rt}_{fs}_{leaf} (flags or enumeration), and {rt}_{fs} (flags) for a subrecord that is one value. A value known by
+// its position has only the flag link written "FS[n]" ("XLOC[3]").
 struct Dictionary {
     std::set<std::string> links, flagKinds, enumKinds;
     std::map<std::string, std::pair<std::string, std::string>> linkKinds;      // "RT|FS|leaf" -> {enum kind, flag kind}

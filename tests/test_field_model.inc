@@ -566,8 +566,49 @@ void TestDescribeEdges() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// REFR XLOC is values known by their position: the flags are XLOC[3] alone, the lock level (XLOC[0]) is a number
+// with names to show, and the other integers hold neither.
+void TestXlocBinding() {
+    // `describe --type` takes "[n]" as an occurrence, so each value's lines are cut from the whole subrecord's text.
+    Value listed;
+    std::string all, err;
+    CHECK(Editor::DescribeTypeField(*g_data.catalog, "REFR", "XLOC", true, &listed, &all, &err));
+    auto spec = [&](int n) {
+        const size_t at = all.find("XLOC[" + std::to_string(n) + "]");
+        CHECK(at != std::string::npos);
+        return at == std::string::npos ? std::string() : all.substr(at, all.find("XLOC[" + std::to_string(n + 1) + "]") - at);
+    };
+    CHECK(spec(0).find("int uint8") != std::string::npos);
+    CHECK(spec(0).find("value names (refr_xloc_level)") != std::string::npos);
+    CHECK(spec(0).find("Leveled Lock") == std::string::npos);
+    CHECK(spec(3).find("flags (refr_xloc): Leveled Lock (2)") != std::string::npos);
+    CHECK(spec(5).find("refr_xloc") == std::string::npos);
+    CHECK(spec(6).find("refr_xloc") == std::string::npos);
+
+    const Bytes xloc = Join({Bytes{255, 0, 0, 0}, U32Bytes(0), Bytes{0, 0, 0, 0}, U32Bytes(0), U32Bytes(0)});
+    Fixture f(OneRecord("REFR", Join({Sub("NAME", U32Bytes(0x00000007)), Sub("XLOC", xloc), Sub("DATA", Bytes(24, 0))})));
+    auto set = [&](const char* field, const char* value) {
+        return f.ed->Apply(Op((std::string(R"({"op":"set","form":"Test.esp:000800","field":")") + field + R"(","value":)" + value + "}").c_str()));
+    };
+    for (const char* field : {"XLOC[0]", "XLOC[5]", "XLOC[6]"})
+        for (const char* value : {R"(["Leveled Lock"])", R"({"add":["Leveled Lock"]})", R"("Leveled Lock")"}) {
+            const OpResult r = set(field, value);
+            CHECK(!r.ok && r.code == "bad_value");
+        }
+    CHECK(!set("XLOC[0]", R"("Requires Key")").ok);  // a level's name is shown, not taken
+    for (const char* value : {"25", "50", "255"}) CHECK(set("XLOC[0]", value).ok);
+    CHECK(set("XLOC[5]", "4").ok);
+    CHECK(set("XLOC[6]", "4").ok);
+    CHECK(set("XLOC[3]", R"(["Leveled Lock"])").ok);
+    Bytes out;
+    for (const auto& s : SubsOf(f.Out(), 0x01000800))
+        if (s.first == "XLOC") out = s.second;
+    CHECK(out.size() == 20 && out[0] == 255 && out[8] == 4 && out[12] == 4 && out[16] == 4);
+}
+
 // Value names (ut_value_links and the dictionary's flag lists): describe shows them; set reads none of them.
 void TestValueNames() {
+    TestXlocBinding();
     auto spec = [](const char* type, const char* field) {
         Value out;
         std::string text, err;
@@ -581,6 +622,7 @@ void TestValueNames() {
     CHECK(spec("NAVM", "NVNM.edge_links[n].type").find("Ledge Up (1)") != std::string::npos);
     const std::string xloc = spec("REFR", "XLOC");  // the lock level only: one list of level names in the subrecord
     CHECK(xloc.find("Requires Key (255)") != std::string::npos && xloc.find("Requires Key") == xloc.rfind("Requires Key"));
+    CHECK(xloc.find("Leveled Lock") != std::string::npos && xloc.find("Leveled Lock") == xloc.rfind("Leveled Lock"));
     // set takes and refuses what it did before: any number of the type, no name
     Fixture f(OneRecord("ARTO", Join({Sub("EDID", Str("A")), Sub("DNAM", U32Bytes(0))})));
     OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM","value":"Magic Hit Effect"})"));

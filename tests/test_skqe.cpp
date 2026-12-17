@@ -488,7 +488,14 @@ void TestBuildDbInactiveMasters() {
     const int zRows = count("SELECT count(*) FROM plugins WHERE name = 'Z.esp'");
     const int zLinks = count("SELECT count(*) FROM plugin_masters pm JOIN plugins z ON z.plugin_no = pm.master_no WHERE z.name = 'Z.esp'");
     const int zTargets = count("SELECT count(DISTINCT pm.master_no) FROM plugin_masters pm JOIN plugins z ON z.plugin_no = pm.master_no WHERE z.name = 'Z.esp'");
+    // REFR XLOC: the level (XLOC[0]) is an enumeration, the flags are XLOC[3] alone.
+    const int xlocLevel = count("SELECT count(*) FROM st_columns WHERE path = 'XLOC[0]' AND table_name = 'refr' AND enum_kind = 'refr_xloc_level' AND flag_kind IS NULL");
+    const int xlocFlags = count("SELECT count(*) FROM st_columns WHERE path = 'XLOC[3]' AND table_name = 'refr' AND flag_kind = 'refr_xloc' AND enum_kind IS NULL");
+    const int xlocPlain = count("SELECT count(*) FROM st_columns WHERE path IN ('XLOC[5]', 'XLOC[6]') AND table_name = 'refr' AND flag_kind IS NULL AND enum_kind IS NULL");
     if (db) sqlite3_close(db);
+    CHECK(xlocLevel == 1);
+    CHECK(xlocFlags == 1);
+    CHECK(xlocPlain == 2);
     CHECK(missing == 8);
     CHECK(zRows == 1);
     CHECK(zLinks == 8);
