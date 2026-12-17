@@ -584,6 +584,8 @@ if(SKQE_EDIT)
         src/edit/formid_map.cpp
         src/edit/eslmap.cpp
         src/edit/eslify.cpp
+        src/edit/esmify.cpp
+        src/edit/esmify_verify.cpp
         src/edit/check.cpp
         src/edit/cycles.cpp
         src/edit/counts.cpp

@@ -1,0 +1,341 @@
+// ESMification: the check of the finished file (esmify.h, VerifyEsmified). It does not use the editor's tree: both files are
+// read with skqe::Plugin, and the game's way of reading a master (the start-up pass, the search for an exterior cell, the load
+// of a cell's children, the ONAM rule) is repeated here on its own, so a mistake in the ops or in the analysis is not shared.
+#include "edit/esmify.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <set>
+#include <tuple>
+
+#include "plugin.h"
+#include "record_diff.h"
+
+namespace skqe::edit {
+
+namespace {
+
+uint32_t U32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
+
+std::string LowerOf(std::string s) {
+    for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+struct Group {
+    uint32_t type = 0, label = 0;
+    bool operator==(const Group& o) const { return type == o.type && label == o.label; }
+};
+
+// A file's nodes with the groups around each.
+struct Laid {
+    const Plugin& p;
+    std::vector<std::vector<Group>> around;         // per node: the groups it is in, outermost first
+    std::unordered_map<uint32_t, size_t> nodeOf;    // stored FormID -> node
+    std::vector<uint32_t> order;                    // the records' FormIDs in file order
+
+    explicit Laid(const Plugin& plugin) : p(plugin) {
+        std::vector<Group> open;
+        for (size_t i = 0; i < p.nodes().size(); ++i) {
+            const FileNode& n = p.nodes()[i];
+            open.resize(static_cast<size_t>(n.depth));
+            around.push_back(open);
+            if (n.isGroup) {
+                const uint8_t* h = p.bytes() + n.offset;
+                open.push_back({U32(h + 12), U32(h + 8)});
+            } else if (n.recordIndex > 0 || p.records()[static_cast<size_t>(n.recordIndex)].type != "TES4") {
+                const uint32_t id = p.records()[static_cast<size_t>(n.recordIndex)].formId;
+                nodeOf.emplace(id, i);
+                order.push_back(id);
+            }
+        }
+    }
+    const Record& RecordAt(size_t node) const { return p.records()[static_cast<size_t>(p.nodes()[node].recordIndex)]; }
+    Group GroupAt(size_t node) const {
+        const uint8_t* h = p.bytes() + p.nodes()[node].offset;
+        return {U32(h + 12), U32(h + 8)};
+    }
+};
+
+// What the game reads of a master: at start, and when each cell loads.
+struct Reading {
+    std::set<uint32_t> atStart, atCell, cellsFound;
+};
+
+bool Placed(const std::string& t) { return IsPlacedReferenceType(t); }
+
+Reading ReadAsMaster(const Laid& f, std::vector<std::string>* problems) {
+    Reading out;
+    const auto& nodes = f.p.nodes();
+    // The start-up pass: exterior blocks and temporary children are stepped over.
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].isGroup) continue;
+        const Record& r = f.RecordAt(i);
+        if (!Placed(r.type)) continue;
+        if (std::none_of(f.around[i].begin(), f.around[i].end(), [](const Group& g) { return g.type == 4 || g.type == 5 || g.type == 9; })) out.atStart.insert(r.formId);
+    }
+    // The cells of each world by grid, as the walk over its groups meets them: a block or sub-block with another label is
+    // not entered; a cell marked persistent never matches; one without a grid counts as 0, 0.
+    std::map<std::tuple<uint32_t, int32_t, int32_t>, uint32_t> byGrid;
+    std::vector<size_t> cells;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].isGroup) continue;
+        const Record& r = f.RecordAt(i);
+        if (r.type != "CELL") continue;
+        uint32_t world = 0, block = 0, sub = 0;
+        bool inWorld = false, inBlock = false, inSub = false;
+        for (const Group& g : f.around[i]) {
+            if (g.type == 1) world = g.label, inWorld = true;
+            if (g.type == 4) block = g.label, inBlock = true;
+            if (g.type == 5) sub = g.label, inSub = true;
+        }
+        if (!inWorld) {
+            out.cellsFound.insert(r.formId);  // an interior cell: the game keeps its place from the start-up pass
+            cells.push_back(i);
+            continue;
+        }
+        if (r.flags & 0x400) continue;  // the world's persistent cell: read at start only
+        int32_t x = 0, y = 0;
+        std::vector<Plugin::RawSub> subs;
+        if (!f.p.RawSubrecords(r, &subs)) {
+            problems->push_back(f.p.FormKey(r.formId) + ": the cell does not read");
+            continue;
+        }
+        for (const auto& s : subs)
+            if (s.sig == "XCLC" && s.bytes.size() >= 8) {
+                x = static_cast<int32_t>(U32(s.bytes.data()));
+                y = static_cast<int32_t>(U32(s.bytes.data() + 4));
+                break;
+            }
+        const uint32_t wantBlock = static_cast<uint32_t>(x >> 5) << 16 | (static_cast<uint32_t>(y >> 5) & 0xFFFF);
+        const uint32_t wantSub = static_cast<uint32_t>(x >> 3) << 16 | (static_cast<uint32_t>(y >> 3) & 0xFFFF);
+        if ((inBlock && block != wantBlock) || (inSub && sub != wantSub)) continue;
+        if (byGrid.emplace(std::make_tuple(world, x, y), r.formId).second) {
+            out.cellsFound.insert(r.formId);
+            cells.push_back(i);
+        }
+    }
+    // A cell's load: the record, its child group, an optional persistent group stepped over, then the temporary group up to
+    // the first record that is no reference, LAND or NAVM, and every further temporary group that follows directly.
+    auto next = [&](size_t i) {  // past a group and everything in it
+        const int depth = nodes[i].depth;
+        for (++i; i < nodes.size() && nodes[i].depth > depth; ++i) {
+        }
+        return i;
+    };
+    for (size_t c : cells) {
+        const uint32_t id = f.RecordAt(c).formId;
+        size_t i = c + 1;
+        if (i >= nodes.size() || !nodes[i].isGroup || !(f.GroupAt(i) == Group{6, id})) continue;
+        const size_t end = next(i);
+        ++i;
+        if (i < end && nodes[i].isGroup && f.GroupAt(i).type == 8) i = next(i);
+        bool stopped = false;
+        while (!stopped && i < end && nodes[i].isGroup && f.GroupAt(i).type == 9) {
+            const size_t to = next(i);
+            for (++i; i < to; ++i) {
+                const bool ok = !nodes[i].isGroup && (Placed(f.RecordAt(i).type) || f.RecordAt(i).type == "LAND" || f.RecordAt(i).type == "NAVM");
+                if (!ok) {
+                    stopped = true;
+                    break;
+                }
+                out.atCell.insert(f.RecordAt(i).formId);
+            }
+        }
+    }
+    return out;
+}
+
+using RawSubs = std::vector<Plugin::RawSub>;
+
+bool SameSubs(const RawSubs& a, const RawSubs& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const Plugin::RawSub& x, const Plugin::RawSub& y) { return x.sig == y.sig && x.bytes == y.bytes; });
+}
+
+void Drop(RawSubs* s, const char* sig) {
+    s->erase(std::remove_if(s->begin(), s->end(), [&](const Plugin::RawSub& x) { return x.sig == sig; }), s->end());
+}
+
+}  // namespace
+
+EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& staged, const EsmifyAnalysis& plan, const std::vector<EsmifyHeader>& headers,
+                            const PatternCatalog& catalog) {
+    EsmifyVerify v;
+    std::string why;
+    const auto a = Plugin::Open(input, catalog, &why);
+    if (!a) {
+        v.problems.push_back("the input does not read: " + why);
+        return v;
+    }
+    const auto b = Plugin::Open(staged, catalog, &why);
+    if (!b) {
+        v.problems.push_back("the new file does not read: " + why);
+        return v;
+    }
+    const Laid before(*a), after(*b);
+    const uint32_t own = static_cast<uint32_t>(a->masters().size());
+    const std::set<uint32_t> flagged(plan.persist.begin(), plan.persist.end()), placed(plan.place.begin(), plan.place.end()),
+        worlds(plan.offsetWorlds.begin(), plan.offsetWorlds.end());
+    auto moved = [&](uint32_t id) { return flagged.count(id) || placed.count(id); };
+    auto problem = [&](uint32_t id, const std::string& text) { v.problems.push_back(b->FormKey(id) + ": " + text); };
+
+    // The header record.
+    if (a->masters() != b->masters()) v.problems.push_back("the master list changed");
+    {
+        RawSubs x, y;
+        if (!a->RawSubrecords(a->header(), &x) || !b->RawSubrecords(b->header(), &y)) {
+            v.problems.push_back("the header does not read");
+        } else {
+            for (RawSubs* s : {&x, &y}) {
+                Drop(s, "ONAM");
+                for (auto& r : *s)
+                    if (r.sig == "HEDR" && r.bytes.size() >= 12) std::fill(r.bytes.begin() + 4, r.bytes.begin() + 12, uint8_t{0});  // count and next ID
+            }
+            if (!SameSubs(x, y)) v.problems.push_back("the header changed beyond the flag, the record count, the next object ID and ONAM");
+        }
+        if (b->header().flags != (a->header().flags | 1)) v.problems.push_back("the header's flags are not the old ones with the ESM flag");
+        if (b->info().numRecords != b->nodes().size() - 1) v.problems.push_back("the header's record count is wrong");
+        uint32_t top = 0;
+        for (const Record& r : b->records())
+            if (r.type != "TES4" && r.formId >> 24 >= own) top = std::max(top, r.formId & 0xFFFFFF);
+        if (!b->info().light && (b->info().nextObjectId & 0xFFFFFF) <= top && top != 0xFFFFFF) v.problems.push_back("the header's next object ID is in use");
+    }
+
+    // Every record of the input, unchanged but for what was planned.
+    if (after.nodeOf.size() != after.order.size()) v.problems.push_back("a record is in the new file twice");
+    for (uint32_t id : before.order) {
+        const auto at = after.nodeOf.find(id);
+        if (at == after.nodeOf.end()) {
+            problem(id, "the record is gone");
+            continue;
+        }
+        const size_t na = before.nodeOf.at(id), nb = at->second;
+        const Record &ra = before.RecordAt(na), &rb = after.RecordAt(nb);
+        const uint8_t *ha = a->bytes() + ra.offset, *hb = b->bytes() + rb.offset;
+        // signature; FormID, version control, form version and the rest (the size may change for a WRLD, the flags are judged below)
+        if (std::memcmp(ha, hb, 4) != 0 || std::memcmp(ha + 12, hb + 12, 12) != 0) problem(id, "the record's header changed");
+        if (rb.flags != (flagged.count(id) ? ra.flags | 0x400 : ra.flags)) problem(id, "the record's flags are not the planned ones");
+        if (worlds.count(id)) {
+            RawSubs x, y;
+            if (!a->RawSubrecords(ra, &x) || !b->RawSubrecords(rb, &y)) {
+                problem(id, "the world does not read");
+            } else {
+                Drop(&x, "OFST");
+                if (!SameSubs(x, y)) problem(id, "the world changed beyond its OFST");
+            }
+        } else {
+            std::vector<uint8_t> sa, sb;
+            const uint8_t *pa, *pb;
+            size_t za, zb;
+            if (!a->Body(ra, &sa, &pa, &za) || !b->Body(rb, &sb, &pb, &zb)) {
+                if (U32(ha + 4) != U32(hb + 4) || std::memcmp(ha + 24, hb + 24, U32(ha + 4)) != 0) problem(id, "a record that does not read changed");
+            } else if (za != zb || std::memcmp(pa, pb, za) != 0) {
+                problem(id, "the record's data changed");
+            }
+        }
+        // Its place.
+        const auto &ga = before.around[na], &gb = after.around[nb];
+        if (!moved(id)) {
+            if (ga != gb) problem(id, "the record sits in another place");
+            continue;
+        }
+        const auto world = std::find_if(ga.begin(), ga.end(), [](const Group& g) { return g.type == 1; });
+        bool right = false;
+        if (world == ga.end()) {  // an interior cell: the same groups, the last one the persistent
+            std::vector<Group> want = ga;
+            if (!want.empty()) want.back().type = 8;
+            right = gb == want;
+        } else {  // GRUP World Children > Cell Children > Persistent, of a cell marked persistent
+            right = gb.size() == 4 && gb[1] == *world && gb[2].type == 6 && gb[3] == Group{8, gb[2].label};
+            const auto cell = right ? after.nodeOf.find(gb[2].label) : after.nodeOf.end();
+            right = right && cell != after.nodeOf.end() && after.RecordAt(cell->second).type == "CELL" && (after.RecordAt(cell->second).flags & 0x400);
+        }
+        if (!right) problem(id, "the reference is not among the persistent ones of its cell or world");
+    }
+    // The order of everything that did not move.
+    {
+        std::vector<uint32_t> x, y;
+        for (uint32_t id : before.order)
+            if (!moved(id)) x.push_back(id);
+        for (uint32_t id : after.order)
+            if (!moved(id) && before.nodeOf.count(id)) y.push_back(id);
+        if (x != y) v.problems.push_back("the order of the records changed");
+    }
+    // New records: only persistent cells.
+    for (uint32_t id : after.order) {
+        if (before.nodeOf.count(id)) continue;
+        const size_t node = after.nodeOf.at(id);
+        const Record& r = after.RecordAt(node);
+        const auto& g = after.around[node];
+        if (r.type != "CELL" || !(r.flags & 0x400) || g.size() != 2 || g[1].type != 1) {
+            problem(id, "a " + r.type + " that was not there before");
+            continue;
+        }
+        v.newCells.push_back(b->FormKey(id));
+        if (id >> 24 >= own) continue;
+        // A copy: equal to the last master's that holds it.
+        const std::vector<std::string> masters = b->mastersUtf8();
+        bool found = false;
+        for (size_t k = masters.size(); !found && k-- > (id >> 24);) {
+            const auto h = std::find_if(headers.begin(), headers.end(), [&](const EsmifyHeader& x) { return LowerOf(x.name) == LowerOf(masters[k]); });
+            const auto m = h == headers.end() ? nullptr : Plugin::Open(h->path, catalog, &why);
+            if (!m) continue;
+            uint32_t index = UINT32_MAX;
+            const std::vector<std::string> mm = m->mastersUtf8();
+            for (size_t i = 0; i < mm.size(); ++i)
+                if (LowerOf(mm[i]) == LowerOf(masters[id >> 24])) index = static_cast<uint32_t>(i);
+            if (LowerOf(m->nameUtf8()) == LowerOf(masters[id >> 24])) index = static_cast<uint32_t>(mm.size());
+            const Record* theirs = index == UINT32_MAX ? nullptr : m->Find(index << 24 | (id & 0xFFFFFF));
+            if (!theirs) continue;
+            found = true;
+            recdiff::SigMap x, y;
+            if (!recdiff::Decode(*m, *theirs, &x) || !recdiff::Decode(*b, r, &y) || !recdiff::ChangedFields(x, y).empty()) problem(id, "the copied persistent cell is not the master's");
+        }
+        if (!found) problem(id, "a persistent cell of a master that no master holds");
+    }
+
+    // ONAM, worked out again: every override of a temporary reference, LAND or NAVM, and nothing else but dialogue.
+    {
+        std::set<uint32_t> listed, need, dialogue;
+        RawSubs subs;
+        if (b->RawSubrecords(b->header(), &subs))
+            for (const auto& s : subs)
+                if (s.sig == "ONAM")
+                    for (size_t k = 0; k + 4 <= s.bytes.size(); k += 4) listed.insert(U32(s.bytes.data() + k));
+        for (const Record& r : b->records()) {
+            if (r.type == "TES4" || r.formId >> 24 >= own) continue;
+            if (r.type == "LAND" || r.type == "NAVM" || (Placed(r.type) && !(r.flags & 0x400))) need.insert(r.formId);
+            if (r.type == "DIAL" || r.type == "INFO" || r.type == "SCEN" || r.type == "DLBR") dialogue.insert(r.formId);
+        }
+        for (uint32_t id : need)
+            if (!listed.count(id)) problem(id, "a change to a master's record that ONAM does not list");
+        for (uint32_t id : listed)
+            if (!need.count(id) && !dialogue.count(id)) problem(id, "ONAM lists it and the plugin does not change it");
+    }
+
+    // The game's reading of the file.
+    const Reading read = ReadAsMaster(after, &v.problems);
+    for (const Record& r : b->records()) {
+        ++v.records;
+        if (r.type == "WRLD") {
+            RawSubs s;
+            if (b->RawSubrecords(r, &s) && std::any_of(s.begin(), s.end(), [](const Plugin::RawSub& x) { return x.sig == "OFST"; })) problem(r.formId, "the world still has an OFST");
+        }
+        if (r.type == "CELL") {
+            ++v.cells;
+            if (!(r.flags & 0x400) && !read.cellsFound.count(r.formId)) problem(r.formId, "the game would not find this cell");
+        }
+        const bool refr = Placed(r.type), ground = r.type == "LAND" || r.type == "NAVM";
+        if (!refr && !ground) continue;
+        const bool start = read.atStart.count(r.formId) != 0, cell = read.atCell.count(r.formId) != 0;
+        v.atStart += start;
+        v.atCellLoad += cell;
+        if (refr && (r.flags & 0x400) && !start) problem(r.formId, "a persistent reference that the game would not read at start");
+        if (refr && !(r.flags & 0x400) && start) problem(r.formId, "a temporary reference among the persistent ones: the game would lose it when its cell unloads");
+        if ((ground || !(r.flags & 0x400)) && !cell) problem(r.formId, "a " + r.type + " that the game would not read when its cell loads");
+    }
+    return v;
+}
+
+}  // namespace skqe::edit

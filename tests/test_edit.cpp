@@ -44,6 +44,7 @@
 #include "edit/eslify.h"
 #include "edit/journal.h"
 #include "edit/eslify_files.h"
+#include "edit/esmify.h"
 #include "edit/eslmap.h"
 #include "edit/document.h"
 #include "edit/nav_doormarker.h"
@@ -7822,6 +7823,7 @@ void TestRegenerateLocations() {
 #include "test_rename.inc"
 #include "test_count_width.inc"
 #include "test_check_assets.inc"
+#include "test_esmify.inc"
 
 }  // namespace
 
@@ -7863,6 +7865,12 @@ int TestsMain(int argc, wchar_t** argv) {
     if (GetEnvW(L"SKQE_ONLY_ESLIFY4")) {
         // Run just the eslify run tests (a quick loop while working on them).
         RunEslify4Tests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
+        return g_failed ? 1 : 0;
+    }
+    if (GetEnvW(L"SKQE_ONLY_ESMIFY")) {
+        esmify_tests::RunEsmifyTests();
         RemoveTestTemp();
         printf("%d passed, %d failed, %d skipped\n", g_passed, g_failed, g_skipped);
         return g_failed ? 1 : 0;
@@ -8063,6 +8071,7 @@ int TestsMain(int argc, wchar_t** argv) {
     TestEslifyMapRows();
     TestEslifyReviewPlan();
     TestEslifyReview();
+    esmify_tests::RunEsmifyTests();
     RunEslify4Tests();
     TestEslifyCheckHeaders();
     TestEslifyFiles();

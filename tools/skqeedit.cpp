@@ -27,6 +27,7 @@
 #include "edit/pw.h"
 #include "edit/eslify.h"
 #include "edit/eslify_files.h"
+#include "edit/esmify.h"
 #include "edit/eslmap.h"
 #include "edit/journal.h"
 #include "edit/nav_report.h"
@@ -469,6 +470,7 @@ struct OutputArgs {
     std::wstring out;
     std::wstring data;  // the masters' folder, for placing a new master by the load order rules
     std::wstring loadOrder;  // a plugins.txt: masters that don't depend on one another follow it
+    std::vector<std::wstring> overlays;  // folders read before `data` for the masters' files
     bool overwrite = false;
     bool dryRun = false;
     std::wstring mapDoc;  // apply-map: write the FormID map document here instead of the default place
@@ -701,6 +703,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     }
     r->hedrVersion = s.editor->version();
     if (!o.data.empty()) s.editor->SetDataFolder(o.data);
+    if (!o.overlays.empty()) s.editor->SetOverlayFolders(o.overlays);
     if (!o.loadOrder.empty()) {
         std::vector<std::string> names;
         std::string why;
@@ -2953,6 +2956,22 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       record of its own at that ID (the value was meant for it and lands on Skyrim.esm). Else "reads as Skyrim.esm's
       TYPE EDID" when Skyrim.esm has that ID, or "points at nothing either way". With --load-order only the active
       plugins are checked (--all-plugins: every plugin of Data); with neither, every plugin. A plugin with no master is not checked. --csv: one row per value.
+  skqe-w esmify plan  --data <Data> --plugin X.esp --out-plan <folder> [--overlay <out folder>] [options]
+  skqe-w esmify run   --data <Data> --plugin X.esp --out <folder> [--dry-run] [options]
+  skqe-w esmify check --data <Data> --plugin X.esp [--overlay <out folder>] [options]
+      options: [--load-order <plugins.txt>] [--persist F[,F..]] [--persist-scripted] [--with-masters] [--no-scripts]
+      Gives a plugin the ESM flag, as the last step: first every reference that something finds by FormID (records of any
+      plugin in Data, scripts, configs) is made persistent and put where the game reads it, changes to persistent
+      references follow, stale cell tables (OFST) go, the header's override list (ONAM), record count and next object ID are
+      rebuilt. The name stays X.esp and no FormID changes. Refused, with the reasons: a master without the ESM flag
+      (--with-masters converts the chain in order), cells the game would not find or read in a master, damage. Reported:
+      every record whose winner changes because a master loads earlier (load_order_changes.csv), forms scripts work out at
+      run time, exterior cells named by FormID, references with scripts, large references, deleted navmeshes. The new file
+      is checked with a reader of its own before anything is written. plan makes and checks it and drops it again; run
+      writes it into the out folder as eslify run does (staging, lock, backup\, manifest); check looks at a plugin that is
+      flagged already (run repairs it). Exit 0 done or fine, 2 refused, failed, or (check) something is missing.
+  skqe-w esmify rollback <project folder>   undoes a run, finished or cut short
+  skqe-w esmify finish   <project folder>   marks a run done whose files are all in place
   skqe-w apply-map also reads the catalog's own map text (<plugin>_FormIDMap.txt, with the !PLUGIN header lines
       and OLD|NEW rows): --map X.esp_FormIDMap.txt. Merge, version and rename maps are read, not applied.)");
 }
@@ -3099,6 +3118,7 @@ void FlushDeferredJournal(std::vector<skqe::edit::JournalGroup>* groups, const f
 #include "skqeedit_eslify_run.inc"
 #include "skqeedit_eslify_scan.inc"
 #include "skqeedit_eslify_patch.inc"
+#include "skqeedit_esmify.inc"
 #include "skqeedit_nif.inc"
 #include "skqeedit_strings.inc"
 #include "skqeedit_checkassets.inc"
@@ -3176,6 +3196,7 @@ int SkqeWMain(int argc, wchar_t** argv) {
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"eslify") return CmdEslify(args);
+    if (cmd == L"esmify") return CmdEsmify(args);
     if (cmd == L"check") return CmdCheck(args);
     if (cmd == L"check-assets") return CmdCheckAssets(args);
     if (cmd == L"navmesh-report") return CmdNavReport(args);

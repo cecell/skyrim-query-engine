@@ -376,7 +376,7 @@ struct Cls {
 const std::set<std::string> kMasterOps = {"add-master", "remove-master", "clean-masters", "sort-masters"};
 const std::set<std::string> kRenumberOps = {"apply-map", "compact-light", "renumber", "change-formid"};
 const std::set<std::string> kRecordOps = {"add-record", "copy-as-override", "delete-record", "copy-as-new", "duplicate", "change-formid", "remove-override",
-                                          "move-record", "move-ref", "undelete-refs", "set-flags", "set-form-version", "restore"};
+                                          "move-record", "move-ref", "undelete-refs", "set-flags", "set-form-version", "restore", "persist-refs"};
 
 // More records changed than the setting allows: the entries are made again, record by record.
 struct TooBig {};

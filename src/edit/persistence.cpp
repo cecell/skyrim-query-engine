@@ -989,6 +989,67 @@ PersistenceResult PersistenceReasonsOf(Editor& ed, uint32_t stored, const Persis
     return res;
 }
 
+void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, const std::vector<std::wstring>& files, PersistenceBatch* out) {
+    const Document& self = ed.document();
+    const std::vector<std::string> masters = ed.masters();
+    const uint32_t own = static_cast<uint32_t>(masters.size());
+    self.Index();
+    BaseCache bases(ed);
+    std::vector<uint32_t> wanted;
+    std::vector<std::vector<Raw>> raws;
+    for (uint32_t t : targets) {
+        const auto* f = self.Find(t);
+        if (!f || f->empty()) continue;
+        const Path& path = f->front();
+        const Node& n = *self.At(path);
+        if (n.flags() & kFlagDeleted) continue;
+        std::vector<Raw> r;
+        if (IsPlacedReferenceType(SigText(n.sig()))) {
+            BaseFacts base;
+            SelfReasons(self, masters, n, path, [](uint32_t v) { return v; }, bases, &r, &base);
+            if (base.found < 0) ++out->baseUnknown;
+        }
+        wanted.push_back(t);
+        raws.push_back(std::move(r));
+    }
+    auto scan = [&](const Document& d, const std::vector<std::string>& dm) {
+        d.Index();
+        std::unordered_map<uint32_t, size_t> locals;
+        for (size_t i = 0; i < wanted.size(); ++i) {
+            const uint32_t v = wanted[i], index = std::min(v >> 24, own);
+            const std::string owner = LowerText(index < own ? masters[index] : self.name());
+            const uint32_t local = LocalIn(d, dm, owner, v & 0xFFFFFF);
+            if (local != UINT32_MAX) locals[local] = i;
+        }
+        std::vector<Hit> hits;
+        ScanDocument(ed, d, dm, 0, locals, &hits);
+        for (const Hit& h : hits)
+            raws[h.target].push_back({h.reason, h.field, h.referrerOwner + ":" + HexId(h.referrerId), h.referrerType, h.referrerEdid, h.plugin});
+    };
+    scan(self, masters);
+    for (uint32_t k = 0; k < own; ++k) {
+        Document* d = ed.MasterFile(k);
+        if (!d) out->notRead.push_back(masters[k] + ": a master that was not found or does not read");
+        else scan(*d, MastersOfDocument(*d));
+    }
+    for (const std::wstring& path : files) {
+        std::string why;
+        const auto d = Document::Open(path, &why);
+        if (!d) out->notRead.push_back(Utf8(std::filesystem::path(path).filename().wstring()) + ": " + why);
+        else scan(*d, MastersOfDocument(*d));
+    }
+    for (size_t i = 0; i < wanted.size(); ++i) {
+        if (raws[i].empty()) continue;
+        std::set<std::string> seen;
+        std::vector<PersistenceLink> list;
+        std::stable_sort(raws[i].begin(), raws[i].end(), [](const Raw& a, const Raw& b) { return a.id != b.id ? a.id < b.id : a.referrerKey < b.referrerKey; });
+        for (const Raw& r : raws[i])
+            if (seen.insert(r.id + "|" + r.referrerKey + "|" + r.field).second)
+                list.push_back({r.id, r.field, r.referrerKey, r.referrerType, r.referrerEdid, r.referrerPlugin});
+        out->reasons.emplace(wanted[i], std::move(list));
+    }
+}
+
 Value PersistenceJson(const PersistenceResult& r) {
     Value v = Value::Map();
     v.Set("ok", Value::Bool(r.ok));

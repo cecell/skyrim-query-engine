@@ -1,0 +1,434 @@
+// ESMification (skqe-w esmify): each rule on a fixture that has one case of it, the finished file, the load order, refusals,
+// --with-masters, repair of a plugin flagged without the fixes, rollback, and the verifier against files broken on purpose.
+
+namespace esmify_tests {
+
+using persist::Ref;
+using persist::Top;
+using persist::Vmad;
+
+constexpr uint32_t kRock = 0x00000A01, kUnique = 0x00000A02;
+
+Bytes Tes4(std::initializer_list<const char*> masters, uint32_t flags = 0, const Bytes& extra = {}) {
+    Bytes b = Sub("HEDR", Hedr(1.71f, 1, 0x900));
+    for (const char* m : masters) b = Join({b, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+    return Rec("TES4", flags, 0, Join({b, extra, Sub("INTV", U32Bytes(1))}));
+}
+
+Bytes InteriorCells(const Bytes& cells) { return Top("CELL", Group(0, 2, Group(0, 3, cells))); }
+
+Bytes InteriorCell(uint32_t id, const Bytes& temporary, const Bytes& persistent = {}) {
+    Bytes kids;
+    if (!persistent.empty()) kids = Join({kids, Group(id, 8, persistent)});
+    if (!temporary.empty()) kids = Join({kids, Group(id, 9, temporary)});
+    Bytes cell = Rec("CELL", 0, id, Join({Sub("EDID", Str("Inside")), Sub("DATA", Bytes{1, 0})}));
+    return kids.empty() ? cell : Join({cell, Group(id, 6, kids)});
+}
+
+Bytes Stat(uint32_t id, const char* edid, int16_t size = 10) {
+    Bytes obnd;
+    for (int16_t v : {int16_t(-size), int16_t(-size), int16_t(-size), size, size, size}) U16(&obnd, static_cast<uint16_t>(v));
+    return Rec("STAT", 0, id, Join({Sub("EDID", Str(edid)), Sub("OBND", obnd)}));
+}
+
+// Skyrim.esm: a rock, a unique NPC; Tamriel (its RNAM lists 000913 as a large reference) with its persistent cell 000A00 (persistent 000A10), the grid cell 000910 with the
+// temporary references 000913 and 000914 and a LAND; the interior cell 000920 with the persistent 000921.
+Bytes Skyrim() {
+    Bytes acbs(24, 0);
+    acbs[0] = 0x20;  // Unique
+    Bytes persistentCell = Join({Rec("CELL", 0x400, 0xA00, Join({Sub("DATA", Bytes{2, 0}), Sub("XCLC", Xclc(0, 0))})), Group(0xA00, 6, Group(0xA00, 8, Ref("REFR", 0x400, 0xA10, kRock)))});
+    Bytes grid = GridCell(0x910, 0, 0, Join({Rec("LAND", 0, 0x911, Sub("DATA", U32Bytes(0))), Ref("REFR", 0, 0x913, kRock), Ref("REFR", 0, 0x914, kRock)}));
+    return TrueCount(Join({Tes4({}, 1), Top("STAT", Stat(kRock, "Rock")), Top("NPC_", Rec("NPC_", 0, kUnique, Join({Sub("EDID", Str("Somebody")), Sub("ACBS", acbs)}))),
+                           InteriorCells(InteriorCell(0x920, {}, Ref("REFR", 0x400, 0x921, kRock))), Top("WRLD", World(0xD3C, "Tamriel", Join({persistentCell, grid}), Sub("RNAM", Ids({0, 1, 0x913, 0}))))}));
+}
+
+// Test.esp, one case of each rule (own forms 01xxxxxx):
+//   801 linked by Dep.esp's script (exterior)            E-01     802 nothing
+//   803 persistent in the grid cell's own group          E-04     910 the override of the grid cell
+//   810 an exterior cell the quest's script names        E-31     913 changed, 914 deleted: ONAM
+//   821 a forced alias of the quest (interior)           E-01     822 persistent among the temporary ones  E-05
+//   823 has a script                                     E-33     824 a unique actor                       E-06
+//   825 named by a compiled script                       E-02     826 named by a config                    E-02
+//   827 nothing                                                   921 a temporary change of a persistent one  E-03
+// Tamriel has an OFST (E-07).
+Bytes TestPlugin(uint32_t flags = 0, const char* master = "Skyrim.esm") {
+    const uint32_t rock = kRock;
+    Bytes grid = GridCell(0x910, 0, 0,
+                          Join({Ref("REFR", 0, 0x913, rock, {}, 300, 300), Ref("REFR", 0x20, 0x914, rock), Ref("REFR", 0, 0x01000801, rock), Ref("REFR", 0, 0x01000802, rock)}),
+                          Ref("REFR", 0x400, 0x01000803, rock));
+    Bytes own = GridCell(0x01000810, 40, -3);
+    Bytes world = World(0xD3C, "Tamriel", Join({grid, own}), Sub("OFST", U32Bytes(0x1234)));
+    Bytes inside = InteriorCell(0x01000820, Join({Ref("REFR", 0, 0x01000821, rock), Ref("REFR", 0x400, 0x01000822, rock), Ref("REFR", 0, 0x01000823, rock, Sub("VMAD", Vmad(0))),
+                                                  Ref("ACHR", 0, 0x01000824, kUnique), Ref("REFR", 0, 0x01000825, rock), Ref("REFR", 0, 0x01000826, rock), Ref("REFR", 0, 0x01000827, rock)}));
+    Bytes quest = Rec("QUST", 0, 0x01000830, Join({Sub("EDID", Str("Quest")), Sub("VMAD", Vmad(0x01000810)), Sub("ALFR", U32Bytes(0x01000821))}));
+    return TrueCount(Join({Tes4({master}, flags), Top("STAT", Stat(kRock, "Rock", 20)), InteriorCells(Join({InteriorCell(0x920, Ref("REFR", 0, 0x921, rock, {}, 200, 200)), inside})),
+                           Top("WRLD", world), Top("QUST", quest)}));
+}
+
+struct Fixture {
+    std::filesystem::path temp, data, out;
+    explicit Fixture(const wchar_t* name) : temp(TestTemp() / name), data(temp / L"Data"), out(temp / L"out") {
+        std::error_code ec;
+        std::filesystem::remove_all(temp, ec);
+        std::filesystem::create_directories(data / L"Scripts");
+        WriteBytes(data / L"Skyrim.esm", Skyrim());
+        WriteBytes(data / L"Test.esp", TestPlugin());
+        // Dep.esp (master Test.esp only): a script property names 000801.
+        WriteBytes(data / L"Dep.esp", TrueCount(Join({Tes4({"Test.esp"}), Top("ACTI", Rec("ACTI", 0, 0x01000800, Join({Sub("EDID", Str("Lever")), Sub("VMAD", Vmad(0x00000801))})))})));
+        // Other.esp loads before Test.esp and changes the rock and the reference 000913.
+        WriteBytes(data / L"Other.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("STAT", Stat(kRock, "Rock", 30)),
+                                                        Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x910, 0, 0, Ref("REFR", 0, 0x913, kRock, {}, 500, 500))))})));
+        const std::string pex = pexfx::ScriptWith("Finder", {}, {{"OnInit", {pexfx::Call({"Game", "GetFormFromFile", {{'i', "", 0x825}, {'s', "Test.esp"}}})}}});
+        WriteBytes(data / L"Scripts" / L"finder.pex", Bytes(pex.begin(), pex.end()));
+        WriteText(data / L"Things_SWAP.ini", "[Forms]\n0x826~Test.esp|0x800~Dep.esp\n");
+        WriteText(temp / L"lo.txt", "*Other.esp\n*Test.esp\n*Dep.esp\n");
+    }
+    ~Fixture() {
+        std::error_code ec;
+        std::filesystem::remove_all(temp, ec);
+    }
+    std::string Run(const std::wstring& sub, int* rc, const std::wstring& more = L"", const wchar_t* plugin = L"Test.esp") {
+        std::wstring a = L"esmify " + sub + L" --data \"" + data.wstring() + L"\" --plugin \"" + plugin + L"\" --load-order \"" + (temp / L"lo.txt").wstring() + L"\" " + more;
+        if (sub == L"run") a += L" --out \"" + out.wstring() + L"\"";
+        return E4RunBoth(a, rc);
+    }
+};
+
+bool Has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+
+std::unique_ptr<Document> Opened(const std::filesystem::path& p) {
+    std::string err;
+    return Document::Open(p.wstring(), &err);
+}
+
+// "flags/group types outermost first" of a record: "400:0,1,6,8". "" when it is not there.
+std::string Where(const Document& d, uint32_t id) {
+    const auto* f = d.Find(id);
+    if (!f || f->size() != 1) return "";
+    std::vector<const Node*> chain;
+    const Node* n = d.At(f->front(), &chain);
+    char b[16];
+    snprintf(b, sizeof b, "%X:", n->flags());
+    std::string s = b;
+    for (size_t i = 1; i + 1 < chain.size(); ++i) s += (i > 1 ? "," : "") + std::to_string(chain[i]->groupType());
+    return s;
+}
+
+void TestRun() {
+    Fixture f(L"skqeedit_esmify_run");
+    const auto dataBefore = E4Tree(f.data);
+    int rc = -1;
+    const std::string text = f.Run(L"run", &rc);
+    CHECK(rc == 0);
+    if (rc != 0) printf("%s\n", text.c_str());
+    CHECK(E4Tree(f.data) == dataBefore);
+    const auto d = Opened(f.out / L"Test.esp");
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK((d->tes4()->flags() & 1) == 1);
+    // Exterior ones under the world's persistent cell (a copy of Skyrim.esm's), interior ones in their cell's persistent group.
+    CHECK(Where(*d, 0xA00) == "400:0,1");
+    CHECK(Where(*d, 0x01000801) == "400:0,1,6,8");
+    CHECK(Where(*d, 0x01000803) == "400:0,1,6,8");
+    for (uint32_t id : {0x01000821u, 0x01000822u, 0x01000824u, 0x01000825u, 0x01000826u, 0x921u}) CHECK(Where(*d, id) == "400:0,2,3,6,8");
+    // The rest as it was.
+    CHECK(Where(*d, 0x01000802) == "0:0,1,4,5,6,9");
+    CHECK(Where(*d, 0x913) == "0:0,1,4,5,6,9");
+    CHECK(Where(*d, 0x914) == "20:0,1,4,5,6,9");
+    CHECK(Where(*d, 0x01000823) == "0:0,2,3,6,9");
+    CHECK(Where(*d, 0x01000827) == "0:0,2,3,6,9");
+    // ONAM: the changed and the deleted temporary override, not the one that became persistent. No OFST.
+    const Bytes file = ReadBytes(f.out / L"Test.esp");
+    CHECK(Tes4Sub(file, "ONAM") == Ids({0x913, 0x914}));
+    CHECK(SubBytes(file, 0xD3C, "OFST").empty());
+    CHECK(U32At(Tes4Sub(file, "HEDR"), 4) == d->CountForHedr());
+    // Reported, not changed.
+    const std::string report = [&] {
+        std::string t;
+        for (const auto& e : std::filesystem::directory_iterator(f.out / L"ESLification" / L"projects")) {
+            const Bytes b = ReadBytes(e.path() / L"report.txt");
+            t.assign(b.begin(), b.end());
+        }
+        return t;
+    }();
+    CHECK(Has(report, "E-31") && Has(report, "Test.esp:000810 CELL"));
+    CHECK(Has(report, "E-33") && Has(report, "Test.esp:000823"));
+    CHECK(Has(report, "in Dep.esp"));
+    CHECK(Has(report, "Scripts\\finder.pex (OnInit) names it"));
+    CHECK(Has(report, "Things_SWAP.ini:2 names it"));
+    // Other.esp's plain copies of the rock, 000913, the cell and the world win now; the first two differ.
+    CHECK(Has(report, "loses 4 record(s); 2 hold different data"));
+    CHECK(Has(report, "Other.esp: 2 different, 2 the same"));
+    // The finished file needs nothing more; a second run writes nothing.
+    f.Run(L"check", &rc, L"--overlay \"" + f.out.wstring() + L"\"");
+    CHECK(rc == 0);
+    const auto outBefore = E4Tree(f.out)["test.esp"];
+    const std::string again = f.Run(L"run", &rc);
+    CHECK(rc == 0 && Has(again, "nothing to do, nothing written"));
+    CHECK(E4Tree(f.out)["test.esp"] == outBefore);
+}
+
+void TestPlanAndDryRun() {
+    Fixture f(L"skqeedit_esmify_plan");
+    int rc = -1;
+    const auto plan = f.temp / L"plan";
+    const std::string text = f.Run(L"plan", &rc, L"--out-plan \"" + plan.wstring() + L"\"");
+    CHECK(rc == 0 && Has(text, "can be converted"));
+    CHECK(std::filesystem::exists(plan / L"report.txt") && std::filesystem::exists(plan / L"report.json") && std::filesystem::exists(plan / L"load_order_changes.csv"));
+    CHECK(!std::filesystem::exists(plan / L"staging"));
+    f.Run(L"run", &rc, L"--dry-run");
+    CHECK(rc == 0 && !std::filesystem::exists(f.out / L"Test.esp"));
+    // Never into Data.
+    E4RunBoth(L"esmify run --data \"" + f.data.wstring() + L"\" --plugin Test.esp --out \"" + (f.data / L"sub").wstring() + L"\"", &rc);
+    CHECK(rc == 2 && !std::filesystem::exists(f.data / L"sub"));
+    // --persist and --persist-scripted; a form that is no reference is refused.
+    f.Run(L"run", &rc, L"--persist Test.esp:000827 --persist-scripted");
+    CHECK(rc == 0);
+    if (const auto d = Opened(f.out / L"Test.esp")) {
+        CHECK(Where(*d, 0x01000827) == "400:0,2,3,6,8");
+        CHECK(Where(*d, 0x01000823) == "400:0,2,3,6,8");
+    }
+    const std::string bad = f.Run(L"check", &rc, L"--persist Test.esp:000830");
+    CHECK(rc == 2 && Has(bad, "no placed reference"));
+}
+
+void TestRefusals() {
+    Fixture f(L"skqeedit_esmify_refuse");
+    int rc = -1;
+    auto refused = [&](const Bytes& plugin, const char* what) {
+        WriteBytes(f.data / L"Test.esp", plugin);
+        const std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 2);
+        CHECK(Has(t, what));
+        if (!Has(t, what)) printf("expected %s in:\n%s\n", what, t.c_str());
+        CHECK(!std::filesystem::exists(f.out / L"Test.esp"));
+    };
+    auto worldWith = [&](const Bytes& kids) { return TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0xD3C, "Tamriel", kids))})); };
+    const Bytes ref = Ref("REFR", 0, 0x01000801, kRock);
+    const Bytes cell = Rec("CELL", 0, 0x01000810, Join({Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(40, -3))}));
+    // E-21: the wrong block, the wrong sub-block, a grid twice, an unmarked persistent cell, a marked grid cell, no world record.
+    refused(worldWith(Group(Packed(0, 0, 5), 4, Group(Packed(40, -3, 3), 5, cell))), "another block");
+    refused(worldWith(Group(Packed(40, -3, 5), 4, Group(Packed(0, 0, 3), 5, cell))), "another block");
+    refused(worldWith(Join({GridCell(0x01000810, 1, 1), GridCell(0x01000811, 1, 1)})), "only finds the first");
+    refused(worldWith(Rec("CELL", 0, 0x01000810, Sub("DATA", Bytes{0, 0}))), "not marked persistent");
+    refused(worldWith(Group(Packed(40, -3, 5), 4, Group(Packed(40, -3, 3), 5, Rec("CELL", 0x400, 0x01000810, Join({Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(40, -3))}))))), "marked persistent");
+    refused(TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", Group(0xD3C, 1, GridCell(0x01000810, 1, 1)))})), "no world record");
+    // E-22: what the cell load does not read.
+    auto inside = [&](const Bytes& kids) {
+        return TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(Join({Rec("CELL", 0, 0x01000820, Sub("DATA", Bytes{1, 0})), Group(0x01000820, 6, kids)}))}));
+    };
+    const uint32_t c = 0x01000820;
+    refused(inside(Join({Group(c, 10, ref), Group(c, 9, Ref("REFR", 0, 0x01000802, kRock))})), "Visible When Distant");
+    refused(inside(Join({Group(c, 8, Ref("REFR", 0x400, 0x01000802, kRock)), Group(c, 8, Ref("REFR", 0x400, 0x01000803, kRock)), Group(c, 9, ref)})), "does not reach the temporary");
+    refused(inside(Group(c, 9, Join({Rec("STAT", 0, 0x01000809, Sub("EDID", Str("S"))), ref}))), "stops reading the cell");
+    // Temporary before persistent is read: not refused.
+    WriteBytes(f.data / L"Test.esp", inside(Join({Group(c, 9, ref), Group(c, 8, Ref("REFR", 0x400, 0x01000802, kRock))})));
+    f.Run(L"check", &rc);
+    CHECK(!Has(f.Run(L"check", &rc), "REFUSED"));
+    // E-23: a record twice, a missing master.
+    refused(TrueCount(Join({Tes4({"Skyrim.esm"}), Top("STAT", Join({Stat(0x01000800, "A"), Stat(0x01000800, "B")}))})), "in the plugin twice");
+    refused(TrueCount(Join({Tes4({"Nowhere.esm"}), Top("STAT", Stat(0x01000800, "A"))})), "is not in the data folder");
+}
+
+// Test.esp made a dependent of the plain Base.esp: refused, then both converted, the master first.
+void TestWithMasters() {
+    Fixture f(L"skqeedit_esmify_chain");
+    // Base.esp: an interior cell with the temporary 000801; Test.esp changes it, and its form list names it.
+    WriteBytes(f.data / L"Base.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x01000820, Join({Ref("REFR", 0, 0x01000801, kRock), Ref("REFR", 0, 0x01000802, kRock)})))})));
+    WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "Base.esp"}), InteriorCells(InteriorCell(0x01000820, Ref("REFR", 0, 0x01000801, kRock, {}, 700, 700))),
+                                                     Top("FLST", Rec("FLST", 0, 0x02000800, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000801))})))})));
+    WriteText(f.temp / L"lo.txt", "*Other.esp\n*Base.esp\n*Test.esp\n");
+    int rc = -1;
+    std::string t = f.Run(L"run", &rc);
+    CHECK(rc == 2 && Has(t, "Base.esp is a master of the plugin and has no ESM flag") && !std::filesystem::exists(f.out / L"Test.esp"));
+    t = f.Run(L"run", &rc, L"--with-masters");
+    CHECK(rc == 0);
+    const auto base = Opened(f.out / L"Base.esp"), test = Opened(f.out / L"Test.esp");
+    CHECK(base && test);
+    if (!base || !test) return;
+    CHECK((base->tes4()->flags() & 1) && (test->tes4()->flags() & 1));
+    CHECK(Where(*base, 0x01000801) == "400:0,2,3,6,8");
+    CHECK(Where(*base, 0x01000802) == "0:0,2,3,6,9");
+    CHECK(Where(*test, 0x01000801) == "400:0,2,3,6,8");
+}
+
+// What is only reported: large references, a deleted navmesh, another plugin's stale ONAM, a master's ignored change.
+void TestReports() {
+    Fixture f(L"skqeedit_esmify_reports");
+    const Bytes navm = Rec("NAVM", 0x20, 0x00000950, {});
+    WriteBytes(f.data / L"Test.esp",
+               TrueCount(Join({Tes4({"Skyrim.esm"}), Top("STAT", Stat(0x01000900, "Mountain", 4000)),
+                               Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x910, 0, 0, Join({Ref("REFR", 0, 0x913, kRock, {}, 300, 300), Ref("REFR", 0, 0x01000801, 0x01000900), Ref("REFR", 0, 0x01000802, kRock), navm}))))})));
+    // Late.esp lists Test.esp:000802 in its ONAM and has no record for it. Mod.esm changes 000801 as a temporary reference.
+    WriteBytes(f.data / L"Late.esp", TrueCount(Join({Tes4({"Test.esp"}, 0, Sub("ONAM", Ids({0x802}))), Top("STAT", Stat(0x01000800, "S"))})));
+    WriteBytes(f.data / L"Mod.esm", TrueCount(Join({Tes4({"Skyrim.esm", "Test.esp"}, 1, Sub("ONAM", Ids({0x01000801}))),
+                                                    Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x910, 0, 0, Ref("REFR", 0, 0x01000801, 0x01000900))))})));
+    WriteText(f.temp / L"lo.txt", "*Mod.esm\n*Other.esp\n*Test.esp\n*Dep.esp\n*Late.esp\n");
+    int rc = -1;
+    const std::string t = f.Run(L"check", &rc);
+    CHECK(Has(t, "1 big exterior object(s) of the plugin (Test.esp:000801)"));
+    CHECK(Has(t, "1 large reference(s) of the masters are moved, replaced or deleted here (Skyrim.esm:000913)"));
+    CHECK(Has(t, "Skyrim.esm:000950 NAVM: is a deleted navmesh"));
+    CHECK(Has(t, "Test.esp:000802: Late.esp lists 1 temporary reference(s)"));
+    CHECK(Has(t, "Test.esp:000801: Mod.esm changes 1 persistent reference(s)"));
+    // The game already loads Test.esp early, for Mod.esm: ahead of Other.esp, so nothing is lost.
+    CHECK(Has(t, "Load order: no record changes its winner"));
+}
+
+// A plugin that got the flag and nothing else: check says what is missing, run repairs it.
+void TestRepair() {
+    Fixture f(L"skqeedit_esmify_repair");
+    WriteBytes(f.data / L"Test.esp", TestPlugin(1));
+    int rc = -1;
+    const std::string t = f.Run(L"check", &rc);
+    CHECK(rc == 2 && Has(t, "has the ESM flag without everything it needs") && Has(t, "E-03") && Has(t, "E-04") && Has(t, "E-07") && Has(t, "E-08"));
+    f.Run(L"run", &rc);
+    CHECK(rc == 0);
+    f.Run(L"check", &rc, L"--overlay \"" + f.out.wstring() + L"\"");
+    CHECK(rc == 0);
+    // The ESL flag stays beside the ESM flag.
+    WriteBytes(f.data / L"Light.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 0x200), Top("STAT", Stat(0x01000800, "A"))})));
+    f.Run(L"run", &rc, L"", L"Light.esp");
+    CHECK(rc == 0);
+    if (const auto d = Opened(f.out / L"Light.esp")) CHECK(d->tes4()->flags() == 0x201);
+}
+
+void TestRollback() {
+    Fixture f(L"skqeedit_esmify_rollback");
+    std::filesystem::create_directories(f.out / L"ESLification");
+    const Bytes old = TestPlugin();  // an earlier run's copy in the out folder: what is read, and what comes back
+    WriteBytes(f.out / L"Test.esp", old);
+    int rc = -1;
+    const std::string t = f.Run(L"run", &rc);
+    CHECK(rc == 0);
+    const auto project = E4ProjectOfRun(t);
+    std::filesystem::path where = project;
+    if (where.empty())
+        for (const auto& e : std::filesystem::directory_iterator(f.out / L"ESLification" / L"projects")) where = e.path();
+    const Bytes made = ReadBytes(f.out / L"Test.esp");
+    CHECK(made != old);
+    // Changed since: refused, nothing touched.
+    Bytes other = made;
+    other.back() ^= 1;
+    WriteBytes(f.out / L"Test.esp", other);
+    std::string r = E4RunBoth(L"esmify rollback \"" + where.wstring() + L"\"", &rc);
+    CHECK(rc == 2 && Has(r, "no longer the file the run wrote") && ReadBytes(f.out / L"Test.esp") == other);
+    WriteBytes(f.out / L"Test.esp", made);
+    E4RunBoth(L"esmify rollback \"" + where.wstring() + L"\"", &rc);
+    CHECK(rc == 0 && ReadBytes(f.out / L"Test.esp") == old);
+    r = E4RunBoth(L"esmify rollback \"" + where.wstring() + L"\"", &rc);
+    CHECK(rc == 2 && Has(r, "nothing to do"));
+}
+
+void TestOrder() {
+    std::vector<EsmifyHeader> h(6);
+    auto set = [&](size_t i, const char* name, bool master, std::vector<std::string> masters) {
+        h[i].name = name;
+        h[i].readable = true;
+        h[i].master = master;
+        h[i].masters = std::move(masters);
+    };
+    set(0, "Skyrim.esm", true, {});
+    set(1, "A.esp", false, {"Skyrim.esm"});
+    set(2, "B.esm", true, {"Skyrim.esm"});
+    set(3, "C.esp", false, {"Skyrim.esm"});
+    set(4, "D.esm", true, {"Skyrim.esm", "C.esp"});
+    set(5, "E.esp", false, {"Skyrim.esm"});
+    std::map<std::string, const EsmifyHeader*> names;
+    for (const auto& x : h) names[E4Narrow(E4Widen(x.name))] = &x;
+    std::map<std::string, const EsmifyHeader*> lower;
+    for (auto& [k, v] : names) {
+        std::string l = k;
+        for (char& c : l) c = static_cast<char>(tolower(c));
+        lower[l] = v;
+    }
+    const std::map<std::string, int> rank = {{"a.esp", 0}, {"b.esm", 1}, {"c.esp", 2}, {"d.esm", 3}, {"e.esp", 4}};
+    const std::vector<std::string> order = {"Skyrim.esm", "B.esm", "D.esm", "A.esp", "C.esp", "E.esp"};
+    using List = std::vector<std::string>;
+    // D.esm's plain master C.esp goes before it.
+    CHECK((EsmifyGameOrder(order, rank, lower, {}) == List{"Skyrim.esm", "B.esm", "C.esp", "D.esm", "A.esp", "E.esp"}));
+    // A.esp as a master takes its place in plugins.txt's order among the masters: before B.esm.
+    CHECK((EsmifyGameOrder(order, rank, lower, {"a.esp"}) == List{"Skyrim.esm", "A.esp", "B.esm", "C.esp", "D.esm", "E.esp"}));
+    CHECK((EsmifyGameOrder(order, rank, lower, {"e.esp"}) == List{"Skyrim.esm", "B.esm", "C.esp", "D.esm", "E.esp", "A.esp"}));
+    // Masters of each other: it ends.
+    h[2].masters = {"D.esm"};
+    h[4].masters = {"B.esm"};
+    CHECK(EsmifyGameOrder(order, rank, lower, {}).size() == 6);
+}
+
+// The verifier on a good file, then on the same file broken one way at a time.
+void TestVerifier() {
+    Fixture f(L"skqeedit_esmify_verify");
+    int rc = -1;
+    f.Run(L"run", &rc);
+    CHECK(rc == 0);
+    const std::vector<EsmifyHeader> headers = EsmifyHeaders({}, f.data.wstring());
+    EsmifyAnalysis plan;
+    {
+        const auto d = Opened(f.data / L"Test.esp");
+        Editor ed(d.get(), &g_data);
+        ed.SetDataFolder(f.data.wstring());
+        EsmifyContext ctx;
+        ctx.headers = headers;
+        ctx.literals = {{0x825, "x"}, {0x826, "x"}};
+        AnalyseEsmify(ed, ctx, &plan);
+    }
+    const auto good = f.out / L"Test.esp", bad = f.temp / L"Bad" / L"Test.esp";
+    std::filesystem::create_directories(bad.parent_path());
+    auto problems = [&](const std::filesystem::path& p) {
+        std::string all;
+        for (const auto& x : VerifyEsmified((f.data / L"Test.esp").wstring(), p.wstring(), plan, headers, g_catalog).problems) all += x + "\n";
+        return all;
+    };
+    CHECK(problems(good).empty());
+    if (!problems(good).empty()) printf("%s", problems(good).c_str());
+    auto broken = [&](std::initializer_list<const char*> ops, const char* what) {
+        const auto d = Opened(good);
+        Editor ed(d.get(), &g_data);
+        ed.SetDataFolder(f.data.wstring());
+        for (const char* o : ops) {
+            const OpResult r = ed.Apply(Op(o));
+            CHECK(r.ok);
+            if (!r.ok) printf("%s: %s\n", o, r.message.c_str());
+        }
+        Bytes b;
+        CHECK(d->Serialize(&b));
+        WriteBytes(bad, b);
+        const std::string p = problems(bad);
+        CHECK(Has(p, what));
+        if (!Has(p, what)) printf("expected %s, got:\n%s", what, p.c_str());
+    };
+    broken({R"({"op":"set-header","esm":false})"}, "flags are not the old ones");
+    broken({R"({"op":"set-flags","form":"Test.esp:000821","clear":"0x400","confirm":["persistence_needed"]})"}, "flags are not the planned ones");
+    broken({R"({"op":"remove-override","form":"Skyrim.esm:000913"})"}, "the record is gone");
+    broken({R"({"op":"set","form":"Skyrim.esm:000913","field":"DATA.pos_x","value":1})"}, "data changed");
+    broken({R"({"op":"persist-refs","forms":["Test.esp:000827"]})"}, "flags are not the planned ones");
+    broken({R"({"op":"move-ref","form":"Test.esp:000827","cell":"Skyrim.esm:000920"})"}, "sits in another place");
+    broken({R"({"op":"add-sub","form":"Skyrim.esm:000D3C","sig":"OFST","raw":"00000000","after":"EDID"})"}, "still has an OFST");
+    broken({R"({"op":"add-record","type":"GLOB","edid":"New"})"}, "was not there before");
+    // ONAM without an entry, with one too many: the bytes themselves.
+    const Bytes file = ReadBytes(good);
+    const Bytes onam = Sub("ONAM", Ids({0x913, 0x914}));
+    const auto at = std::search(file.begin(), file.end(), onam.begin(), onam.end());
+    CHECK(at != file.end());
+    if (at != file.end()) {
+        Bytes b = file;
+        b[static_cast<size_t>(at - file.begin()) + 6] = 0x77;  // 000913 -> 000977
+        WriteBytes(bad, b);
+        CHECK(Has(problems(bad), "ONAM does not list") && Has(problems(bad), "the plugin does not change it"));
+    }
+}
+
+void RunEsmifyTests() {
+    TestOrder();
+    TestRun();
+    TestPlanAndDryRun();
+    TestRefusals();
+    TestWithMasters();
+    TestReports();
+    TestRepair();
+    TestRollback();
+    TestVerifier();
+}
+
+}  // namespace esmify_tests

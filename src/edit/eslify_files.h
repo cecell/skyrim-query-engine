@@ -135,6 +135,9 @@ bool LoadConfigFormats(const std::wstring& exeDir, ConfigFormats* out, std::stri
 // The first format whose file patterns match the Data-relative path, or null.
 const ConfigFormat* FormatFor(const ConfigFormats& f, const std::string& rel);
 
+// Every file in the folders the formats name, once, by lower-case path (FormatFor says which format, if any, reads it).
+std::map<std::string, ListedFile> ConfigCandidates(const DataFiles& files, const ConfigFormats& formats);
+
 // Adds to `dfo` what the pass needs from the archives for `plugin`: seq, FaceGeom, FaceTint, the voice folder, and the folders of every
 // config format. A pattern that searches the whole Data tree adds a glob and a line to *warnings (when given).
 void AddArchivePrefixes(const std::string& plugin, const ConfigFormats& formats, DataFilesOptions* dfo, std::vector<std::string>* warnings);
@@ -150,6 +153,7 @@ struct ConfigRemap {
     std::string bytes;     // the renumbered file (equal to the input when nothing changed)
     size_t pairs = 0;      // pairs of the plugin found
     size_t mapped = 0, kept = 0, warned = 0, gaps = 0;
+    std::vector<std::pair<size_t, uint32_t>> ids;  // every pair of the plugin: its line (1-based) and the ID it names
     bool changed = false;
 };
 

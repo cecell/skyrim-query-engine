@@ -616,7 +616,7 @@ const std::vector<std::string>& EditOpNames() {
         "vmad-add-property", "vmad-add-script", "vmad-array-add", "vmad-array-move", "vmad-array-remove",
         "vmad-array-set", "vmad-move-property", "vmad-move-script", "vmad-remove-alias",
         "vmad-remove-fragment", "vmad-remove-property", "vmad-remove-script", "vmad-set-fragment-file", "vmad-set-object-format",
-        "vmad-set-property", "vmad-set-script", "restore",
+        "vmad-set-property", "vmad-set-script", "restore", "persist-refs",
     };
     return names;
 }
@@ -915,7 +915,7 @@ struct Editor::Impl {
     // override that belongs, plus the entries already listed that are only accepted (deleted overrides, dialogue:
     // what to do with those is not decided, so they are neither added nor dropped). Only where the game reads
     // ONAM: a plugin that keeps one or loads as a master.
-    bool OpRebuildOnam(const Value&) {
+    bool OpRebuildOnam(const Value& op) {
         if (!HasOnam() && !InMastersGroup()) {
             return Fail("bad_op", doc.name() + " has no ONAM and is not a master (no ESM flag, not .esm or .esl): the game reads ONAM only from master files, so there is nothing to rebuild");
         }
@@ -931,6 +931,15 @@ struct Editor::Impl {
         }
         for (uint32_t v : had)
             if (std::binary_search(accepted.begin(), accepted.end(), v)) want.push_back(v);
+        if (BoolOr(op, "deleted", false)) {
+            // Deleted temporary overrides too, as Bethesda's masters list them: without the entry the game reads the
+            // owner's copy and the deletion does nothing.
+            for (uint32_t v : accepted) {
+                const auto* f = doc.Find(v);
+                const std::string t = f && !f->empty() ? TypeOf(*doc.At(f->front())) : std::string();
+                if (t == "LAND" || t == "NAVM" || IsPlacedType(t)) want.push_back(v);
+            }
+        }
         std::sort(want.begin(), want.end());
         want.erase(std::unique(want.begin(), want.end()), want.end());
         if (had == want) {
@@ -5083,8 +5092,18 @@ struct Editor::Impl {
         return DataDocument(e.masters_[h]);
     }
 
+    // The plugin's copy in an overlay folder (SetOverlayFolders): the first that has it, or "".
+    std::wstring InOverlay(const std::string& name) const {
+        for (const std::wstring& dir : e.overlayDirs_) {
+            const std::filesystem::path p = std::filesystem::path(dir) / skqe::platform::FromUtf8(name);
+            if (skqe::platform::Exists(p)) return p.wstring();
+        }
+        return {};
+    }
+
     // A plugin's path in the data folder ("" when there is no data folder).
     std::wstring DataPath(const std::string& name) const {
+        if (std::wstring over = InOverlay(name); !over.empty()) return over;
         if (e.dataDir_.empty()) return {};
         std::wstring path = e.dataDir_;
         if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
@@ -6443,6 +6462,7 @@ struct Editor::Impl {
         return ft;
     }
     std::wstring InDataFolder(const std::string& name) const {
+        if (std::wstring over = InOverlay(name); !over.empty()) return over;
         if (e.dataDir_.empty()) return {};
         std::wstring path = e.dataDir_;
         if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
@@ -9193,6 +9213,51 @@ struct Editor::Impl {
         return true;
     }
 
+    // persist-refs: each form of the list gets the Persistent flag and the place that goes with it: the persistent group
+    // of its interior cell, or of its world's persistent cell. Unlike set-flags it also moves a reference that has the
+    // flag and sits in the wrong group. One that is right already is left alone.
+    bool OpPersistRefs(const Value& op) {
+        const Value* forms = op.Find("forms");
+        if (!forms || forms->kind() != Value::Kind::List || forms->Items().empty()) return Fail("bad_op", "persist-refs needs forms: a list of references (Owner.esm:XXXXXX)");
+        size_t done = 0;
+        for (const Value& f : forms->Items()) {
+            if (!f.IsString()) return Fail("bad_op", "persist-refs: forms must be texts (Owner.esm:XXXXXX)");
+            const std::string& formText = f.AsString();
+            Path path, cp;
+            uint32_t stored, world = 0;
+            if (!FindUnique(formText, Value::Map(), &path, &stored)) return false;
+            const std::string rt = TypeOf(*doc.At(path));
+            if (!IsPlacedType(rt)) return Fail("bad_op", formText + " is a " + rt + ", not a placed reference");
+            const CellKind kind = CellOfChild(path, &cp) ? KindOfCell(cp, &world) : CellKind::Unknown;
+            if (kind == CellKind::Unknown) return Fail("bad_op", formText + " is not in a cell's children: nowhere to put a persistent reference");
+            std::vector<const Node*> chain;
+            doc.At(path, &chain);
+            const uint32_t before = doc.At(path)->flags(), after = before | 0x400;
+            const bool placed = chain[chain.size() - 2]->groupType() == 8 && kind != CellKind::Grid;
+            if (placed && before == after) continue;
+            if (kind == CellKind::Grid || kind == CellKind::Persistent) {
+                std::string target;
+                if (!PersistentCellFor(FormKey(world), &target)) return false;
+                if (!PlaceRefUnder(formText, target, 8, after, nullptr)) return false;
+            } else {
+                auto c = std::make_shared<Node>(*doc.At(path));
+                c->span = nullptr;
+                c->spanSize = 0;
+                SetU32(c.get(), 8, after);
+                if (!MovePlaced(path, c, true, false, formText)) return false;
+            }
+            if (before != after && !SyncOnam(rt, before, stored, false)) return false;
+            char a[16], b[16];
+            snprintf(a, sizeof(a), "%08X", before);
+            snprintf(b, sizeof(b), "%08X", after);
+            Changed(formText, "persist-refs", before == after ? "place" : "flags", a, b);
+            ++done;
+        }
+        if (!done) Changed(doc.name(), "unchanged", "flags");
+        res.counts["persisted"] = done;
+        return true;
+    }
+
     // set-flags Persistent on a reference in a world: a persistent one lives in the world's persistent cell (the
     // one here, the masters' copied, or a new one), a temporary one in the grid cell its position lies in (here, or
     // the masters' copied; none anywhere: refused). The cell it leaves stays. force: when no place can be had,
@@ -10995,6 +11060,7 @@ struct Editor::Impl {
         if (name == "rebuild-onam") return OpRebuildOnam(op);
         if (name == "sort-masters") return OpSortMasters(op);
         if (name == "set-flags") return OpSetFlags(op);
+        if (name == "persist-refs") return OpPersistRefs(op);
         if (name == "move-ref") return OpMoveRef(op);
         if (name == "set-form-version") return OpSetFormVersion(op);
         if (name == "set-header") return OpSetHeader(op);
@@ -13227,7 +13293,13 @@ const char* OpHelp() {
       description is refused. Any other key is refused: INTV, INCC, the record
       count and ONAM follow the records; the localized flag is not changed here:
       localize and delocalize change it with the text.
-  {"op":"rebuild-onam"}
+  {"op":"persist-refs","forms":["Owner.esm:XXXXXX",..]}
+      Each placed reference gets the Persistent flag and its place: the
+      persistent group of its interior cell, or of its world's persistent cell
+      (copied from a master, or made, when this plugin has none). One that has
+      the flag but sits in the wrong group is moved (set-flags leaves it).
+  {"op":"rebuild-onam"[,"deleted":true]}
+      deleted: deleted temporary overrides are added too.
       ONAM made again from the records: every override of a temporary placed
       reference (REFR, ACHR and the other placed types), LAND and NAVM, unless
       deleted; deleted ones and dialogue overrides (DIAL, INFO, SCEN, DLBR)

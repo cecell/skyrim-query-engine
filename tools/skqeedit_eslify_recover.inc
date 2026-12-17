@@ -24,7 +24,9 @@ int RecoverProject(bool rollback, const fs::path& project) {
         return 2;
     }
     const std::string state = StrOf(mv, "state");
-    if (state != "committing") {
+    // A finished esmify run can be undone as well: it writes plugins only, and each must still be the file the run wrote.
+    const bool undo = rollback && state == "done" && StrOf(mv, "command") == "esmify";
+    if (state != "committing" && !undo) {
         fprintf(stderr, "%s: %ls is in state \"%s\", not \"committing\": nothing to do\n", who, PW(manifest), PW(state));
         return 2;
     }
@@ -88,6 +90,29 @@ int RecoverProject(bool rollback, const fs::path& project) {
         e.replacedSha = StrOf(*ps, "replaced_sha256");
         e.unchanged = BoolOfPlan(*ps, "unchanged");
         entries.push_back(std::move(e));
+    }
+    if (undo) {
+        // Nothing is touched unless everything can be put back.
+        size_t bad = 0;
+        for (const auto& e : entries) {
+            std::string now, old;
+            if (e.unchanged) continue;
+            const char* why = !Exists(e.dest) || !FileSha256(e.dest.wstring(), &now) ? "is no longer in the out folder"
+                              : Lower(now) != Lower(e.sha)                           ? "is no longer the file the run wrote"
+                              : !e.replacedSha.empty() && (!Exists(e.backup) || !FileSha256(e.backup.wstring(), &old) || Lower(old) != Lower(e.replacedSha))
+                                  ? "has no good backup"
+                                  : nullptr;
+            if (why) ++bad, fprintf(stderr, "%s: %s %s\n", who, e.rel.c_str(), why);
+        }
+        if (bad) {
+            fprintf(stderr, "%s: nothing was changed\n", who);
+            return 2;
+        }
+        mv.Set("state", S("committing"));  // cut short from here on, the next rollback goes on
+        if (!WriteTextFile(manifest, PrettyJson(mv))) {
+            fprintf(stderr, "%s: cannot write %ls\n", who, PW(manifest));
+            return 2;
+        }
     }
     std::vector<std::string> problems;
     for (const auto& e : entries) {

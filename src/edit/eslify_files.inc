@@ -1060,6 +1060,26 @@ const ConfigFormat* FormatFor(const ConfigFormats& f, const std::string& rel) {
     return nullptr;
 }
 
+namespace eslfiles {
+void PatternFolder(const std::string& pattern, std::string* folder, bool* recursive);  // below
+}
+
+std::map<std::string, ListedFile> ConfigCandidates(const DataFiles& files, const ConfigFormats& formats) {
+    std::map<std::string, ListedFile> all;
+    for (const auto& fm : formats.formats)
+        for (const auto& pat : fm.files) {
+            std::string folder;
+            bool recursive = false;
+            eslfiles::PatternFolder(pat, &folder, &recursive);
+            for (auto& lf : files.List(folder, recursive)) {
+                const std::string low = eslfiles::ToLower(lf.path);
+                if (eslfiles::StartsWith(low, "eslification\\")) continue;  // the catalog is not a config
+                all.emplace(low, lf);
+            }
+        }
+    return all;
+}
+
 // ---- Renumbering one config file --------------------------------------------------------------------------------------
 
 namespace eslfiles {
@@ -1223,6 +1243,7 @@ hinted:
             continue;
         }
         const uint32_t id = static_cast<uint32_t>(p.value);
+        res.ids.emplace_back(lineOf(p.idS), id);
         auto it = rows.find(id);
         if (it != rows.end() && it->second->placed && it->second->newId != id) {
             const std::string neu = StyledId(tok, p, it->second->newId & 0xFFFFFF, hintLower);
@@ -2045,18 +2066,6 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     const std::string geomDir = "meshes\\actors\\character\\facegendata\\facegeom\\" + plugin + "\\";
     const std::string tintDir = "textures\\actors\\character\\facegendata\\facetint\\" + plugin + "\\";
     const std::string voiceDir = "sound\\voice\\" + plugin + "\\";
-    struct Cand {
-        const ConfigFormat* f;
-        std::string folder;
-        bool recursive;
-    };
-    std::vector<Cand> cands;
-    for (const auto& fm : formats.formats)
-        for (const auto& pat : fm.files) {
-            Cand c{&fm, std::string(), false};
-            PatternFolder(pat, &c.folder, &c.recursive);
-            cands.push_back(c);
-        }
     DataFiles ownFiles;
     if (!ctx.sharedFiles) {
         DataFilesOptions dfo;
@@ -2109,13 +2118,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     // -- configs
     {
         // every file any format's folder lists, once: the formats decide which of them are read
-        std::map<std::string, ListedFile> all;
-        for (const auto& c : cands)
-            for (auto& lf : files.List(c.folder, c.recursive)) {
-                const std::string low = ToLower(lf.path);
-                if (StartsWith(low, "eslification\\")) continue;  // the catalog is not a config
-                all.emplace(low, lf);
-            }
+        const std::map<std::string, ListedFile> all = ConfigCandidates(files, formats);
         // What an earlier run recorded, one line per file it wrote: "<file>\t<ids>\t<input SHA>\t<output SHA>". <ids> hashes the
         // old -> new pairs of the map only (no own index, no types), so the same renumbering under another MASTERBYTE is the same
         // map. An out copy is found by its file and output SHA, whatever map made it.

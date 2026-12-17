@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "edit/ops.h"
@@ -89,6 +90,22 @@ std::string PersistenceReport(const PersistenceResult& r);
 
 // An op result's question (OpResult::persistence): kind, question, the four answers and the references' reasons.
 std::string PersistencePayload(const std::string& kind, const std::string& question, const std::vector<PersistenceResult>& refs);
+
+// Every reason of many references at once (skqe-w esmify). `targets`: placed references the editor's plugin holds, as it
+// stores them; a record of another type (an exterior cell) gets only the links that name it. Searched: the plugin, its masters, and the plugin files in `files` (its dependents). Every copy of a
+// referrer counts, not only the load order's winner: which copy wins depends on a load order that can change, and a
+// flag too many costs a little memory while one too few breaks the link.
+struct PersistenceLink {
+    std::string id;  // P-001 ...
+    std::string field;
+    std::string referrer, referrerType, referrerEdid, referrerPlugin;  // empty for the reference's own reasons
+};
+struct PersistenceBatch {
+    std::unordered_map<uint32_t, std::vector<PersistenceLink>> reasons;  // only targets that have one
+    std::vector<std::string> notRead;  // "<plugin>: why": a file whose links are unknown
+    uint64_t baseUnknown = 0;          // targets whose base object is in a master that was not read
+};
+void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, const std::vector<std::wstring>& files, PersistenceBatch* out);
 
 // The link a FormID in a referrer's field makes: a reason id (P-030 ...), or "" when the link does not need
 // persistence (a location list, a worldspace's large references, a navmesh's ONAM). rt: the referrer's type; sig

@@ -275,6 +275,12 @@ public:
         dataDir_ = dir;
         navCache_.reset();
     }
+    // Folders read before the data folder for the masters' files (an out folder with earlier results, a staging folder): the
+    // first that holds the plugin wins. Set before the first op.
+    void SetOverlayFolders(const std::vector<std::wstring>& dirs) {
+        overlayDirs_ = dirs;
+        navCache_.reset();
+    }
     // A load order (plugin names, first loads first; the five base masters count as first even if absent). New
     // masters that don't depend on one another are then placed in this order. Empty: in the order added.
     void SetLoadOrder(const std::vector<std::string>& names);
@@ -452,6 +458,7 @@ private:
     float version_ = 0;
     bool localized_ = false;
     std::wstring dataDir_;
+    std::vector<std::wstring> overlayDirs_;
     // The portal index of the navmesh geometry ops (ops_navgeom.inc): masters opened once, navmeshes read once.
     struct NavCache;
     std::shared_ptr<NavCache> navCache_;
