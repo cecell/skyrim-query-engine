@@ -73,7 +73,7 @@ skqe-w ops                                                       every op with a
 | `set-header` | any of `author`, `description`, `version`, `esm`, `esl`, `nextObjectId` | the TES4 header |
 | `set-form-version` | `form`, `version` | a record's form version |
 | `refresh-header` / `rebuild-onam` | (`deleted`) | record count, next object ID, ONAM; `deleted: true`: deleted temporary overrides are listed too |
-| `persist-refs` | `forms` | a list of placed references: each gets the Persistent flag and its place (the persistent group of its interior cell, or of its world's persistent cell), also one that has the flag and sits in the wrong group |
+| `persist-refs` | `forms` | a list of placed references: each gets the Persistent flag and its place (the persistent group of its interior cell, or of its world's persistent cell), also one that has the flag and sits in the wrong group; a light plugin's next object ID is moved to a free one when a new persistent cell needs it |
 | `regenerate` | `what` (`world-bounds`, `cell-fields`, `info-chain`, `location-lists`, or `all`; a list or a comma string), `keep_rnam_ofst` (the old `drop_rnam_ofst: true` is accepted and does nothing; `false` is refused) | data the Creation Kit rewrites on every save: a world's NAM0 / NAM9 from its cells (masters' included), exterior and persistent cells' DATA 0x02 (overrides too) and, for the plugin's own new cells only, XCLW / LTMP / persistent XCLC, new-world defaults, every held world's RNAM and OFST dropped (the Creation Kit writes neither, whatever its settings; `keep_rnam_ofst` keeps them), and each topic's INFO order, PNAM chain and TIFC (a PNAM naming an INFO that is not in the chain yet, a later one, another topic's, a missing form or the INFO itself, puts the INFO first, like a PNAM of 0). A child world's bounds cover its own cells only. Masters needed for worlds and topics they own (`--data`; `needs_data` / `master_missing`). `skqe-w regenerate X.esp --what world-bounds,info-chain --data D --out Y.esp`. `location-lists` (also the op `regenerate-locations`): the lists as the Creation Kit writes them, LCID / ACID (Initially Disabled references without XESP, one entry per list entry), LCEP / ACEP (one {ref, parent, flags} entry per list entry of a reference with XESP, unused bytes zero), only the last XLRT of a reference counts and the earlier ones are removed from it, and a master's cell given a new location lists the cell's unoverridden master temporary references (and, for an exterior cell, the world's persistent references that lie in it) in LCSR. Refusals leave the plugin unchanged: `unnamed_form`, `split_info_group` (info-chain), `opaque_record`. `skqe-w regenerate-locations X.esp --data D --out Y.esp` works as a command too |
 | `localize` / `delocalize` / `convert-text-utf8` | `localize`: `ids` (a `skqe dump-strings` .strings.json) | text into / out of string tables (with `ids`, each text takes its number from the file, shared by equal texts); text to UTF-8 |
 | `undelete-refs` / `clean-itm` / `clean` | | undelete and disable deleted references; drop identical-to-master records |
@@ -1580,7 +1580,7 @@ skqe-w esmify run   --data <Data> --plugin X.esp --out <folder> [--dry-run] [opt
 skqe-w esmify check --data <Data> --plugin X.esp [--overlay <out folder>] [options]
 skqe-w esmify rollback <project folder>
 skqe-w esmify finish   <project folder>
-options: [--load-order <plugins.txt>] [--persist F[,F..]] [--persist-scripted] [--with-masters] [--no-scripts]
+options: [--load-order <plugins.txt>] [--persist F[,F..]] [--persist-scripted] [--with-masters] [--no-scripts] [--allow-unreadable]
 ```
 
 Turns `X.esp` into a master-flagged `X.esp`. The flag is the last change, made after everything it would break is fixed, refused or
@@ -1597,7 +1597,7 @@ load before all other plugins.
 
 | rule | what | how |
 |---|---|---|
-| E-01 | a temporary reference with a persistence reason (section "Persistence"), in the plugin, its masters or any plugin in Data that has it as a master, active or not; every copy of a referrer counts | made persistent and moved to the persistent references of its interior cell or its world |
+| E-01 | a temporary reference with a persistence reason (section "Persistence"), in the plugin, its masters or any plugin in Data that can name it, active or not (a master's reference that the plugin changes: every plugin with that master); every copy of a referrer counts | made persistent and moved to the persistent references of its interior cell or its world |
 | E-02 | a temporary reference that a compiled script (GetFormFromFile and the like, loose or in a loaded archive) or a config file (the formats of `eslify`) names by a literal FormID (not Base Object Swapper's `_SWAP.ini`, which compares FormIDs as references load) | the same |
 | E-03 | a temporary change, or a deletion, of a reference that is persistent in a master | the same; the game would ignore it |
 | E-04, E-05 | a persistent reference stored in a grid cell, or among temporary ones | moved to where the game reads a master's at start |
@@ -1608,15 +1608,17 @@ load before all other plugins.
 
 **Refused** (exit 2, nothing written): a master of the plugin without the ESM flag (`plain_master`; `--with-masters` converts the whole chain
 in order, all or nothing), a missing or unreadable master, an exterior cell the game would not find in a master (wrong block or sub-block, a
-second cell on the same grid, an own cell where one of its masters has one, a persistent cell that is not marked; `cell_unreachable`), cell children it would not read (`cell_group`),
-a record twice, a bad master index, the Legendary Edition format.
+second cell on the same grid, a cell where one of its masters has another, a persistent cell that is not marked; `cell_unreachable`), a second
+persistent cell for a world (`persistent_cell`: the game keeps the first it reads and drops any other with its references), cell children it would not read (`cell_group`),
+a record twice, a bad master index, the Legendary Edition format. Also a plugin in Data that cannot be read, or has damaged records
+(`unreadable_plugin`): it may name a reference that would be lost. `--allow-unreadable` goes on and lists it.
 
 **Reported**, for you to judge:
 
 - **Load order** (E-30): every record the plugin wins today and loses as a master, with the plugin that wins then and whether the two copies
   hold different data. Those rows need a patch that loads last. All rows: `load_order_changes.csv`.
 - Exterior cells that scripts, packages or conditions name (E-31): none until the cell loads; the persistent flag does not help.
-- Scripts that work out a FormID at run time, files that do not read, config lines that name the plugin and are not understood (E-32). If one
+- Scripts that work out a FormID at run time, scripts and configs that do not read, config lines that name the plugin and are not understood (E-32). If one
   of them means a temporary reference, name it with `--persist`.
 - Temporary references with scripts of their own (E-33): those scripts start with the game today, in a master when the cell first loads.
   `--persist <forms>` or `--persist-scripted` keeps them as they are.
@@ -1633,8 +1635,8 @@ may hold the results of both, an earlier result is read before Data; lock, backu
 
 `check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and has what a master needs, 2 when not. What only other plugins,
 scripts or configs ask for is listed and is no fault of the plugin (exit 0); unique actors (E-06) are a recommendation. The reader goes over the whole file too. `run` on
-such a plugin repairs it. `rollback` undoes a run, finished or cut short, if the files are still the ones the run wrote and no plugin converted
-later needs them.
+such a plugin repairs it. `rollback` undoes a run, finished or cut short, if the files are still the ones the run wrote, no plugin converted
+later needs them, no other run in the folder stands half way, and nothing holds them open; else nothing is touched.
 
 With the ESL flag too, both flags stay: the plugin is light and loads with the masters. `eslify` and `esmify` work in either order.
 
