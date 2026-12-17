@@ -513,7 +513,7 @@ void TestReviewed3() {
         auto refused = [&](const Bytes& plugin, const char* what) {
             WriteBytes(f.data / L"Test.esp", plugin);
             const std::string t = f.Run(L"run", &rc);
-            CHECK(rc == 2 && Has(t, what) && !std::filesystem::exists(f.out / L"Test.esp"));
+            CHECK(rc == 2 && Has(t, "REFUSED") && Has(t, what) && !std::filesystem::exists(f.out / L"Test.esp"));
             CHECK(Has(verify(f, f.data / L"Test.esp"), "has another: the game would read the references of only one of them"));
         };
         refused(TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x00555555, 0, 0, ref))})), "where Skyrim.esm has another cell");
@@ -539,6 +539,12 @@ void TestReviewed3() {
         stops("Dep.esp: damaged plugin");
         WriteBytes(f.data / L"Dep.esp", Bytes(good.begin(), good.begin() + 10));
         stops("Dep.esp: it is empty or cut short");
+        // The same for a plugin that is not active: it may be switched on.
+        WriteText(f.temp / L"lo.txt", "*Other.esp\n*Test.esp\n");
+        stops("Dep.esp: it is empty or cut short");
+        WriteBytes(f.data / L"Dep.esp", Bytes(good.begin(), good.end() - 20));
+        stops("Dep.esp: damaged plugin");
+        WriteText(f.temp / L"lo.txt", "*Other.esp\n*Test.esp\n*Dep.esp\n");
         // A compressed record that does not inflate.
         WriteBytes(f.data / L"Dep.esp", TrueCount(Join({Tes4({"Test.esp"}), Top("ACTI", Rec("ACTI", 0x40000, 0x01000800, Bytes{40, 0, 0, 0, 1, 2, 3}))})));
         stops("Dep.esp: 1 damaged record(s), the first Dep.esp:000800");
