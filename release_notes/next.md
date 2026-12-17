@@ -72,5 +72,5 @@ Draft for the next release (version number not set yet).
 
 ## Armor rating wider than the game reads
 
-- **New check `A-ARMO-002` (warning; tier 3, proposed):** an ARMO whose `DNAM` bytes 3 and 4 are not zero. The game and the Creation Kit read all 4 bytes and use only the low 2 as the armor rating, so a rating written as a 32-bit number is not the one the item gets. The finding gives both: `A0 86 01 00` reads as 1000 when taken as one 32-bit number, and the game uses 344.64. The catalog's layout of `ARMO.DNAM` is unchanged.
+- **New check `A-ARMO-002` (warning; tier 3, proposed):** an ARMO whose `DNAM` bytes 3 and 4 are not zero. The game and the Creation Kit read all 4 bytes and use only the low 2 as the armor rating, so a rating written as a 32-bit number is not the one the item gets. The finding gives the rating the game uses and the one all 4 bytes spell (`00 A3 E1 11`: 3000000, the game uses 417.28; with byte 4 zero, as in `A0 86 01 00`, it says that byte 3 may be a condition level instead), and the `set` ops that clear the extra bytes. The catalog's layout of `ARMO.DNAM` is unchanged.
 - **`skqe-w set` of an armor rating over 655.35** is refused as before; the message now says that 655.35 is the highest rating the game holds and why.

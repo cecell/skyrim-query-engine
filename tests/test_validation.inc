@@ -217,20 +217,53 @@ void TestArmoRatingWidth() {
     auto armo = [](const Bytes& dnam) {
         return PluginWith(0, 0x900, Group(Label("ARMO"), 0, Rec("ARMO", 0, 0x01000800, Join({Sub("EDID", Str("A")), Sub("DNAM", dnam)}))));
     };
-    // The message gives both ratings: all 4 bytes as one number, and the low 2 bytes.
+    // Byte 4 zero: byte 3 may be a condition level, so the wording is neutral. The message holds the op that clears it.
+    const std::string set = R"({"op":"set","form":"Test.esp:000800","field":"DNAM.)";
+    const std::string level = set + R"(condition_level","value":0})", unused = set + R"(unused","value":"00"})";
+    auto message = [&](const std::string& start, const std::string& ops, const std::string& used, const std::string& written) {
+        return start + ". To clear the extra bytes, run skqe-w apply with the ops [" + ops + "]; the rating stays " + used + ". If " + written +
+               " is the rating wanted, set DNAM.armor_rating again too, to at most 655.35, the most the game holds";
+    };
     CheckReport r = Validate(armo({0xA0, 0x86, 0x01, 0x00}), {"A-ARMO-002"});
     const Finding* f = FirstOf(r, "A-ARMO-002");
     CHECK(Rule(r, "A-ARMO-002") == 1 && f && f->severity == "warning" && f->form == "Test.esp:000800" && f->value == "1000 (game: 344.64)");
-    CHECK(f && f->what == "DNAM is A0 86 01 00: the file seems to mean an armor rating of 1000 (all 4 bytes as one 32-bit number, /100), "
-                          "but the game uses 344.64 (the low 2 bytes, /100)");
-    // Byte 4 alone, and byte 3 alone.
+    CHECK(f && f->what == message("DNAM is A0 86 01 00: byte 3 is not zero (a 32-bit rating of 1000, or a condition level); the game uses 344.64",
+                                  level, "344.64", "1000"));
+    // Byte 4 not zero: a 32-bit rating. With byte 3, both ops; alone, only the one for byte 4.
     r = Validate(armo({0x00, 0xA3, 0xE1, 0x11}), {"A-ARMO-002"});
     f = FirstOf(r, "A-ARMO-002");
     CHECK(f && f->value == "3000000 (game: 417.28)");
+    CHECK(f && f->what == message("DNAM is 00 A3 E1 11: the file seems to mean an armor rating of 3000000 (all 4 bytes as one 32-bit number, "
+                                  "/100), but the game uses 417.28 (the low 2 bytes, /100)",
+                                  level + "," + unused, "417.28", "3000000"));
     r = Validate(armo({0x05, 0x00, 0x00, 0x01}), {"A-ARMO-002"});
     f = FirstOf(r, "A-ARMO-002");
-    CHECK(f && f->value == "167772.21 (game: 0.05)");
+    CHECK(f && f->value == "167772.21 (game: 0.05)" && f->what.find("with the ops [" + unused + "];") != std::string::npos);
     CHECK(Rule(Validate(armo({0x10, 0x27, 0x07, 0x00}), {"A-ARMO-002"}), "A-ARMO-002") == 1);
+    // The ops of the message, taken from it as written, silence the check and keep the rating's two bytes.
+    for (const Bytes& dnam : {Bytes{0xA0, 0x86, 0x01, 0x00}, Bytes{0x00, 0xA3, 0xE1, 0x11}, Bytes{0x05, 0x00, 0x00, 0x01}}) {
+        const CheckReport before = Validate(armo(dnam), {"A-ARMO-002"});
+        const Finding* found = FirstOf(before, "A-ARMO-002");
+        CHECK(found != nullptr);
+        if (!found) continue;
+        const size_t open = found->what.find('['), close = found->what.find(']', open);
+        Fixture fix(armo(dnam));
+        const std::string ops = found->what.substr(open + 1, close - open - 1);
+        for (size_t at = 0; at < ops.size();) {
+            const size_t end = ops.find('}', at) + 1;
+            CHECK(fix.ed->Apply(Op(ops.substr(at, end - at).c_str())).ok);
+            at = end + 1;
+        }
+        CHECK(Same(fix.Out(), armo({dnam[0], dnam[1], 0x00, 0x00})));
+        CHECK(Rule(Validate(fix.Out(), {"A-ARMO-002"}), "A-ARMO-002") == 0);
+    }
+    // Setting the rating alone leaves them.
+    {
+        Fixture fix(armo({0xA0, 0x86, 0x01, 0x00}));
+        CHECK(fix.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM.armor_rating","value":500})")).ok);
+        CHECK(Same(fix.Out(), armo({0x50, 0xC3, 0x01, 0x00})));
+        CHECK(Rule(Validate(fix.Out(), {"A-ARMO-002"}), "A-ARMO-002") == 1);
+    }
     // Both high bytes zero: nothing, at the largest rating too.
     CHECK(Rule(Validate(armo({0xFF, 0xFF, 0x00, 0x00}), {"A-ARMO-002"}), "A-ARMO-002") == 0);
     CHECK(Rule(Validate(armo({0x00, 0x00, 0x00, 0x00}), {"A-ARMO-002"}), "A-ARMO-002") == 0);

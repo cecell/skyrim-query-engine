@@ -2129,9 +2129,21 @@ void ArmoRatingWidth(CodeCtx& c) {
         const std::string written = Hundredths(CodeCtx::U32(p)), used = Hundredths(CodeCtx::U16(p));
         char bytes[12];
         snprintf(bytes, sizeof(bytes), "%02X %02X %02X %02X", p[0], p[1], p[2], p[3]);
-        c.Report("DNAM.armor_rating", written + " (game: " + used + ")",
-                 "DNAM is " + std::string(bytes) + ": the file seems to mean an armor rating of " + written +
-                     " (all 4 bytes as one 32-bit number, /100), but the game uses " + used + " (the low 2 bytes, /100)");
+        // Byte 4 zero: byte 3 alone may be the Creation Kit's condition level, so nothing is said about what was meant.
+        std::string what = "DNAM is " + std::string(bytes) + ": ";
+        if (p[3])
+            what += "the file seems to mean an armor rating of " + written + " (all 4 bytes as one 32-bit number, /100), but the game uses " +
+                    used + " (the low 2 bytes, /100)";
+        else
+            what += "byte 3 is not zero (a 32-bit rating of " + written + ", or a condition level); the game uses " + used;
+        // The ops that clear them: set writes only the member it names, so setting the rating leaves them.
+        const std::string head = "{\"op\":\"set\",\"form\":\"" + c.run.FormKey(c.rr.node.formId()) + "\",\"field\":\"DNAM.";
+        std::string ops;
+        if (p[2]) ops = head + "condition_level\",\"value\":0}";
+        if (p[3]) ops += (ops.empty() ? "" : ",") + head + "unused\",\"value\":\"00\"}";
+        what += ". To clear the extra bytes, run skqe-w apply with the ops [" + ops + "]; the rating stays " + used +
+                ". If " + written + " is the rating wanted, set DNAM.armor_rating again too, to at most 655.35, the most the game holds";
+        c.Report("DNAM.armor_rating", written + " (game: " + used + ")", what);
     }
 }
 
