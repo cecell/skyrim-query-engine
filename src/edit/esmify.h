@@ -59,6 +59,7 @@ struct EsmifyContext {
     std::set<uint32_t> persist;              // stored FormIDs the user asked for
     bool persistScripted = false;
     bool allowUnread = false;                // go on although a plugin, or records of it, could not be read
+    bool checkOnly = false;                  // a plugin that is flagged already is only looked at: another that does not read is reported
 };
 
 // One thing found.
@@ -108,8 +109,9 @@ struct EsmifyVerify {
     std::vector<std::string> newCells;  // persistent cells the run added
     size_t records = 0, atStart = 0, atCellLoad = 0, cells = 0;
 };
+// `order`: the load order after the run (which of two masters' persistent cells comes first); empty: the plugin's master list.
 EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& staged, const EsmifyAnalysis& plan, const std::vector<EsmifyHeader>& headers,
-                            const PatternCatalog& catalog);
+                            const PatternCatalog& catalog, const std::vector<std::string>& order = {});
 
 // A file that is master-flagged already, read as the game reads a master (the second half of the above; an OFST is left to the analysis).
 EsmifyVerify ReadAsMasterCheck(const std::wstring& path, const PatternCatalog& catalog);

@@ -208,6 +208,7 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
     }
     ctx.persistScripted = isMain && job.opt.persistScripted;
     ctx.allowUnread = job.opt.allowUnread;
+    ctx.checkOnly = job.staging.empty();
     ctx.headers = std::move(headers);
     const std::vector<std::string> persist = isMain ? job.opt.persist : std::vector<std::string>();
     if (!Analyse(job, t.input, ctx, persist, &t.found)) {
@@ -253,7 +254,7 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
         t.failure = res && !res->ok ? res->code + ": " + res->message : r.json.substr(0, 400);
         return 2;
     }
-    t.verify = skqe::edit::VerifyEsmified(t.input, o.out, t.found, ctx.headers, job.cat);
+    t.verify = skqe::edit::VerifyEsmified(t.input, o.out, t.found, ctx.headers, job.cat, ctx.newOrder);
     if (t.verify.problems.empty()) {
         // The same rules on the finished file: nothing may be left. (With --dry-run and plan the staging folder is in the overlays too.)
         EsmifyContext again = ctx;

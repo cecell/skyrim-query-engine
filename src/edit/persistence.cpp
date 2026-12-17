@@ -264,9 +264,15 @@ struct Hit {
 
 // Scans one document's records for FormIDs naming the targets (`locals`: the value as d stores it -> target index).
 // prefilter: only records whose bytes hold one of the values are traced.
-// unread (when given): how many records could not be read whole, and the first of them.
+struct UnreadRecords {
+    size_t count = 0;
+    uint32_t first = 0;  // the lowest FormID among them
+    std::string type;
+};
+
+// unread (when given): the records that could not be read whole.
 void ScanDocument(const Editor& ed, const Document& d, const std::vector<std::string>& dm, size_t docIndex,
-                  const std::unordered_map<uint32_t, size_t>& locals, std::vector<Hit>* out, std::pair<size_t, uint32_t>* unread = nullptr, bool oneThread = false) {
+                  const std::unordered_map<uint32_t, size_t>& locals, std::vector<Hit>* out, UnreadRecords* unread = nullptr, bool oneThread = false) {
     if (locals.empty()) return;
     std::vector<const Node*> recs;
     RecordsOf(d.root(), &recs);
@@ -289,7 +295,10 @@ void ScanDocument(const Editor& ed, const Document& d, const std::vector<std::st
             auto notRead = [&] {
                 if (!unread) return;
                 std::lock_guard<std::mutex> g(lock);
-                if (++unread->first == 1 || n.formId() < unread->second) unread->second = n.formId();
+                if (++unread->count == 1 || n.formId() < unread->first) {
+                    unread->first = n.formId();
+                    unread->type = rt;
+                }
             };
             if (!SubsOf(n, &scratch, &pb)) {
                 notRead();
@@ -1035,11 +1044,11 @@ void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, 
             if (to != UINT32_MAX) locals[to << 24 | (wanted[i] & 0xFFFFFF)] = i;
         }
         std::vector<Hit> hits;
-        std::pair<size_t, uint32_t> unread{0, 0};
+        UnreadRecords unread;
         ScanDocument(ed, d, dm, 0, locals, &hits, &unread, oneThread);
         std::lock_guard<std::mutex> g(lock);
-        if (unread.first)
-            out->notRead.push_back(d.name() + ": " + std::to_string(unread.first) + " damaged record(s), the first " + OwnerOf(d, dm, unread.second) + ":" + HexId(unread.second));
+        if (unread.count)
+            out->notRead.push_back(d.name() + ": " + std::to_string(unread.count) + " damaged record(s), the first " + unread.type + " " + OwnerOf(d, dm, unread.first) + ":" + HexId(unread.first));
         for (const Hit& h : hits)
             raws[h.target].push_back({h.reason, h.field, h.referrerOwner + ":" + HexId(h.referrerId), h.referrerType, h.referrerEdid, h.plugin});
     };

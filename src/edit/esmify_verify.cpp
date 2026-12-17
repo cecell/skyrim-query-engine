@@ -183,18 +183,47 @@ void CheckReading(const Laid& f, bool offsetsToo, EsmifyVerify* v) {
     }
 }
 
-// A grid cell's place; false when it is none (an interior, a world's persistent cell) or does not read.
-bool GridOf(const Plugin& p, const Record& r, int32_t* x, int32_t* y) {
-    RawSubs subs;
-    if (r.type != "CELL" || !r.parent || (r.flags & 0x400) || !p.RawSubrecords(r, &subs)) return false;
-    *x = *y = 0;
-    for (const auto& s : subs)
-        if (s.sig == "XCLC" && s.bytes.size() >= 8) {
-            *x = static_cast<int32_t>(U32(s.bytes.data()));
-            *y = static_cast<int32_t>(U32(s.bytes.data() + 4));
-            break;
+// The grid cells of a plugin as the game's search meets them, and each world's persistent cell.
+struct CellsOf {
+    std::map<std::tuple<uint32_t, int32_t, int32_t>, uint32_t> grid;  // world, x, y -> the cell, as the plugin stores them
+    std::vector<std::pair<uint32_t, uint32_t>> persistent;            // world, cell
+};
+CellsOf ReadCells(const Plugin& p) {
+    CellsOf out;
+    uint32_t world = 0, block = 0, sub = 0;
+    int worldDepth = -1, blockDepth = -1, subDepth = -1;
+    for (const FileNode& n : p.nodes()) {
+        if (n.depth <= worldDepth) worldDepth = -1;
+        if (n.depth <= blockDepth) blockDepth = -1;
+        if (n.depth <= subDepth) subDepth = -1;
+        if (n.isGroup) {
+            const uint8_t* h = p.bytes() + n.offset;
+            const uint32_t type = U32(h + 12), label = U32(h + 8);
+            if (type == 1) world = label, worldDepth = n.depth;
+            if (type == 4) block = label, blockDepth = n.depth;
+            if (type == 5) sub = label, subDepth = n.depth;
+            continue;
         }
-    return true;
+        const Record& r = p.records()[static_cast<size_t>(n.recordIndex)];
+        if (r.type != "CELL" || worldDepth < 0) continue;
+        if (r.flags & 0x400) {
+            out.persistent.push_back({world, r.formId});
+            continue;
+        }
+        RawSubs subs;
+        if (!p.RawSubrecords(r, &subs)) continue;
+        int32_t x = 0, y = 0;
+        for (const auto& s : subs)
+            if (s.sig == "XCLC" && s.bytes.size() >= 8) {
+                x = static_cast<int32_t>(U32(s.bytes.data()));
+                y = static_cast<int32_t>(U32(s.bytes.data() + 4));
+                break;
+            }
+        const uint32_t wantBlock = static_cast<uint32_t>(x >> 5) << 16 | (static_cast<uint32_t>(y >> 5) & 0xFFFF);
+        const uint32_t wantSub = static_cast<uint32_t>(x >> 3) << 16 | (static_cast<uint32_t>(y >> 3) & 0xFFFF);
+        if ((blockDepth < 0 || block == wantBlock) && (subDepth < 0 || sub == wantSub)) out.grid.emplace(std::make_tuple(world, x, y), r.formId);
+    }
+    return out;
 }
 
 }  // namespace
@@ -209,7 +238,7 @@ EsmifyVerify ReadAsMasterCheck(const std::wstring& path, const PatternCatalog& c
 }
 
 EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& staged, const EsmifyAnalysis& plan, const std::vector<EsmifyHeader>& headers,
-                            const PatternCatalog& catalog) {
+                            const PatternCatalog& catalog, const std::vector<std::string>& order) {
     EsmifyVerify v;
     std::string why;
     const auto a = Plugin::Open(input, catalog, &why);
@@ -379,14 +408,23 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
         mineOwners.push_back(b->nameUtf8());
         for (auto& o : mineOwners) o = LowerOf(o);
         auto key = [](const std::vector<std::string>& owners, uint32_t id) { return std::make_pair(owners[std::min<size_t>(id >> 24, owners.size() - 1)], id & 0xFFFFFF); };
-        int32_t x, y;
-        for (const Record& r : b->records()) {
-            if (r.type != "CELL" || !r.parent) continue;
-            const auto world = key(mineOwners, r.parent);
-            if ((r.flags & 0x400) && !worldCells.emplace(world, r.formId).second) problem(r.formId, "a second persistent cell of its world: the game would drop it with the references in it");
-            if (GridOf(*b, r, &x, &y)) cells[{world.first, world.second, x, y}] = r.formId;
+        {
+            const CellsOf own1 = ReadCells(*b);
+            for (const auto& [world, cell] : own1.persistent)
+                if (!worldCells.emplace(key(mineOwners, world), cell).second) problem(cell, "a second persistent cell of its world: the game would drop it with the references in it");
+            for (const auto& [place, cell] : own1.grid) {
+                const auto world = key(mineOwners, std::get<0>(place));
+                cells[{world.first, world.second, std::get<1>(place), std::get<2>(place)}] = cell;
+            }
         }
-        for (const auto& m : masters) {
+        // In load order: the first master with a persistent cell for a world decides.
+        std::vector<std::string> inOrder = masters;
+        std::stable_sort(inOrder.begin(), inOrder.end(), [&](const std::string& x, const std::string& y) {
+            auto at = [&](const std::string& n) { return std::find_if(order.begin(), order.end(), [&](const std::string& o) { return LowerOf(o) == LowerOf(n); }) - order.begin(); };
+            return at(x) < at(y);
+        });
+        std::set<std::pair<std::string, uint32_t>> decided;
+        for (const auto& m : inOrder) {
             if (temporary.empty() && cells.empty() && worldCells.empty()) break;
             const auto h = std::find_if(headers.begin(), headers.end(), [&](const EsmifyHeader& x) { return LowerOf(x.name) == LowerOf(m); });
             const auto p = h == headers.end() ? nullptr : Plugin::Open(h->path, catalog, &why);
@@ -397,17 +435,21 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
             std::vector<std::string> owners = p->mastersUtf8();
             owners.push_back(p->nameUtf8());
             for (auto& o : owners) o = LowerOf(o);
-            for (const Record& r : p->records()) {
-                if (r.type == "CELL" && r.parent) {
-                    const auto world = key(owners, r.parent);
-                    if (r.flags & 0x400) {
-                        const auto c = worldCells.find(world);
-                        if (c != worldCells.end() && key(mineOwners, c->second) != key(owners, r.formId)) problem(c->second, "a persistent cell where " + m + " has another: the game would drop one with the references in it");
-                    } else if (!cells.empty() && GridOf(*p, r, &x, &y)) {
-                        const auto c = cells.find({world.first, world.second, x, y});
-                        if (c != cells.end() && key(mineOwners, c->second) != key(owners, r.formId)) problem(c->second, "a cell where " + m + " has another: the game would read the references of only one of them");
-                    }
+            if (!cells.empty() || !worldCells.empty()) {
+                const CellsOf theirs = ReadCells(*p);
+                for (const auto& [world, cell] : theirs.persistent) {
+                    const auto w = key(owners, world);
+                    const auto c = worldCells.find(w);
+                    if (c != worldCells.end() && decided.insert(w).second && key(mineOwners, c->second) != key(owners, cell))
+                        problem(c->second, "a persistent cell where " + m + " has another, which is read first: the game would drop this one with the references in it");
                 }
+                for (const auto& [place, cell] : theirs.grid) {
+                    const auto w = key(owners, std::get<0>(place));
+                    const auto c = cells.find({w.first, w.second, std::get<1>(place), std::get<2>(place)});
+                    if (c != cells.end() && key(mineOwners, c->second) != key(owners, cell)) problem(c->second, "a cell where " + m + " has another: the game would read the references of only one of them");
+                }
+            }
+            for (const Record& r : p->records()) {
                 if (!Placed(r.type) || !(r.flags & 0x400)) continue;
                 const auto it = temporary.find({owners[std::min<size_t>(r.formId >> 24, owners.size() - 1)], r.formId & 0xFFFFFF});
                 if (it != temporary.end()) problem(it->second, "a temporary change of a reference that is persistent in " + m + ": the game would ignore it");

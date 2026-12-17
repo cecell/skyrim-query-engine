@@ -327,7 +327,7 @@ void TestReviewed() {
         const Bytes own = TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x01000810, 0, 0, ref)))}));
         WriteBytes(f.data / L"Test.esp", own);
         std::string t = f.Run(L"run", &rc);
-        CHECK(rc == 2 && Has(t, "where Skyrim.esm has another cell (Skyrim.esm:000910)"));
+        CHECK(rc == 2 && Has(t, "has another cell (Skyrim.esm:000910)"));
         WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x01000810, 5, 5, ref)))})));
         WriteBytes(f.data / L"More.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x01000810, 5, 5)))})));
         WriteText(f.temp / L"lo.txt", "*More.esm\n*Test.esp\n");
@@ -516,7 +516,7 @@ void TestReviewed3() {
             CHECK(rc == 2 && Has(t, "REFUSED") && Has(t, what) && !std::filesystem::exists(f.out / L"Test.esp"));
             CHECK(Has(verify(f, f.data / L"Test.esp"), "has another: the game would read the references of only one of them"));
         };
-        refused(TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x00555555, 0, 0, ref))})), "where Skyrim.esm has another cell");
+        refused(TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x00555555, 0, 0, ref))})), "has another cell (Skyrim.esm:000910)");
         refused(TrueCount(Join({Tes4({"Skyrim.esm", "M.esm"}), tamriel(GridCell(0x00000910, 5, 5, ref2))})), "where M.esm has another cell");
         refused(TrueCount(Join({Tes4({"Skyrim.esm", "M.esm", "N.esm"}), tamriel(GridCell(0x01000810, 5, 5, ref3))})), "where N.esm has another cell");
         // 7: a master's deleted cell holds its grid like any other.
@@ -547,7 +547,7 @@ void TestReviewed3() {
         WriteText(f.temp / L"lo.txt", "*Other.esp\n*Test.esp\n*Dep.esp\n");
         // A compressed record that does not inflate.
         WriteBytes(f.data / L"Dep.esp", TrueCount(Join({Tes4({"Test.esp"}), Top("ACTI", Rec("ACTI", 0x40000, 0x01000800, Bytes{40, 0, 0, 0, 1, 2, 3}))})));
-        stops("Dep.esp: 1 damaged record(s), the first Dep.esp:000800");
+        stops("Dep.esp: 1 damaged record(s), the first ACTI Dep.esp:000800");
         // A script field cut short that still holds the reference's FormID.
         Bytes vmad = Vmad(0x00000801);
         vmad[4] = 2;  // two scripts announced, one there
@@ -655,7 +655,7 @@ void TestReviewed3() {
         const Bytes two = TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(cell(0x01000830, Ref("REFR", 0x400, 0x01000801, kRock)))}));
         WriteBytes(f.data / L"Test.esp", two);
         std::string t = f.Run(L"run", &rc);
-        CHECK(rc == 2 && Has(t, "has the persistent cell Test.esp:000830 here and another one in the plugin's masters"));
+        CHECK(rc == 2 && Has(t, "has the persistent cell Test.esp:000830 here and Skyrim.esm's (Skyrim.esm:000A00), which is read first"));
         CHECK(Has(verify(f, f.data / L"Test.esp"), "a persistent cell where Skyrim.esm has another"));
         // Test.esp's own world has none, and a plugin on top of it made one: a second would take its place.
         WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0x01000840, "Own", GridCell(0x01000841, 0, 0, ref)))})));
@@ -671,6 +671,89 @@ void TestReviewed3() {
         std::filesystem::remove_all(f.out, ec);
         t = f.Run(L"run", &rc);
         CHECK(rc == 0 && Has(t, "has another persistent cell in Dep.esp, besides Test.esp:000850"));
+    }
+}
+
+// The fourth review's findings (2026-12-17).
+void TestReviewed4() {
+    int rc = -1;
+    auto tamriel = [](const Bytes& kids) { return Top("WRLD", World(0xD3C, "Tamriel", kids)); };
+    auto verify = [](const Fixture& f, const std::vector<std::string>& order) {
+        std::string all;
+        for (const auto& x : VerifyEsmified((f.data / L"Test.esp").wstring(), (f.data / L"Test.esp").wstring(), {}, EsmifyHeaders({}, f.data.wstring()), g_catalog, order).problems) all += x + "\n";
+        return all;
+    };
+    const Bytes ref = Ref("REFR", 0, 0x01000801, kRock), ref2 = Ref("REFR", 0, 0x02000801, kRock);
+    {
+        // 1: another active plugin's own cell on the grid. Plain ones always load after a master, so Test.esp's references there would be lost;
+        // the same for a master that comes after it. One that comes before loses its own, today as after: reported. So is an inactive one.
+        Fixture f(L"skqeedit_esmify_r4grid");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000820, 40, -3, ref))})));
+        WriteBytes(f.data / L"P.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000830, 40, -3))})));
+        for (const char* order : {"*P.esp\n*Test.esp\n", "*Test.esp\n*P.esp\n"}) {
+            WriteText(f.temp / L"lo.txt", order);
+            const std::string t = f.Run(L"run", &rc);
+            CHECK(rc == 2 && Has(t, "REFUSED") && Has(t, "Test.esp:000820 CELL") && Has(t, "P.esp has another cell (P.esp:000830)") && Has(t, "P.esp loads after Test.esp"));
+        }
+        WriteText(f.temp / L"lo.txt", "*Test.esp\n");
+        std::string t = f.Run(L"run", &rc, L"--dry-run");
+        CHECK(rc == 0 && Has(t, "P.esp has another cell (P.esp:000830). It is not active"));
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000840, 40, -3))})));
+        WriteText(f.temp / L"lo.txt", "*Test.esp\n*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "M.esm has another cell (M.esm:000840)") && Has(t, "M.esm loads after Test.esp"));
+        WriteText(f.temp / L"lo.txt", "*M.esm\n*Test.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "those in M.esm's cell are lost, as they are today"));
+        // A plain plugin that only changes the same cell is no clash.
+        std::error_code ec;
+        std::filesystem::remove_all(f.out, ec);
+        std::filesystem::remove(f.data / L"M.esm", ec);
+        std::filesystem::remove(f.data / L"P.esp", ec);
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x910, 0, 0, Ref("REFR", 0, 0x914, kRock, {}, 9, 9)))})));
+        WriteText(f.temp / L"lo.txt", "*Test.esp\n*Other.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && !Has(t, "E-21"));
+    }
+    {
+        // 2: the plugin uses the world's first persistent cell; that another of its masters has a second one is only said.
+        Fixture f(L"skqeedit_esmify_r4first");
+        auto cell = [](uint32_t id, const Bytes& kids) {
+            return Join({Rec("CELL", 0x400, id, Join({Sub("DATA", Bytes{2, 0}), Sub("XCLC", Xclc(0, 0))})), Group(id, 6, Group(id, 8, kids))});
+        };
+        WriteBytes(f.data / L"M2.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(cell(0x01000830, Ref("REFR", 0x400, 0x01000831, kRock)))})));
+        WriteText(f.temp / L"lo.txt", "*M2.esm\n*Test.esp\n");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "M2.esm"}), tamriel(cell(0xA00, Ref("REFR", 0x400, 0x02000801, kRock)))})));
+        const std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "another persistent cell in the plugin's master M2.esm"));
+        CHECK(!Has(verify(f, {"Skyrim.esm", "M2.esm", "Test.esp"}), "a persistent cell where"));
+        // The second one's cell is refused, with what to do about it.
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "M2.esm"}), tamriel(cell(0x01000830, Ref("REFR", 0x400, 0x02000801, kRock)))})));
+        std::error_code ec;
+        std::filesystem::remove_all(f.out, ec);
+        const std::string u = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(u, "which is read first") && Has(u, "may be missing") && Has(u, "then delete the emptied cell"));
+        CHECK(Has(verify(f, {"Skyrim.esm", "M2.esm", "Test.esp"}), "a persistent cell where Skyrim.esm has another"));
+    }
+    {
+        // 3: a healthy flagged plugin is not failed for another one that does not read; a run still stops.
+        Fixture f(L"skqeedit_esmify_r4check");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), InteriorCells(InteriorCell(0x01000820, ref))})));
+        WriteBytes(f.data / L"Dep.esp", Bytes{'T', 'E', 'S', '4', 0});
+        const std::string t = f.Run(L"check", &rc);
+        CHECK(rc == 0 && Has(t, "not read, so what it needs from the plugin is not known: Dep.esp"));
+        f.Run(L"run", &rc);
+        CHECK(rc == 2);
+    }
+    {
+        // 4: a master's empty deleted cell without grid data, in another grid's block, is not at 0, 0.
+        Fixture f(L"skqeedit_esmify_r4label");
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(Group(Packed(40, -3, 5), 4, Group(Packed(40, -3, 3), 5, Rec("CELL", 0x20, 0x01000810, {}))))})));
+        WriteText(f.temp / L"lo.txt", "*M.esm\n*Test.esp\n");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "M.esm"}), tamriel(GridCell(0x910, 0, 0, ref2))})));
+        const std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && !Has(t, "E-21"));
+        CHECK(!Has(verify(f, {}), "a cell where"));
     }
 }
 
@@ -845,6 +928,7 @@ void RunEsmifyTests() {
     TestReviewed();
     TestReviewed2();
     TestReviewed3();
+    TestReviewed4();
     TestRepair();
     TestRollback();
     TestVerifier();

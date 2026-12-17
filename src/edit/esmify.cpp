@@ -193,8 +193,17 @@ struct Holder {
 // Which of the plugin's records the other active plugins and its masters hold, and what their ONAM lists.
 struct Holders {
     std::unordered_map<uint32_t, std::vector<Holder>> of;
-    // Grid cells of the plugin's worlds in master-flagged plugins: (world, x, y) -> the cell's FormID as the plugin stores it, and the plugin.
-    std::map<std::tuple<uint32_t, int32_t, int32_t>, std::vector<std::pair<uint32_t, std::string>>> grid;
+    // Grid cells of the plugin's worlds in the other plugins, as the game finds them: (world, x, y) -> the cell (its FormID as the plugin
+    // stores it), in load order.
+    struct GridCell {
+        int at;  // place in the load order; -1: a master that is not active; kInactive: another plugin that is not
+        uint32_t cell;
+        std::string plugin;
+        bool master;
+        std::string key;  // the cell as Owner.esm:XXXXXX
+    };
+    static constexpr int kInactive = -2;
+    std::map<std::tuple<uint32_t, int32_t, int32_t>, std::vector<GridCell>> grid;
     // The persistent cells other plugins have in the plugin's worlds, in load order.
     struct WorldCell {
         int at;  // place in the load order
@@ -238,6 +247,38 @@ HeaderMap ByName(const std::vector<EsmifyHeader>& headers) {
     return m;
 }
 
+// The grid cells of a plugin the game finds by their place: in a block and sub-block with the right labels (it enters no other), the first
+// on each grid; a cell without grid data counts as 0, 0.
+void EachGridCell(const Plugin& p, const std::function<bool(uint32_t)>& wantsWorld, const std::function<void(const Record&, int32_t, int32_t)>& fn) {
+    struct Open {
+        uint32_t type, label;
+    };
+    std::vector<Open> open;
+    std::set<std::tuple<uint32_t, int32_t, int32_t>> seen;
+    for (const FileNode& n : p.nodes()) {
+        open.resize(std::min<size_t>(open.size(), static_cast<size_t>(n.depth)));
+        if (n.isGroup) {
+            const uint8_t* h = p.bytes() + n.offset;
+            open.push_back({Le32(h + 12), Le32(h + 8)});
+            continue;
+        }
+        const Record& r = p.records()[static_cast<size_t>(n.recordIndex)];
+        if (r.type != "CELL" || (r.flags & 0x400) || open.size() < 4 || open.back().type != 5 || open[open.size() - 2].type != 4 || open[open.size() - 3].type != 1) continue;
+        const uint32_t world = open[open.size() - 3].label;
+        std::vector<Plugin::RawSub> subs;
+        if (!wantsWorld(world) || !p.RawSubrecords(r, &subs)) continue;
+        int32_t x = 0, y = 0;
+        for (const auto& s : subs)
+            if (s.sig == "XCLC" && s.bytes.size() >= 8) {
+                x = static_cast<int32_t>(Le32(s.bytes.data()));
+                y = static_cast<int32_t>(Le32(s.bytes.data() + 4));
+                break;
+            }
+        auto label = [&](int shift) { return static_cast<uint32_t>(x >> shift) << 16 | (static_cast<uint32_t>(y >> shift) & 0xFFFF); };
+        if (open[open.size() - 2].label == label(5) && open.back().label == label(3) && seen.emplace(world, x, y).second) fn(r, x, y);
+    }
+}
+
 void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& headers, const std::set<uint32_t>& forms, const std::set<uint32_t>& gridWorlds,
                  const PatternCatalog& catalog, Holders* out) {
     const std::string self = ed.document().name();
@@ -247,6 +288,14 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
     const size_t active = order.size();
     for (const auto& m : masters)
         if (std::none_of(order.begin(), order.end(), [&](const std::string& n) { return LowerOf(n) == LowerOf(m); })) order.push_back(m);
+    // And every other plugin, for its cells alone: it may be switched on.
+    const size_t judged = order.size();
+    if (ctx.haveOrder && !gridWorlds.empty()) {
+        std::set<std::string> known{LowerOf(self)};
+        for (const auto& n : order) known.insert(LowerOf(n));
+        for (const auto& [low, h] : headers)
+            if (h->readable && !known.count(low)) order.push_back(h->name);
+    }
     std::mutex lock;
     Parallel(order.size(), [&](size_t i) {
         const auto it = headers.find(LowerOf(order[i]));
@@ -261,39 +310,33 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
             out->notRead.push_back(h.name + ": " + why);
             return;
         }
-        const int at = i < active ? static_cast<int>(i) : -1;
+        const int at = i < active ? static_cast<int>(i) : i < judged ? -1 : Holders::kInactive;
         std::set<uint32_t> listed, held;
         for (uint32_t v : h.onam) listed.insert(Mapped(map, v));
         std::vector<std::pair<uint32_t, Holder>> mine;
-        std::vector<std::pair<std::tuple<uint32_t, int32_t, int32_t>, uint32_t>> cells;
+        std::vector<std::pair<std::tuple<uint32_t, int32_t, int32_t>, Holders::GridCell>> cells;
         std::vector<std::pair<uint32_t, uint32_t>> persistentCells;  // world, cell
         for (const Record& r : p->records()) {
-            if (r.type == "TES4") continue;
+            if (r.type == "TES4" || at == Holders::kInactive) continue;
             const uint32_t v = Mapped(map, r.formId);
             if (r.type == "CELL" && r.parent && (r.flags & 0x400) && gridWorlds.count(Mapped(map, r.parent))) persistentCells.push_back({Mapped(map, r.parent), v});
-            // (a deleted cell too: the game finds it by its grid all the same)
-            if (h.master && r.type == "CELL" && r.parent && !(r.flags & 0x400) && gridWorlds.count(Mapped(map, r.parent))) {
-                std::vector<Plugin::RawSub> subs;
-                int32_t x = 0, y = 0;
-                if (p->RawSubrecords(r, &subs))
-                    for (const auto& s : subs)
-                        if (s.sig == "XCLC" && s.bytes.size() >= 8) x = static_cast<int32_t>(Le32(s.bytes.data())), y = static_cast<int32_t>(Le32(s.bytes.data() + 4));
-                cells.push_back({std::make_tuple(Mapped(map, r.parent), x, y), v});
-            }
             if (v == UINT32_MAX || !forms.count(v)) continue;
             held.insert(v);
             mine.push_back({v, {at, h.name, h.master, (r.flags & 0x400) != 0, listed.count(v) != 0, r.type}});
         }
+        // (a deleted cell too: the game finds it by its place all the same)
+        EachGridCell(*p, [&](uint32_t world) { return gridWorlds.count(Mapped(map, world)) != 0; },
+                     [&](const Record& r, int32_t x, int32_t y) { cells.push_back({std::make_tuple(Mapped(map, r.parent), x, y), {at, Mapped(map, r.formId), h.name, h.master, p->FormKey(r.formId)}}); });
         std::lock_guard<std::mutex> g(lock);
         for (auto& [v, x] : mine) out->of[v].push_back(std::move(x));
-        for (const auto& [place, v] : cells) out->grid[place].push_back({v, h.name});
+        for (auto& [place, cell] : cells) out->grid[place].push_back(std::move(cell));
         for (const auto& [world, v] : persistentCells) out->worldCells[world].push_back({at, v, h.name});
         for (uint32_t v : listed)
             if (at >= 0 && v != UINT32_MAX && forms.count(v) && !held.count(v)) out->onamOnly[v].push_back(static_cast<int>(i));
     });
     for (auto& [v, list] : out->of) std::stable_sort(list.begin(), list.end(), [](const Holder& a, const Holder& b) { return a.at < b.at; });
     for (auto& [v, list] : out->onamOnly) std::sort(list.begin(), list.end());
-    for (auto& [place, list] : out->grid) std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    for (auto& [place, list] : out->grid) std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.at != b.at ? a.at < b.at : a.plugin < b.plugin; });
     for (auto& [world, list] : out->worldCells) std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.at != b.at ? a.at < b.at : a.plugin < b.plugin; });
     std::sort(out->notRead.begin(), out->notRead.end());
 }
@@ -444,6 +487,7 @@ struct Analysis {
     const std::string self, selfLow;
     const HeaderMap headers;
     Walked w;
+    std::map<std::string, int> newPlace;  // lower-case plugin name -> its place in the load order after the run
     std::unordered_map<uint32_t, const Spot*> refs;
     Holders holders;
     struct Reason {
@@ -530,27 +574,41 @@ struct Analysis {
             // Another master's cell there: the game makes one cell for the grid and reads the children of the plugins that name that cell.
             const auto other = holders.grid.find(std::make_tuple(c.world, x, y));
             if (other == holders.grid.end()) continue;
-            // One of the plugin's masters has another cell there: refused, whether this one is the plugin's own or a master's it changes (today, as a
-            // plain plugin, its references there all load). A plugin that is no master of it: reported.
-            const std::pair<uint32_t, std::string>* clash = nullptr;
-            bool refused = false;
+            // The game makes one cell for a grid, loads every active plugin's record for it in load order, plain plugins too, and the cell ends up
+            // with the last one's FormID. Only master-flagged plugins whose cell has that FormID then get their temporary references read.
+            const Holders::GridCell *last = nullptr, *ofMaster = nullptr, *another = nullptr, *inactive = nullptr;
+            int lastAt = INT_MIN;
             for (const auto& cell : other->second) {
-                if (cell.first == id) continue;
-                const bool refuse = MineOrMasters(cell.second);
-                if (!clash || (refuse && !refused)) clash = &cell;
-                refused = refused || refuse;
+                const bool mineToo = MineOrMasters(cell.plugin);
+                const auto at = newPlace.find(LowerOf(cell.plugin));
+                if (cell.at == Holders::kInactive) {
+                    if (cell.cell != id && !inactive) inactive = &cell;
+                    continue;
+                }
+                if (cell.at < 0 && !mineToo) continue;
+                const int place = at == newPlace.end() ? -1 : at->second;
+                if (place > lastAt) last = &cell, lastAt = place;
+                if (cell.cell == id) continue;
+                if (mineToo && !ofMaster) ofMaster = &cell;
+                if (!another) another = &cell;
             }
-            if (!clash) continue;
-            const std::string text = "is at grid " + grid + ", where " + clash->second + " has another cell" + (clash->first == UINT32_MAX ? "" : " (" + Key(clash->first) + ")") +
-                                     ": of two masters' cells on one grid the game reads the references of one";
-            if (refused) unreachable(text);
-            else Add("E-21", "report", Key(id), "CELL", Edid(*c.node), text);
+            auto named = [&](const Holders::GridCell& g) { return g.plugin + " has another cell (" + g.key + ")"; };
+            const std::string one = ". The game makes one cell for a grid and reads a master's temporary references only for the cell of the plugin that loads last there";
+            const auto me = newPlace.find(selfLow);
+            const bool beaten = last && last->cell != id && me != newPlace.end() && lastAt > me->second;
+            if (beaten) unreachable("is at grid " + grid + ", where " + named(*last) + one + ". " + last->plugin + " loads after " + self + ", whose references there would be lost");
+            else if (ofMaster) unreachable("is at grid " + grid + ", where " + named(*ofMaster) + one + ", here " + self + "'s: those in " + ofMaster->plugin + "'s cell are lost. Put this plugin's references into that cell instead");
+            else if (another) Add("E-21", "report", Key(id), "CELL", Edid(*c.node), "is at grid " + grid + ", where " + named(*another) + one + ", here " + self + "'s: those in " + another->plugin + "'s cell are lost, as they are today");
+            else if (inactive) Add("E-21", "report", Key(id), "CELL", Edid(*c.node), "is at grid " + grid + ", where " + named(*inactive) + ". It is not active; if it is switched on, the references of one of the two there are lost");
         }
         // An override that puts a master's cell on another grid.
         std::unordered_map<uint32_t, std::tuple<uint32_t, int32_t, int32_t>> at;
         for (const auto& [place, id] : first) at.emplace(id, place);
         for (const auto& [place, list] : holders.grid)
-            for (const auto& [theirs, plugin] : list) {
+            for (const auto& cell : list) {
+                const uint32_t theirs = cell.cell;
+                const std::string& plugin = cell.plugin;
+                if (!cell.master) continue;
                 const auto mine = at.find(theirs);
                 if (mine == at.end() || mine->second == place) continue;
                 Add("E-21", "report", Key(theirs), "CELL", "", "is at grid " + std::to_string(std::get<1>(mine->second)) + ", " + std::to_string(std::get<2>(mine->second)) + " here and at " +
@@ -631,15 +689,15 @@ struct Analysis {
     std::set<std::string> unread;
     void Unread(const std::string& what) {
         if (!unread.insert(LowerOf(what.substr(0, what.find(": ")))).second) return;
-        if (ctx.allowUnread) Add("E-32", "report", "", "", "", "not read, so what it needs from the plugin is not known: " + what);
+        const bool notItsFault = ctx.checkOnly && out.wasMaster && LowerOf(what.substr(0, what.find(": "))) != selfLow;
+        if (ctx.allowUnread || notItsFault) Add("E-32", "report", "", "", "", "not read, so what it needs from the plugin is not known: " + what);
         else Add("E-32", "refuse", "", "", "", what + ". What it needs from the plugin is not known, and a reference it finds by FormID would be lost. Close the program that holds it, or repair or remove it; --allow-unreadable goes on without it", "unreadable_plugin");
     }
 
     // A world has one persistent cell in the game: the first that is read. Any other plugin's is thrown away with every persistent
     // reference in it, in plain plugins and masters alike.
     void PersistentCells() {
-        std::map<std::string, int> place;
-        for (size_t i = 0; i < ctx.newOrder.size(); ++i) place[LowerOf(ctx.newOrder[i])] = static_cast<int>(i);
+        const auto& place = newPlace;
         const auto me = place.find(selfLow);
         std::map<uint32_t, std::vector<uint32_t>> mine;  // world -> the plugin's persistent cells there
         for (const Spot& c : w.cells)
@@ -668,9 +726,9 @@ struct Analysis {
                 if (!first) first = &c;
                 else if (c.cell != first->cell) agree = false;
             }
-            if (m != mine.end() && first && (first->cell != m->second.front() || !agree)) {
-                refuse("has the persistent cell " + Key(m->second.front()) + " here and another one in the plugin's masters (" + first->plugin + " comes first): " + rule +
-                       ". The references of the second are missing in the game today already: move them to the first one's cell (move-ref)");
+            if (m != mine.end() && first && first->cell != m->second.front()) {
+                refuse("has the persistent cell " + Key(m->second.front()) + " here and " + first->plugin + "'s" + (first->cell == UINT32_MAX ? std::string() : " (" + Key(first->cell) + ")") + ", which is read first: " + rule +
+                       ". The references of this one may be missing in the game already. Move them to the first one's cell (move-ref), then delete the emptied cell (delete-record)");
                 continue;
             }
             if (m == mine.end() && !agree) {
@@ -679,7 +737,11 @@ struct Analysis {
             }
             const uint32_t cell = m != mine.end() ? m->second.front() : first ? first->cell : 0;  // 0: the run would make one
             for (const auto& c : o->second) {
-                if (MineOrMasters(c.plugin) || (cell && c.cell == cell)) continue;
+                if (cell && c.cell == cell) continue;
+                if (MineOrMasters(c.plugin)) {
+                    Add("E-21", "report", Key(world), "WRLD", "", "has another persistent cell in the plugin's master " + c.plugin + ", besides " + Key(cell) + ": " + rule);
+                    break;
+                }
                 const auto at = place.find(LowerOf(c.plugin));
                 const bool before = me != place.end() && at != place.end() && at->second < me->second;
                 if (!cell) refuse("has no persistent cell in the plugin or its masters, and " + c.plugin + " has one of its own: this run would have to make a second, and " + rule);
@@ -1046,6 +1108,7 @@ struct Analysis {
         out.plugin = self;
         out.wasMaster = InMasterGroup(doc);
         out.light = (doc.tes4()->flags() & 0x200) != 0 || EndsWithText(selfLow, ".esl");
+        for (size_t i = 0; i < ctx.newOrder.size(); ++i) newPlace[LowerOf(ctx.newOrder[i])] = static_cast<int>(i);
         Masters();
         WalkTree(doc.root(), Spot{}, &w);
         std::set<uint32_t> forms, gridWorlds;
