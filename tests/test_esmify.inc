@@ -744,6 +744,15 @@ void TestReviewed4() {
         CHECK(rc == 0 && Has(t, "not read, so what it needs from the plugin is not known: Dep.esp"));
         f.Run(L"run", &rc);
         CHECK(rc == 2);
+        // Damage of its own is its fault: a script field cut short that holds one of its references.
+        Bytes vmad = Vmad(0x01000801);
+        vmad[4] = 2;
+        std::error_code ec;
+        std::filesystem::remove(f.data / L"Dep.esp", ec);
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), InteriorCells(InteriorCell(0x01000820, ref)),
+                                                         Top("ACTI", Rec("ACTI", 0, 0x01000850, Join({Sub("EDID", Str("L")), Sub("VMAD", vmad)})))})));
+        const std::string u = f.Run(L"check", &rc);
+        CHECK(rc == 2 && Has(u, "Test.esp: 1 damaged record(s), the first ACTI Test.esp:000850"));
     }
     {
         // 4: a master's empty deleted cell without grid data, in another grid's block, is not at 0, 0.
