@@ -56,7 +56,7 @@ struct EsmifyContext {
     bool haveOrder = false;
     std::vector<std::string> oldOrder, newOrder;  // active plugins, as EsmifyGameOrder gives them
     // The plugin is not active. It and its masters are in the two lists all the same, as if they were switched on. Where plugins.txt has
-    // no line for it, they have it last of its kind, and `earlyOrder` is `newOrder` with it first of its kind: a plugin that is before it in
+    // no line for it, the old one has it last but for what has it as a master, the new one last of the masters, and `earlyOrder` is `newOrder` with it first of its kind: a plugin that is before it in
     // one and after it in the other has no known place (empty: every place is known).
     bool assumed = false;
     std::vector<std::string> earlyOrder;

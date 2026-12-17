@@ -1077,7 +1077,7 @@ struct Analysis {
         }
         out.orderJudged = true;
         if (ctx.assumed)
-            out.orderNote = self + " is not active: judged as if it were switched on" + (ctx.earlyOrder.empty() ? ", at its line in plugins.txt" : ", the last in plugins.txt");
+            out.orderNote = self + " is not active: judged as if it were switched on" + (ctx.earlyOrder.empty() ? ", at its line in plugins.txt" : ", the last in plugins.txt but for the plugins that have it as a master");
         const int myOld = oldAt[selfLow], myNew = newAt[selfLow];
         size_t sharedTopics = 0;
         struct Lost {

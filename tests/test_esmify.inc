@@ -885,6 +885,12 @@ void TestReviewed5() {
         order(f, "*Other.esp\n");
         std::string t = f.Run(L"run", &rc);
         CHECK(rc == 0 && Has(t, "Test.esp is not active: judged as if it were switched on, the last in plugins.txt") && Has(t, "    Other.esp: ") && !Has(t, "not judged"));
+        // A patch for it comes after it, switched on already or not: it wins today and does after.
+        fresh(f);
+        WriteBytes(f.data / L"Patch.esp", TrueCount(Join({Tes4({"Skyrim.esm", "Test.esp"}), Top("STAT", Stat(kRock, "Rock", 50))})));
+        order(f, "*Other.esp\n*Patch.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "but for the plugins that have it as a master") && Has(t, "    Other.esp: 1 ") && !Has(t, "    Patch.esp: "));
         // A master's place against it is open, so is who wins.
         fresh(f);
         WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("STAT", Stat(kRock, "Rock", 40))})));

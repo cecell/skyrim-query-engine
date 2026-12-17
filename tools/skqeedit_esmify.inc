@@ -105,7 +105,7 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
         for (int i = 0; std::getline(lines, line); ++i) {
             while (!line.empty() && isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
             if (!line.empty() && line[0] == '*') line.erase(0, 1);
-            if (!line.empty() && line[0] != '#') rank.emplace(Lower(line), i);
+            if (!line.empty() && line[0] != '#') rank.emplace(Lower(line), 2 * i);  // (room for one before each)
         }
     }
     // (what the list names before plugins.txt's plugins keeps its place even when plugins.txt names it too)
@@ -126,17 +126,26 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
     for (const auto& n : order) active.insert(Lower(n));
     ctx->assumed = !active.count(Lower(name));
     const bool known = !ctx->assumed || rank.count(Lower(name)) != 0;
-    std::map<std::string, int> early = rank;
+    // Without a line in plugins.txt: today the last before the first plugin that has it as a master (a patch for it), as a master one end
+    // and the other of the masters.
+    int today = INT_MAX;
+    for (const auto& n : order) {
+        const auto h = names.find(Lower(n));
+        const auto at = rank.find(Lower(n));
+        if (h != names.end() && at != rank.end() && std::any_of(h->second->masters.begin(), h->second->masters.end(), [&](const std::string& m) { return Lower(m) == Lower(name); })) today = std::min(today, at->second - 1);
+    }
+    std::map<std::string, int> early = rank, now = rank;
     std::function<void(const std::string&)> add = [&](const std::string& n) {
         const auto h = names.find(Lower(n));
         if (h == names.end() || !active.insert(Lower(n)).second) return;
         for (const auto& m : h->second->masters) add(m);
         order.push_back(h->second->name);
         rank.emplace(Lower(n), INT_MAX);
+        now.emplace(Lower(n), today);
         early.emplace(Lower(n), -1);  // (behind the base plugins: the sort keeps their order)
     };
     if (ctx->assumed) add(name);
-    ctx->oldOrder = skqe::edit::EsmifyGameOrder(order, rank, names, {});
+    ctx->oldOrder = skqe::edit::EsmifyGameOrder(order, now, names, {});
     ctx->newOrder = skqe::edit::EsmifyGameOrder(order, rank, names, {Lower(name)});
     if (!known) ctx->earlyOrder = skqe::edit::EsmifyGameOrder(order, early, names, {Lower(name)});
     ctx->haveOrder = true;
