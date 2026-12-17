@@ -2108,6 +2108,33 @@ void CrashShape(CodeCtx& c) {
         if (c.rule->id == i.rule) c.Report(i.field, i.value, i.what);
 }
 
+// A rating as the file holds it, in hundredths, as text: 100000 is "1000", 34464 is "344.64".
+std::string Hundredths(uint32_t raw) {
+    std::string s = std::to_string(raw / 100);
+    if (uint32_t f = raw % 100) {
+        s += '.';
+        s += static_cast<char>('0' + f / 10);
+        if (f % 10) s += static_cast<char>('0' + f % 10);
+    }
+    return s;
+}
+
+// A-ARMO-002: ARMO DNAM is 4 bytes; the game and the Creation Kit read all 4 and use the low 2 as the rating (x 100). Bytes 3
+// and 4 not zero: a 32-bit rating was written, or a condition level. The catalog keeps the layout the code reads.
+void ArmoRatingWidth(CodeCtx& c) {
+    for (size_t k = 0; k < c.rr.sigs.size(); ++k) {
+        if (c.rr.sigs[k] != "DNAM" || c.rr.subs[k].size < 4) continue;
+        const uint8_t* p = c.rr.subs[k].data;
+        if (!p[2] && !p[3]) continue;
+        const std::string written = Hundredths(CodeCtx::U32(p)), used = Hundredths(CodeCtx::U16(p));
+        char bytes[12];
+        snprintf(bytes, sizeof(bytes), "%02X %02X %02X %02X", p[0], p[1], p[2], p[3]);
+        c.Report("DNAM.armor_rating", written + " (game: " + used + ")",
+                 "DNAM is " + std::string(bytes) + ": the file seems to mean an armor rating of " + written +
+                     " (all 4 bytes as one 32-bit number, /100), but the game uses " + used + " (the low 2 bytes, /100)");
+    }
+}
+
 struct CodeRule {
     const char* id;
     CodeFn fn;
@@ -2119,6 +2146,7 @@ const CodeRule kCodeRules[] = {
     {"A-CELL-004", CellXclc},      {"A-CELL-022", Xwcn},          {"A-AVIF-001", AvifCnam},      {"A-COLL-002", CollIntv},
     {"B-IMAD-001", ImadOrder},     {"C-LAND-006", LandVtxt},      {"D-QUST-005", QustAliasUnique}, {"D-QUST-006", QustQsta},
     {"D-QUST-008", QustLogEntries}, {"S-SHARED-105", QustCoct},    {"E-WTHR-005", WthrSize},      {"G-SHARED-002", ChanceSum},
+    {"A-ARMO-002", ArmoRatingWidth},
     {"C-LVLI-006", LvloOrder},     {"S-SHARED-051", VmadSize},    {"S-SHARED-013", CisOrder},    {"S-SHARED-151", CoedOwner},   {"E-SCEN-001", ScenAlias},
     {"E-SCEN-002", ScenAlias},     {"E-SCEN-009", ScenStartPhase},
     {"R-REFR-001", CrashShape},    {"R-REFR-002", CrashShape},    {"R-REFR-003", CrashShape},    {"R-REFR-004", CrashShape},

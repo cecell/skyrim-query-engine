@@ -212,6 +212,47 @@ void TestPairsAndArms() {
     CHECK(Rule(Validate(crdt(c24), {"T-WEAP-001"}), "T-WEAP-001") == 0);
 }
 
+// A-ARMO-002: DNAM bytes 3 and 4 not zero; and set of a rating past what the game reads.
+void TestArmoRatingWidth() {
+    auto armo = [](const Bytes& dnam) {
+        return PluginWith(0, 0x900, Group(Label("ARMO"), 0, Rec("ARMO", 0, 0x01000800, Join({Sub("EDID", Str("A")), Sub("DNAM", dnam)}))));
+    };
+    // The message gives both ratings: all 4 bytes as one number, and the low 2 bytes.
+    CheckReport r = Validate(armo({0xA0, 0x86, 0x01, 0x00}), {"A-ARMO-002"});
+    const Finding* f = FirstOf(r, "A-ARMO-002");
+    CHECK(Rule(r, "A-ARMO-002") == 1 && f && f->severity == "warning" && f->form == "Test.esp:000800" && f->value == "1000 (game: 344.64)");
+    CHECK(f && f->what == "DNAM is A0 86 01 00: the file seems to mean an armor rating of 1000 (all 4 bytes as one 32-bit number, /100), "
+                          "but the game uses 344.64 (the low 2 bytes, /100)");
+    // Byte 4 alone, and byte 3 alone.
+    r = Validate(armo({0x00, 0xA3, 0xE1, 0x11}), {"A-ARMO-002"});
+    f = FirstOf(r, "A-ARMO-002");
+    CHECK(f && f->value == "3000000 (game: 417.28)");
+    r = Validate(armo({0x05, 0x00, 0x00, 0x01}), {"A-ARMO-002"});
+    f = FirstOf(r, "A-ARMO-002");
+    CHECK(f && f->value == "167772.21 (game: 0.05)");
+    CHECK(Rule(Validate(armo({0x10, 0x27, 0x07, 0x00}), {"A-ARMO-002"}), "A-ARMO-002") == 1);
+    // Both high bytes zero: nothing, at the largest rating too.
+    CHECK(Rule(Validate(armo({0xFF, 0xFF, 0x00, 0x00}), {"A-ARMO-002"}), "A-ARMO-002") == 0);
+    CHECK(Rule(Validate(armo({0x00, 0x00, 0x00, 0x00}), {"A-ARMO-002"}), "A-ARMO-002") == 0);
+
+    Bytes in = armo({0xE8, 0x03, 0x00, 0x00});
+    Fixture fx(in);
+    OpResult o = fx.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM.armor_rating","value":1000})"));
+    const bool said = !o.ok && o.code == "bad_value" && o.message.find("1000") != std::string::npos &&
+                      o.message.find("the highest armor rating the game holds is 655.35, because it reads only the low 2 bytes") != std::string::npos;
+    if (!said) printf("  set over 655.35: ok=%d code=%s message=%s\n", o.ok ? 1 : 0, o.code.c_str(), o.message.c_str());
+    CHECK(said);
+    CHECK(Same(fx.Out(), in));
+    // force does not write it either.
+    o = fx.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM.armor_rating","value":655.36,"force":true})"));
+    CHECK(!o.ok && o.message.find("655.35") != std::string::npos && Same(fx.Out(), in));
+    // Below the range the note about the highest value is not said.
+    o = fx.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM.armor_rating","value":-1})"));
+    CHECK(!o.ok && o.message.find("highest armor rating") == std::string::npos);
+    CHECK(fx.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM.armor_rating","value":655.35})")).ok);
+    CHECK(Same(fx.Out(), armo({0xFF, 0xFF, 0x00, 0x00})));
+}
+
 void TestCodeRules() {
     // Two aliases of one quest with the same ID (D-QUST-005), and a stage's alias that is none of them (D-QUST-006).
     Bytes qust = Join({Sub("EDID", Str("Q")), Sub("ALST", U32Bytes(1)), Sub("ALED", {}), Sub("ALST", U32Bytes(1)), Sub("ALED", {}),
@@ -559,6 +600,7 @@ void RunValidationTests() {
     validation_tests::TestRuleFile();
     validation_tests::TestKinds();
     validation_tests::TestPairsAndArms();
+    validation_tests::TestArmoRatingWidth();
     validation_tests::TestCodeRules();
     validation_tests::TestFilters();
     validation_tests::TestLightMasterTargets();

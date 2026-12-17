@@ -69,3 +69,8 @@ Draft for the next release (version number not set yet).
 - **macOS, names and case:** APFS ignores case by default; skqe asks each volume (`pathconf _PC_CASE_SENSITIVE`) and shows names as the volume stores them (`Test_english.STRINGS`, `SKSE\Plugins` in manifests and messages), and a rename that changes only a name's case is done instead of refused. A case-sensitive volume works as on Linux.
 - **Linux ARM64:** a new download, `skqe-<version>-linux-arm64.zip` / `.tar.gz` (aarch64, glibc 2.38 or newer, NIF built in), next to the x86-64 one, whose file names are unchanged (`skqe-<version>-linux-x86_64.*`). CI builds and tests both on GitHub's runners.
 - **Linux and macOS, paths through links:** `skqe-w log --plugin ./x.esp` finds the file when the current folder was reached through a symbolic link (macOS's temporary folders are links into `/private`).
+
+## Armor rating wider than the game reads
+
+- **New check `A-ARMO-002` (warning; tier 3, proposed):** an ARMO whose `DNAM` bytes 3 and 4 are not zero. The game and the Creation Kit read all 4 bytes and use only the low 2 as the armor rating, so a rating written as a 32-bit number is not the one the item gets. The finding gives both: `A0 86 01 00` reads as 1000 when taken as one 32-bit number, and the game uses 344.64. The catalog's layout of `ARMO.DNAM` is unchanged.
+- **`skqe-w set` of an armor rating over 655.35** is refused as before; the message now says that 655.35 is the highest rating the game holds and why.
