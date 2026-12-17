@@ -1,0 +1,48 @@
+# Value names skqe-w describe shows (display only: writes accept and refuse what they did before), and
+# build-db binds to columns no other list names. field: the value's path inside the subrecord. Read by
+# tools/import_ut_tables.py.
+list_type,list,record_type,subrecord,field,source
+enum,arma_bod2_armor_type,ARMA,BODT,armor_type,repo reference list (data/ut_reference.sql)
+enum,armo_bod2_armor_type,ARMO,BODT,armor_type,repo reference list (data/ut_reference.sql)
+enum,efsh_blend_mode,EFSH,DATA,membrane_src_blend_mode,repo reference list (data/ut_reference.sql); same names in the CK's blend mode table
+enum,efsh_blend_mode,EFSH,DATA,membrane_dest_blend_mode,repo reference list (data/ut_reference.sql); same names in the CK's blend mode table
+enum,efsh_blend_mode,EFSH,DATA,particle_src_blend_mode,repo reference list (data/ut_reference.sql); same names in the CK's blend mode table
+enum,efsh_blend_mode,EFSH,DATA,particle_dest_blend_mode,repo reference list (data/ut_reference.sql); same names in the CK's blend mode table
+enum,efsh_blend_op,EFSH,DATA,membrane_blend_operation,repo reference list (data/ut_reference.sql); same names in the CK's table
+enum,efsh_blend_op,EFSH,DATA,particle_blend_operation,repo reference list (data/ut_reference.sql); same names in the CK's table
+enum,efsh_z_test_func,EFSH,DATA,membrane_z_test_function,repo reference list (data/ut_reference.sql)
+enum,efsh_z_test_func,EFSH,DATA,particle_z_test_function,repo reference list (data/ut_reference.sql)
+flag,efsh_data,EFSH,DATA,data.flags,repo reference list (data/ut_reference.sql)
+enum,ench_type,ENCH,ENIT,enchant_type,repo reference list (data/ut_reference.sql)
+enum,ipct_data_sound_level,EXPL,DATA,sound_level,repo reference list (data/ut_reference.sql); same four names in the CK's table
+enum,perk_entry_point,PERK,DATA,entry_point,repo reference list (data/ut_reference.sql)
+enum,race_biped_object,RACE,DATA,[0].head_biped_object,repo reference list (data/ut_reference.sql)
+enum,race_biped_object,RACE,DATA,[0].hair_biped_object,repo reference list (data/ut_reference.sql)
+enum,race_biped_object,RACE,DATA,[0].shield_biped_object,repo reference list (data/ut_reference.sql)
+enum,race_biped_object,RACE,DATA,[0].body_biped_object,repo reference list (data/ut_reference.sql)
+enum,weap_anim_type,WEAP,DNAM,animation_type,repo reference list (data/ut_reference.sql); same order in the CK's table
+enum,mgef_data_resist_value,WEAP,DNAM,resist,repo reference list (data/ut_reference.sql) (actor values)
+enum,nvnm_pathing_cell_crc,NAVI,NVMI,pathing_cell_crc,repo reference list (data/ut_reference.sql)
+enum,nvnm_pathing_cell_crc,NAVM,NVNM,pathing_cell_crc_hash,repo reference list (data/ut_reference.sql)
+enum,nvnm_door_link_crc,NAVI,NVMI,door_links[n].door_crc,repo reference list (data/ut_reference.sql)
+enum,nvnm_door_link_crc,NAVM,NVNM,door_links[n].crc_hash,repo reference list (data/ut_reference.sql)
+enum,navm_edge_link_type,NAVM,NVNM,edge_links[n].type,repo reference list (data/ut_reference.sql)
+enum,cpth_camera_zoom,CPTH,DATA,,repo reference list (data/ut_reference.sql)
+enum,spel_ctda_run_on,CPTH,CTDA,run_on,repo reference list (data/ut_reference.sql) (the run-on list every condition uses)
+flag,ipct_dodt,TXST,DODT,flags,repo reference list (data/ut_reference.sql) (the same decal data as IPCT DODT)
+flag,refr_xapd,PARW,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,refr_xapd,PBAR,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,refr_xapd,PBEA,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,refr_xapd,PCON,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,refr_xapd,PFLA,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,refr_xapd,PGRE,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,refr_xapd,PHZD,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,refr_xapd,PMIS,XAPD,flags,repo reference list (data/ut_reference.sql) (the same field as REFR XAPD)
+flag,cell_xcll,CELL,LNAM,,repo reference list (data/ut_reference.sql) (the same flags as XCLL inherits)
+enum,art_object_type,ARTO,DNAM,,Creation Kit: the Art Type name table
+flag,color_playable_flags,CLFM,FNAM,,Creation Kit: the Color Form dialog's one checkbox
+flag,debris_collision_flags,DEBR,DATA,flags,Creation Kit: the debris model dialog's one checkbox
+enum,psdt_any_value,PACK,PSDT,hour,Creation Kit: the schedule's Any choice
+enum,psdt_any_value,PACK,PSDT,minute,Creation Kit: the schedule's Any choice
+enum,refr_xloc_level,REFR,XLOC,[0],repo reference list (data/ut_reference.sql)
+enum,scen_anam_type,SCEN,ANAM,type,repo reference list (data/ut_reference.sql)

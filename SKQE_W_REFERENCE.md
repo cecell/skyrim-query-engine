@@ -114,6 +114,10 @@ enumeration or a flag list take exactly the same inputs; only the names and the 
 Several values of one subrecord at once: `"field":"DATA","value":{"pos_x":10.0,"pos_z":3.0}` (each member is an
 ordinary set with every check).
 
+`describe` also prints value names (`value_names`, or `bit_names` for flags, with `names_from`) for some numbers
+`set` takes no names for, such as an effect shader's blend modes or a weapon's animation type. They are for reading:
+give `set` the number.
+
 ## Rules on values
 
 A value's spec carries the rules that apply to it (`describe` lists them). An `error` rule refuses the set with

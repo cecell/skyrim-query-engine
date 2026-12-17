@@ -566,7 +566,32 @@ void TestDescribeEdges() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// Value names (ut_value_links and the dictionary's flag lists): describe shows them; set reads none of them.
+void TestValueNames() {
+    auto spec = [](const char* type, const char* field) {
+        Value out;
+        std::string text, err;
+        CHECK(Editor::DescribeTypeField(*g_data.catalog, type, field, true, &out, &text, &err));
+        return text;
+    };
+    CHECK(spec("ARTO", "DNAM").find("value names (art_object_type): Magic Casting (0), Magic Hit Effect (1), Enchantment Effect (2)") != std::string::npos);
+    CHECK(spec("WEAP", "DNAM.animation_type").find("OneHandSword (1)") != std::string::npos);
+    CHECK(spec("EFSH", "DATA.membrane_src_blend_mode").find("Source Alpha (5)") != std::string::npos);
+    CHECK(spec("EFSH", "DATA.data.flags").find("bit names (efsh_data)") != std::string::npos);
+    CHECK(spec("NAVM", "NVNM.edge_links[n].type").find("Ledge Up (1)") != std::string::npos);
+    const std::string xloc = spec("REFR", "XLOC");  // the lock level only: one list of level names in the subrecord
+    CHECK(xloc.find("Requires Key (255)") != std::string::npos && xloc.find("Requires Key") == xloc.rfind("Requires Key"));
+    // set takes and refuses what it did before: any number of the type, no name
+    Fixture f(OneRecord("ARTO", Join({Sub("EDID", Str("A")), Sub("DNAM", U32Bytes(0))})));
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM","value":"Magic Hit Effect"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DNAM","value":9})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "DNAM") == U32Bytes(9));
+}
+
 void RunFieldModelTests() {
+    TestValueNames();
     TestUniformEnums();
     TestUniformFlags();
     TestUniformNumbers();

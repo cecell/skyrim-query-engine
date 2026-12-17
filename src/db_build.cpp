@@ -2002,6 +2002,7 @@ const char* kReferenceTables[][2] = {
     {"ut_flag_kinds", "Named flag sets; st_columns.flag_kind binds a column to one. {rt}_head name the record header flags (view record_flags_v); other sets are {rt}_{fs}, enumerations {rt}_{fs}_{field}."},
     {"ut_flag_values", "The bits of each flag set: bit number and label."},
     {"ut_stored_formats", "Stored formats of the old database's field dictionary."},
+    {"ut_value_links", "Names found for values no other link names: record type, subrecord, the value's path inside it, and the list. build-db binds a column to it only when nothing else named it."},
     {"ut_field_links", "Which field of which record type (\"*\" = any) uses which enumeration or flag set: the old database's links plus curated ones; build-db binds st_columns by these first."},
 };
 
@@ -2520,6 +2521,21 @@ UPDATE st_columns SET enum_kind = (
   WHERE k.kind_name = lower(t.record_type) || '_' || lower(st_columns.subrecord) || '_' ||
                       substr(st_columns.path, instr(st_columns.path, '.') + 1))
 WHERE kind IN ('int', 'text') AND enum_kind IS NULL AND flag_kind IS NULL AND subrecord IS NOT NULL;
+-- 3. Names found later (ut_value_links), for columns nothing above named. field is the value's path inside the
+--    subrecord ([n] for a list's index; '' when the subrecord is the value).
+UPDATE st_columns SET (enum_kind, flag_kind) = (
+  SELECT l.enum_kind, l.flag_kind FROM ut_value_links l
+  JOIN st_tables t ON t.record_type = l.record_type
+  WHERE t.table_name = st_columns.table_name AND l.subrecord = st_columns.subrecord
+    AND st_columns.path = l.subrecord || CASE WHEN l.field = '' THEN '' WHEN substr(l.field, 1, 1) = '[' THEN '' ELSE '.' END
+                          || replace(l.field, '[n]', '[]')
+  LIMIT 1)
+WHERE enum_kind IS NULL AND flag_kind IS NULL AND EXISTS (
+  SELECT 1 FROM ut_value_links l
+  JOIN st_tables t ON t.record_type = l.record_type
+  WHERE t.table_name = st_columns.table_name AND l.subrecord = st_columns.subrecord
+    AND st_columns.path = l.subrecord || CASE WHEN l.field = '' THEN '' WHEN substr(l.field, 1, 1) = '[' THEN '' ELSE '.' END
+                          || replace(l.field, '[n]', '[]'));
 -- forms.flags: the record header flags of every type (any__head; each type's own set is {rt}_head)
 UPDATE st_columns SET flag_kind = 'any__head'
 WHERE table_name = 'forms' AND column_name = 'flags';

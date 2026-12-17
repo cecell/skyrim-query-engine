@@ -1,5 +1,6 @@
 #include "edit/field_model.h"
 
+#include <climits>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -301,6 +302,9 @@ Dictionary LoadDictionary() {
         each("SELECT record_type, subrecord, leaf, enum_kind, flag_kind FROM ut_field_links", [&](sqlite3_stmt* st) {
             d.linkKinds[text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)] = {text(st, 3), text(st, 4)};
         });
+        each("SELECT record_type, subrecord, field, enum_kind, flag_kind FROM ut_value_links", [&](sqlite3_stmt* st) {
+            d.valueLinks[text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)] = {text(st, 3), text(st, 4)};
+        });
         each("SELECT k.kind_name, v.bit, v.label FROM ut_flag_values v JOIN ut_flag_kinds k ON k.id = v.fk_kind ORDER BY v.bit",
              [&](sqlite3_stmt* st) { d.flagBits[text(st, 0)].emplace_back(sqlite3_column_int(st, 1), text(st, 2)); });
         each("SELECT k.kind_name, v.position, v.label FROM ut_enum_values v JOIN ut_enum_kinds k ON k.id = v.fk_kind ORDER BY v.position",
@@ -340,6 +344,40 @@ std::string NumberText(double v, bool integral) {
     }
     return buf;
 }
+
+namespace {
+// A value's names for describe (LeafSpec::valueNames), from its ut_value_links row.
+void AddValueNames(const std::string& rt, const std::string& sig, const std::string& path, LeafSpec* s) {
+    std::string anyIndex;  // "door_links[3].door_crc" -> "door_links[n].door_crc"; a bare "[3]" is a position and stays
+    for (size_t i = 0; i < path.size(); ++i) {
+        const size_t close = path[i] == '[' && i > 0 && path[i - 1] != ']' ? path.find(']', i) : std::string::npos;
+        if (close != std::string::npos) {
+            anyIndex += "[n]";
+            i = close;
+        } else {
+            anyIndex.push_back(path[i]);
+        }
+    }
+    const Dictionary& d = Dict();
+    auto link = d.valueLinks.find(rt + "|" + sig + "|" + path);
+    if (link == d.valueLinks.end()) link = d.valueLinks.find(rt + "|" + sig + "|" + anyIndex);
+    if (link == d.valueLinks.end()) return;
+    const std::string& enumKind = link->second.first;
+    const std::string& flagKind = link->second.second;
+    if (!enumKind.empty()) {
+        auto it = d.enumValues.find(enumKind);
+        if (it == d.enumValues.end()) return;
+        s->namesFrom = enumKind;
+        for (const auto& e : it->second) s->valueNames.push_back({e.first, e.second});
+    } else if (!flagKind.empty()) {
+        auto it = d.flagBits.find(flagKind);
+        if (it == d.flagBits.end()) return;
+        s->namesFrom = flagKind;
+        for (const auto& b : it->second)
+            if (b.first < s->Bits() || s->Bits() <= 0) s->valueNames.push_back({b.first, b.second});
+    }
+}
+}  // namespace
 
 LeafSpec SpecOfPattern(const std::string& rt, const std::string& sig, const std::string& path, const Pattern* leaf) {
     LeafSpec s;
@@ -428,6 +466,7 @@ LeafSpec SpecOfPattern(const std::string& rt, const std::string& sig, const std:
         s.kind = "float";
     }
     if (s.kind == "enum" || s.kind == "flags") s.hasRange = s.hasRange && true;
+    AddValueNames(rt, sig, path, &s);
     return s;
 }
 
@@ -691,6 +730,16 @@ Value SpecJson(const LeafSpec& s, bool full) {
             j.Set(s.kind == "flags" ? "flag_count" : "option_count", Value::Int(static_cast<int64_t>(s.options.size())));
         }
     }
+    if (!s.valueNames.empty()) {
+        j.Set("names_from", Value::Str(s.namesFrom));
+        if (full) {
+            Value list = Value::List();
+            for (const auto& o : s.valueNames) list.Items().push_back(Value::List({Value::Int(o.value), Value::Str(o.label)}));
+            j.Set(Dict().flagBits.count(s.namesFrom) ? "bit_names" : "value_names", std::move(list));
+        } else {
+            j.Set("name_count", Value::Int(static_cast<int64_t>(s.valueNames.size())));
+        }
+    }
     if (const std::vector<std::string> shared = SharedLabels(s); !shared.empty()) {
         // Labels several values share: set refuses them (give the number), add / remove too for flags.
         Value list = Value::List();
@@ -760,8 +809,13 @@ std::string SpecText(const LeafSpec& s, bool full) {
         line += buf;
     }
     if (!s.options.empty()) {
-        if (full) line += "\n    " + std::string(s.kind == "flags" ? "flags" : "options") + " (" + s.from + "): " + OptionList(s.options);
+        if (full) line += "\n    " + std::string(s.kind == "flags" ? "flags" : "options") + " (" + s.from + "): " + OptionList(s.options, s.kind == "flags" ? 64 : INT_MAX);  // an enum lists every value, not only those below 64
         else line += "  " + std::to_string(s.options.size()) + (s.kind == "flags" ? " flags" : " options") + " (" + s.from + ")";
+    }
+    if (!s.valueNames.empty()) {
+        const std::string what = Dict().flagBits.count(s.namesFrom) ? "bit names" : "value names";
+        if (full) line += "\n    " + what + " (" + s.namesFrom + "): " + OptionList(s.valueNames, INT_MAX);
+        else line += "  " + std::to_string(s.valueNames.size()) + " " + what + " (" + s.namesFrom + ")";
     }
     if (s.kind == "formid") {
         std::string t;

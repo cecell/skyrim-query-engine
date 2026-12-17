@@ -24,6 +24,9 @@ struct Dictionary {
     std::map<std::string, std::pair<std::string, std::string>> linkKinds;      // "RT|FS|leaf" -> {enum kind, flag kind}
     std::map<std::string, std::vector<std::pair<int, std::string>>> flagBits;  // flag kind -> (bit, label), by bit
     std::map<std::string, std::vector<std::pair<int64_t, std::string>>> enumValues;  // enum kind -> (value, label)
+    // ut_value_links: "RT|FS|field" -> {enum kind, flag kind}. Names to show only: nothing a write accepts or refuses
+    // depends on them. field: the path inside the subrecord, a named list's index as [n].
+    std::map<std::string, std::pair<std::string, std::string>> valueLinks;
 
     // The flag list (or enumeration) bound to a value. *isEnum: an enumeration. Empty: neither. `path` is a trace
     // leaf's path ("first_person_flags", "[2].flags", "" for a whole-subrecord value).
@@ -67,6 +70,10 @@ struct LeafSpec {
     std::string from;   // where options / flag names come from: "catalogue" or the dictionary's kind
     std::vector<LeafOption> options;  // enum: its values; flags: its named bits
     std::vector<std::pair<std::string, int64_t>> aliases;  // enum: earlier names still taken
+    // Names of the value's numbers (or bits) where `options` has none, from the dictionary: describe shows them,
+    // set does not read them.
+    std::vector<LeafOption> valueNames;
+    std::string namesFrom;
     uint32_t freeBits = 0;            // unnamed_bits: the bits it may hold
     std::vector<std::string> targets;  // formid: the record types it may name (empty: any)
     bool editable = true;

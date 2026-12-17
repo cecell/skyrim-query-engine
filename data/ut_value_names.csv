@@ -1,0 +1,8 @@
+# Lists that exist only for data/ut_value_links.csv (value: an enum's number, a flag's bit).
+list_type,list,value,label,source
+enum,art_object_type,0,Magic Casting,"Creation Kit 1.7.99: name table in the program, in this order"
+enum,art_object_type,1,Magic Hit Effect,"Creation Kit 1.7.99: name table in the program, in this order"
+enum,art_object_type,2,Enchantment Effect,"Creation Kit 1.7.99: name table in the program, in this order"
+flag,color_playable_flags,0,Playable,Creation Kit 1.7.99: Color Form dialog
+flag,debris_collision_flags,0,Has Collision Data,Creation Kit 1.7.99: debris model dialog
+enum,psdt_any_value,-1,Any,Creation Kit 1.7.99: schedule combo (field validation catalog: dialog cross-check)

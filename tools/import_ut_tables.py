@@ -23,6 +23,10 @@ older name), to remove ("drop": not a value the field can hold), a new kind ("ki
 
 usage: python -I tools/import_ut_tables.py <ut export dir> data/ut_kind_names.csv data/ut_reference.sql
            [data/ut_value_fixes.csv]
+       python -I tools/import_ut_tables.py --value-names data/ut_reference.sql
+
+The second form only rewrites the block made from data/ut_value_names.csv and data/ut_value_links.csv (value
+names shown by describe and bound by build-db; they change nothing a write accepts).
 """
 import csv
 import os
@@ -118,6 +122,45 @@ def value_fixes_sql(path):
     return out
 
 
+MARK = "-- value names: data/ut_value_names.csv, data/ut_value_links.csv"
+
+
+def value_links_sql(data):
+    """The display-only value names: the lists of data/ut_value_names.csv and table ut_value_links."""
+    def rows(name):
+        with open(os.path.join(data, name), encoding="utf-8", newline="") as f:
+            return list(csv.DictReader(line for line in f if not line.startswith("#")))
+
+    out = [MARK]
+    made = set()
+    for r in rows("ut_value_names.csv"):
+        k, v, col = ("ut_flag_kinds", "ut_flag_values", "bit") if r["list_type"] == "flag" else ("ut_enum_kinds", "ut_enum_values", "position")
+        if r["list"] not in made:
+            made.add(r["list"])
+            out.append(f"INSERT INTO {k} (kind_name, description) VALUES ({sql_text(r['list'])}, NULL);")
+        out.append(f"INSERT INTO {v} (fk_kind, {col}, label) VALUES ((SELECT id FROM {k} WHERE kind_name = {sql_text(r['list'])}), "
+                   f"{int(r['value'])}, {sql_text(r['label'])});")
+    out.append("CREATE TABLE ut_value_links (record_type TEXT NOT NULL, subrecord TEXT NOT NULL, field TEXT NOT NULL,"
+               " enum_kind TEXT, flag_kind TEXT, PRIMARY KEY (record_type, subrecord, field)) WITHOUT ROWID;")
+    for r in rows("ut_value_links.csv"):
+        enum = r["list"] if r["list_type"] == "enum" else None
+        flag = r["list"] if r["list_type"] == "flag" else None
+        out.append(f"INSERT INTO ut_value_links VALUES({sql_text(r['record_type'])},{sql_text(r['subrecord'])},"
+                   f"{sql_text(r['field'])},{sql_text(enum)},{sql_text(flag)});")
+    out.append("")
+    return out
+
+
+def add_value_names(path):
+    """Rewrites only the value-names block at the end of an existing ut_reference.sql."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    text = text.split(MARK)[0].rstrip("\n") + "\n\n"
+    text += "\n".join(value_links_sql(os.path.dirname(os.path.abspath(path))))
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
 def kind_names_sql(rows):
     """Renames the kinds (data/ut_kind_names.csv) and gives a kind shared by several
     usages one copy per usage, values and all: {rt}_{fs} flag sets, {rt}_{fs}_{leaf}
@@ -141,6 +184,9 @@ def kind_names_sql(rows):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--value-names":
+        add_value_names(sys.argv[2])
+        return
     if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
     ut_dir, kind_map, out = sys.argv[1:4]
@@ -171,6 +217,7 @@ def main():
         lines.append(f"INSERT INTO ut_field_links VALUES({sql_text(rt)},{sql_text(sub)},{sql_text(leaf)},"
                      f"{sql_text(e)},{sql_text(g)});")
     lines.append("")
+    lines += value_links_sql(os.path.dirname(os.path.abspath(out)))
     with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines))
     print(f"wrote {out}: {len(lines)} lines, {len(links)} field links")
