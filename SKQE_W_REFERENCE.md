@@ -1606,12 +1606,19 @@ load before all other plugins.
 | E-08, E-09 | ONAM, the record count, the next object ID | made again; deleted temporary overrides are listed too |
 | E-10 | the ESM flag | set |
 
-**Refused** (exit 2, nothing written): a master of the plugin without the ESM flag (`plain_master`; `--with-masters` converts the whole chain
-in order, all or nothing), a missing or unreadable master, an exterior cell the game would not find in a master (wrong block or sub-block, a
-second cell on the same grid, a cell where one of its masters has another, a persistent cell that is not marked; `cell_unreachable`), a second
-persistent cell for a world (`persistent_cell`: the game keeps the first it reads and drops any other with its references), cell children it would not read (`cell_group`),
-a record twice, a bad master index, the Legendary Edition format. Also a plugin in Data that cannot be read, or has damaged records
-(`unreadable_plugin`): it may name a reference that would be lost. `--allow-unreadable` goes on and lists it.
+**Refused** (exit 2, nothing written):
+
+- `plain_master`: a master of the plugin without the ESM flag. `--with-masters` converts the whole chain in order, all or nothing.
+- `cell_unreachable`: an exterior cell the game would not find in a master (wrong block or sub-block, a second cell on the same grid, a
+  persistent cell that is not marked), or whose references it would not read: the game makes one cell for a grid and reads a master's
+  temporary references only for the cell of the plugin that loads last there. So another cell on the grid is refused when an active
+  plugin that loads later has it (a plain one always does), and when one of the plugin's masters has it.
+- `persistent_cell`: the plugin's persistent cell for a world is not the first one the game reads, or the run would have to make a second.
+  The game keeps the first and drops any other with its references.
+- `cell_group`: cell children it would not read.
+- `unreadable_plugin`: a plugin in Data that cannot be read, or has damaged records: it may name a reference that would be lost.
+  `--allow-unreadable` goes on and lists it; `check` on a flagged plugin only lists it.
+- A missing or unreadable master, damage in the plugin itself, a record twice, a bad master index, the Legendary Edition format.
 
 **Reported**, for you to judge:
 
