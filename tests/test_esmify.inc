@@ -766,6 +766,218 @@ void TestReviewed4() {
     }
 }
 
+// The fifth review's findings (2026-12-17): the plugin is converted before it is switched on.
+void TestReviewed5() {
+    int rc = -1;
+    auto tamriel = [](const Bytes& kids) { return Top("WRLD", World(0xD3C, "Tamriel", kids)); };
+    auto persistentCell = [](uint32_t id, const Bytes& kids) {
+        return Join({Rec("CELL", 0x400, id, Join({Sub("DATA", Bytes{2, 0}), Sub("XCLC", Xclc(0, 0))})), Group(id, 6, Group(id, 8, kids))});
+    };
+    auto order = [](const Fixture& f, const char* text) { WriteText(f.temp / L"lo.txt", text); };
+    auto fresh = [](const Fixture& f) {
+        std::error_code ec;
+        std::filesystem::remove_all(f.out, ec);
+    };
+    auto verify = [](const Fixture& f, const EsmifyAnalysis& plan, const std::vector<std::string>& late, const std::vector<std::string>& early = {}) {
+        std::string all;
+        for (const auto& x : VerifyEsmified((f.data / L"Test.esp").wstring(), (f.data / L"Test.esp").wstring(), plan, EsmifyHeaders({}, f.data.wstring()), g_catalog, late, early).problems) all += x + "\n";
+        return all;
+    };
+    const Bytes ref = Ref("REFR", 0, 0x01000801, kRock), ref2 = Ref("REFR", 0, 0x02000801, kRock);
+    {
+        // The grid rule. Plain plugins load after it wherever it goes.
+        Fixture f(L"skqeedit_esmify_r5grid");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000820, 40, -3, ref))})));
+        WriteBytes(f.data / L"P.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000830, 40, -3, Ref("REFR", 0, 0x01000831, kRock)))})));
+        for (const char* o : {"*P.esp\n", "*P.esp\nTest.esp\n", "Test.esp\n*P.esp\n"}) {
+            order(f, o);
+            const std::string t = f.Run(L"run", &rc);
+            CHECK(rc == 2 && Has(t, "P.esp loads after Test.esp, whose references there would be lost") && Has(t, "judged as if it were switched on"));
+        }
+        // One that is not active itself.
+        order(f, "*Test.esp\n");
+        std::string t = f.Run(L"plan", &rc, L"--out-plan \"" + (f.temp / L"plan").wstring() + L"\"");
+        CHECK(rc == 0 && Has(t, "if it is switched on, it loads after Test.esp, whose references there are then lost"));
+        // Neither of the two says which one comes first: a master, and no line for the plugin.
+        std::error_code ec;
+        std::filesystem::remove(f.data / L"P.esp", ec);
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000840, 40, -3, Ref("REFR", 0, 0x01000841, kRock)))})));
+        order(f, "*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "whether it will load before or after M.esm is not known: the one of the two that loads first loses its references there"));
+        fresh(f);
+        // With a line its place is known.
+        order(f, "Test.esp\n*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "M.esm loads after Test.esp") && Has(t, "at its line in plugins.txt"));
+        order(f, "*M.esm\nTest.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "those in M.esm's cell are lost once Test.esp is switched on"));
+        fresh(f);
+        // A master that has the plugin as a master loads after it in any case.
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm", "Test.esp"}, 1), tamriel(GridCell(0x02000840, 40, -3, Ref("REFR", 0, 0x02000841, kRock)))})));
+        order(f, "*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "M.esm loads after Test.esp"));
+        // The plugin's own master: whose references are lost.
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000840, 40, -3, Ref("REFR", 0, 0x01000841, kRock)))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "M.esm"}), tamriel(GridCell(0x02000820, 40, -3, ref2))})));
+        order(f, "*M.esm\n*Test.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "the references lost are those of its master M.esm"));
+    }
+    {
+        // A plain plugin's own references do not depend on the cell: R.esp, the last, has Test.esp's cell.
+        Fixture f(L"skqeedit_esmify_r5plain");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000820, 40, -3, ref))})));
+        WriteBytes(f.data / L"P.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000830, 40, -3))})));
+        WriteBytes(f.data / L"R.esp", TrueCount(Join({Tes4({"Skyrim.esm", "Test.esp"}), tamriel(GridCell(0x01000820, 40, -3))})));
+        order(f, "*Test.esp\n*P.esp\n*R.esp\n");
+        const std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "P.esp is a plain plugin: its own references are made when the game starts") && !Has(t, "are lost"));
+        // The verifier finds the last one for itself: with R.esp nothing is lost, without it everything there is.
+        CHECK(!Has(verify(f, {}, {"Skyrim.esm", "Test.esp", "P.esp", "R.esp"}), "a cell where"));
+        CHECK(Has(verify(f, {}, {"Skyrim.esm", "Test.esp", "P.esp"}), "Test.esp:000820: a cell where P.esp, which loads after it, has another"));
+        CHECK(!Has(verify(f, {}, {"Skyrim.esm", "P.esp", "Test.esp"}), "a cell where"));
+        // Lost only when the plugin comes early: the plan has to say so.
+        const std::vector<std::string> late = {"Skyrim.esm", "P.esp", "Test.esp"}, early = {"Skyrim.esm", "Test.esp", "P.esp"};
+        CHECK(Has(verify(f, {}, late, early), "a cell where P.esp"));
+        EsmifyAnalysis plan;
+        plan.items.push_back({"E-21", "report", "", "Test.esp:000820", "CELL", "", "P.esp", false});
+        CHECK(!Has(verify(f, plan, late, early), "a cell where"));
+        CHECK(Has(verify(f, plan, early), "a cell where P.esp"));  // what is certain is never only told
+        CHECK(Has(verify(f, plan, {"Skyrim.esm", "P.esp"}), "no place in the load order"));
+        // check: a clash of the two is no fault that run could repair.
+        std::error_code ec;
+        std::filesystem::remove(f.data / L"R.esp", ec);
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000820, 40, -3, ref))})));
+        order(f, "*P.esp\n*Test.esp\n");
+        const std::string u = f.Run(L"check", &rc);
+        CHECK(rc == 0 && Has(u, "whose references there are lost; esmify does not repair that") && Has(u, "a clash of the two, not a fault of Test.esp") && !Has(u, "esmify run repairs"));
+        CHECK(Has(verify(f, {}, {"Skyrim.esm", "Test.esp", "P.esp"}), "a cell where P.esp"));  // (and it has to be told)
+        CHECK(!Has(verify(f, plan, {"Skyrim.esm", "Test.esp", "P.esp"}), "a cell where P.esp"));
+        // Without a load order nobody knows what is active: said all the same.
+        {
+            const auto d = Opened(f.data / L"Test.esp");
+            Editor ed(d.get(), &g_data);
+            ed.SetDataFolder(f.data.wstring());
+            EsmifyContext ctx;
+            ctx.headers = EsmifyHeaders({}, f.data.wstring());
+            EsmifyAnalysis a;
+            AnalyseEsmify(ed, ctx, &a);
+            CHECK(std::any_of(a.items.begin(), a.items.end(), [](const EsmifyItem& i) { return i.rule == "E-21" && Has(i.what, "No load order is known; if both are active, it loads after Test.esp"); }));
+        }
+        // What run refuses, check does not promise to have repaired.
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(Join({GridCell(0x01000820, 40, -3, ref), GridCell(0x01000822, 40, -3)}))})));
+        const std::string w = f.Run(L"check", &rc);
+        CHECK(rc == 2 && Has(w, "something wrong that esmify run does not repair") && !Has(w, "esmify run repairs"));
+        // M.esm brings its plain master P.esp up with it: of the two that come before, M.esm is the one that loses something.
+        fresh(f);
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm", "P.esp"}, 1), tamriel(GridCell(0x02000840, 40, -3))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000820, 40, -3, ref))})));
+        order(f, "*M.esm\n*P.esp\n*Test.esp\n");
+        const std::string y = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(y, "those in M.esm's cell are lost, as they are today"));
+    }
+    {
+        // The records it stops winning, for a plugin that is not active: Other.esp has the rock and 000913.
+        Fixture f(L"skqeedit_esmify_r5lost");
+        order(f, "*Other.esp\n");
+        std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "Test.esp is not active: judged as if it were switched on, the last in plugins.txt") && Has(t, "    Other.esp: ") && !Has(t, "not judged"));
+        // A master's place against it is open, so is who wins.
+        fresh(f);
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("STAT", Stat(kRock, "Rock", 40))})));
+        order(f, "*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "M.esm has 1 of the plugin's record(s) too") && Has(t, "the one of the two that loads last wins them") && Has(t, "no record changes its winner"));
+        // Its line decides: before M.esm it loses the rock.
+        fresh(f);
+        order(f, "Test.esp\n*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && !Has(t, "of the plugin's record(s) too") && Has(t, "    M.esm: 1 different"));
+        // A list of overrides without the records.
+        fresh(f);
+        WriteBytes(f.data / L"M.esm", TrueCount(Tes4({"Skyrim.esm", "Test.esp"}, 1, Sub("ONAM", Ids({0x01000827})))));
+        order(f, "*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "Run rebuild-onam on M.esm"));
+        // The copy of the world's persistent cell hides no change of a plain plugin: that one loads later.
+        fresh(f);
+        WriteBytes(f.data / L"P.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(Rec("CELL", 0x400, 0xA00, Join({Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))})))})));
+        order(f, "*P.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && !Has(t, "the copy wins over"));
+    }
+    {
+        // The first persistent cell. W.esm's world has none; Test.esp has one and references that go into it, M.esm has another.
+        Fixture f(L"skqeedit_esmify_r5first");
+        auto own = [](const Bytes& kids) { return Top("WRLD", World(0x01000840, "Own", kids)); };
+        const Bytes grid = GridCell(0x02000841, 0, 0, Join({Ref("REFR", 0, 0x02000801, kRock), Ref("REFR", 0, 0x02000802, kRock, Sub("XLKR", Ids({0, 0x02000801})))}));
+        WriteBytes(f.data / L"W.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), own({})})));
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm"}, 1), own(persistentCell(0x02000830, Ref("REFR", 0x400, 0x02000831, kRock)))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm"}), own(Join({persistentCell(0x02000850, Ref("REFR", 0x400, 0x02000851, kRock)), grid}))})));
+        order(f, "*W.esm\n*M.esm\nTest.esp\n");
+        std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "has a persistent cell in M.esm, which loads before the plugin's own"));
+        order(f, "*W.esm\n*M.esm\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "this run puts references into the latter") && Has(t, "before or after M.esm is not known"));
+        // The verifier, on the finished file: M.esm's is first in one order and not in the other.
+        EsmifyAnalysis plan;
+        plan.persist = {0x02000801};
+        auto judged = [&](const std::vector<std::string>& late) {
+            std::string all;
+            for (const auto& x : VerifyEsmified((f.data / L"Test.esp").wstring(), (f.out / L"Test.esp").wstring(), plan, EsmifyHeaders({}, f.data.wstring()), g_catalog, late).problems) all += x + "\n";
+            return all;
+        };
+        CHECK(Has(judged({"Skyrim.esm", "W.esm", "M.esm", "Test.esp"}), "a persistent cell where M.esm, which loads before it, has another"));
+        CHECK(!Has(judged({"Skyrim.esm", "W.esm", "Test.esp", "M.esm"}), "a persistent cell where"));
+        // The plugin uses the cell of a master of its own, and another plugin's is read before that one's.
+        fresh(f);
+        WriteBytes(f.data / L"W2.esm", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm"}, 1), own(persistentCell(0x02000860, Ref("REFR", 0x400, 0x02000861, kRock)))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm", "W2.esm"}), own(GridCell(0x03000841, 0, 0, Join({Ref("REFR", 0, 0x03000801, kRock), Ref("REFR", 0, 0x03000802, kRock, Sub("XLKR", Ids({0, 0x03000801})))})))})));
+        order(f, "*W.esm\n*M.esm\n*W2.esm\n*Test.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "has a persistent cell in M.esm, which loads before the plugin's own"));
+        order(f, "*W.esm\n*W2.esm\n*M.esm\n*Test.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "has another persistent cell in M.esm"));
+        // The only other one is that of a master that is not active.
+        fresh(f);
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm", "W2.esm"}), own(persistentCell(0x03000850, Ref("REFR", 0x400, 0x03000851, kRock)))})));
+        order(f, "*W.esm\n*Test.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "W2.esm is not active; once it is, its cell may be the first"));
+    }
+    {
+        // A master that is not active is not read first; with the plugin itself switched off, both are judged as switched on.
+        Fixture f(L"skqeedit_esmify_r5inactive");
+        WriteBytes(f.data / L"M2.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(persistentCell(0x01000830, Ref("REFR", 0x400, 0x01000831, kRock)))})));
+        std::filesystem::rename(f.data / L"M2.esm", f.data / L"A.esm");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"A.esm", "Skyrim.esm"}), Top("WRLD", World(0x01000D3C, "Tamriel", persistentCell(0x01000A00, Ref("REFR", 0x400, 0x02000801, 0x01000A01))))})));
+        order(f, "*Test.esp\n");
+        std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "A.esm is not active; once it is, its cell may be the first"));
+        fresh(f);
+        // (Skyrim.esm is always the first)
+        order(f, "*Other.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "has another persistent cell in the plugin's master A.esm") && !Has(t, "A.esm is not active"));
+    }
+    {
+        // Many plugins with the same referrer: the one named does not change from run to run.
+        Fixture f(L"skqeedit_esmify_r5same");
+        for (char c = 'A'; c <= 'L'; ++c) {
+            const std::wstring name = std::wstring(1, static_cast<wchar_t>(c)) + L"x.esp";
+            WriteBytes(f.data / name, TrueCount(Join({Tes4({"Test.esp", "Dep.esp"}), Top("ACTI", Rec("ACTI", 0, 0x01000800, Join({Sub("EDID", Str("Lever")), Sub("VMAD", Vmad(0x00000801))})))})));
+        }
+        bool same = true;
+        for (int i = 0; i < 6; ++i) same = same && Has(f.Run(L"run", &rc, L"--dry-run"), "ACTI Dep.esp:000800 Lever, in Ax.esp, names it");
+        CHECK(same);
+    }
+}
+
 // A plugin that got the flag and nothing else: check says what is missing, run repairs it.
 void TestRepair() {
     Fixture f(L"skqeedit_esmify_repair");
@@ -938,6 +1150,7 @@ void RunEsmifyTests() {
     TestReviewed2();
     TestReviewed3();
     TestReviewed4();
+    TestReviewed5();
     TestRepair();
     TestRollback();
     TestVerifier();

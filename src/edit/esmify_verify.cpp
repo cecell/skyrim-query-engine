@@ -4,9 +4,11 @@
 #include "edit/esmify.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <set>
+#include <thread>
 #include <tuple>
 
 #include "plugin.h"
@@ -238,7 +240,7 @@ EsmifyVerify ReadAsMasterCheck(const std::wstring& path, const PatternCatalog& c
 }
 
 EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& staged, const EsmifyAnalysis& plan, const std::vector<EsmifyHeader>& headers,
-                            const PatternCatalog& catalog, const std::vector<std::string>& order) {
+                            const PatternCatalog& catalog, const std::vector<std::string>& order, const std::vector<std::string>& early) {
     EsmifyVerify v;
     std::string why;
     const auto a = Plugin::Open(input, catalog, &why);
@@ -417,6 +419,103 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
                 cells[{world.first, world.second, std::get<1>(place), std::get<2>(place)}] = cell;
             }
         }
+        auto placeOf = [](const std::vector<std::string>& in, const std::string& n) {  // from 1; 0: not there
+            const auto it = std::find_if(in.begin(), in.end(), [&](const std::string& o) { return LowerOf(o) == LowerOf(n); });
+            return it == in.end() ? size_t{0} : static_cast<size_t>(it - in.begin()) + 1;
+        };
+
+        // Every active plugin, not only the masters. For a grid each plugin's cell there is read into the one cell, in load order, and the
+        // last one's FormID stays: when it is another than this plugin's, its references there are skipped. For a world the first persistent
+        // cell read stays: what the run put into another one is dropped. `early` is the other end of the places the plugin may get: what is
+        // lost at one end only has to be told, and so has a grid loss that was there before the run (a plugin that was flagged already).
+        if (!order.empty() && (!cells.empty() || !worldCells.empty())) {
+            const std::string me = LowerOf(b->nameUtf8());
+            std::set<std::string> worldOwners;
+            for (const auto& [place, cell] : cells) worldOwners.insert(std::get<0>(place));
+            for (const auto& [world, cell] : worldCells) worldOwners.insert(world.first);
+            using Form = std::pair<std::string, uint32_t>;
+            struct Other {
+                std::string name;
+                std::map<std::tuple<std::string, uint32_t, int32_t, int32_t>, Form> cells;
+                std::map<Form, Form> worldCells;
+            };
+            std::vector<Other> all(order.size());
+            std::atomic<size_t> next{0};
+            auto work = [&] {
+                for (size_t i; (i = next++) < order.size();) {
+                    Other& o = all[i];
+                    o.name = order[i];
+                    const auto h = std::find_if(headers.begin(), headers.end(), [&](const EsmifyHeader& x) { return LowerOf(x.name) == LowerOf(o.name); });
+                    if (LowerOf(o.name) == me || h == headers.end() || !h->readable) continue;
+                    if (!worldOwners.count(LowerOf(o.name)) && std::none_of(h->masters.begin(), h->masters.end(), [&](const std::string& x) { return worldOwners.count(LowerOf(x)) != 0; })) continue;
+                    std::string e;
+                    const auto p = Plugin::Open(h->path, catalog, &e);
+                    if (!p) continue;  // (the analysis has said so)
+                    std::vector<std::string> owners = p->mastersUtf8();
+                    owners.push_back(p->nameUtf8());
+                    for (auto& x : owners) x = LowerOf(x);
+                    const CellsOf theirs = ReadCells(*p);
+                    for (const auto& [place, cell] : theirs.grid) {
+                        const Form w = key(owners, std::get<0>(place));
+                        const std::tuple<std::string, uint32_t, int32_t, int32_t> at{w.first, w.second, std::get<1>(place), std::get<2>(place)};
+                        if (cells.count(at)) o.cells[at] = key(owners, cell);
+                    }
+                    for (const auto& [world, cell] : theirs.persistent)
+                        if (worldCells.count(key(owners, world))) o.worldCells.emplace(key(owners, world), key(owners, cell));
+                }
+            };
+            std::vector<std::thread> pool;
+            for (size_t t = 1; t < std::min<size_t>(order.size(), std::max(1u, std::min(16u, std::thread::hardware_concurrency()))); ++t) pool.emplace_back(work);
+            work();
+            for (auto& t : pool) t.join();
+
+            auto told = [&](const std::string& form, const std::string& plugin) {
+                return std::any_of(plan.items.begin(), plan.items.end(), [&](const EsmifyItem& i) { return i.rule == "E-21" && i.form == form && i.what.find(plugin) != std::string::npos; });
+            };
+            const std::string low = LowerOf(a->nameUtf8());
+            const std::string end = low.size() > 4 ? low.substr(low.size() - 4) : std::string();
+            const bool flaggedBefore = (a->header().flags & 1) || end == ".esm" || end == ".esl";
+            std::set<uint32_t> filled;  // the persistent cells the run put references into
+            for (uint32_t id : after.order)
+                if (moved(id) && !after.around[after.nodeOf.at(id)].empty()) filled.insert(after.around[after.nodeOf.at(id)].back().label);
+            std::vector<const std::vector<std::string>*> orders{&order};
+            if (!early.empty()) orders.push_back(&early);
+            // Who takes it, in each of the orders ("" nobody): in all of them it is lost, in one it may be.
+            std::map<uint32_t, std::vector<std::string>> gridLost, worldLost;  // cell ->
+            std::map<uint32_t, std::set<std::string>> worldForms;              // a persistent cell -> its world, as the plan names it
+            for (const auto* in : orders) {
+                const size_t mine = placeOf(*in, me);
+                if (!mine) {
+                    v.problems.push_back("the plugin has no place in the load order it was checked against");
+                    break;
+                }
+                std::vector<size_t> at;
+                for (const Other& o : all) at.push_back(placeOf(*in, o.name));
+                for (const auto& [place, cell] : cells) {
+                    size_t last = SIZE_MAX, lastAt = mine;
+                    for (size_t i = 0; i < all.size(); ++i)
+                        if (at[i] > lastAt && all[i].cells.count(place)) last = i, lastAt = at[i];
+                    if (last != SIZE_MAX && all[last].cells.at(place) != key(mineOwners, cell)) gridLost[cell].push_back(all[last].name);
+                }
+                for (const auto& [world, cell] : worldCells) {
+                    if (!filled.count(cell)) continue;
+                    size_t first = SIZE_MAX, firstAt = mine;
+                    for (size_t i = 0; i < all.size(); ++i)
+                        if (at[i] && at[i] < firstAt && all[i].worldCells.count(world)) first = i, firstAt = at[i];
+                    if (first == SIZE_MAX || all[first].worldCells.at(world) == key(mineOwners, cell)) continue;
+                    worldLost[cell].push_back(all[first].name);
+                    for (uint32_t i = 0; i < mineOwners.size(); ++i)
+                        if (mineOwners[i] == world.first) worldForms[cell].insert(b->FormKey(i << 24 | world.second));
+                }
+            }
+            for (const auto& [cell, who] : gridLost)
+                if ((who.size() == orders.size() && !flaggedBefore) || !told(b->FormKey(cell), who.front()))
+                    problem(cell, "a cell where " + who.front() + ", which loads after it, has another: the game would not read the references of this one");
+            for (const auto& [cell, who] : worldLost)
+                if (who.size() == orders.size() || std::none_of(worldForms[cell].begin(), worldForms[cell].end(), [&](const std::string& w) { return told(w, who.front()); }))
+                    problem(cell, "a persistent cell where " + who.front() + ", which loads before it, has another: the game would drop the references put into this one");
+        }
+
         // In load order: the first master with a persistent cell for a world decides.
         std::vector<std::string> inOrder = masters;
         std::stable_sort(inOrder.begin(), inOrder.end(), [&](const std::string& x, const std::string& y) {
@@ -438,6 +537,7 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
             if (!cells.empty() || !worldCells.empty()) {
                 const CellsOf theirs = ReadCells(*p);
                 for (const auto& [world, cell] : theirs.persistent) {
+                    if (!order.empty() && !placeOf(order, m)) break;  // not active: it is not read
                     const auto w = key(owners, world);
                     const auto c = worldCells.find(w);
                     if (c != worldCells.end() && decided.insert(w).second && key(mineOwners, c->second) != key(owners, cell))

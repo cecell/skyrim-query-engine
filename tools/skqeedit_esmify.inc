@@ -92,11 +92,22 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
     skqe::BuildOptions bo;
     bo.data = opt.data;
     bo.loadOrderFile = file;
-    std::vector<std::string> missing, active;
-    const std::vector<std::string> order = skqe::LoadOrder(bo, &present, error, &missing);
-    if (!error->empty() || !skqe::ReadPluginsTxt(file, &active, error)) return false;
+    std::vector<std::string> missing;
+    std::vector<std::string> order = skqe::LoadOrder(bo, &present, error, &missing);
+    if (!error->empty()) return false;
     std::map<std::string, int> rank;
-    for (size_t i = 0; i < active.size(); ++i) rank.emplace(Lower(active[i]), static_cast<int>(i));
+    {
+        // Every line has its place, that of a plugin that is switched off too.
+        std::string text, line;
+        ReadFileText(file, &text);
+        if (text.rfind("\xEF\xBB\xBF", 0) == 0) text.erase(0, 3);
+        std::istringstream lines(text);
+        for (int i = 0; std::getline(lines, line); ++i) {
+            while (!line.empty() && isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+            if (!line.empty() && line[0] == '*') line.erase(0, 1);
+            if (!line.empty() && line[0] != '#') rank.emplace(Lower(line), i);
+        }
+    }
     // (what the list names before plugins.txt's plugins keeps its place even when plugins.txt names it too)
     for (const char* base : {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"}) rank.erase(base);
     {
@@ -110,8 +121,24 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
         }
     }
     const auto names = NamesOf(headers);
+    // A plugin that is not active is usually about to be: it gets the place it will have, its masters too.
+    std::set<std::string> active;
+    for (const auto& n : order) active.insert(Lower(n));
+    ctx->assumed = !active.count(Lower(name));
+    const bool known = !ctx->assumed || rank.count(Lower(name)) != 0;
+    std::map<std::string, int> early = rank;
+    std::function<void(const std::string&)> add = [&](const std::string& n) {
+        const auto h = names.find(Lower(n));
+        if (h == names.end() || !active.insert(Lower(n)).second) return;
+        for (const auto& m : h->second->masters) add(m);
+        order.push_back(h->second->name);
+        rank.emplace(Lower(n), INT_MAX);
+        early.emplace(Lower(n), -1);  // (behind the base plugins: the sort keeps their order)
+    };
+    if (ctx->assumed) add(name);
     ctx->oldOrder = skqe::edit::EsmifyGameOrder(order, rank, names, {});
     ctx->newOrder = skqe::edit::EsmifyGameOrder(order, rank, names, {Lower(name)});
+    if (!known) ctx->earlyOrder = skqe::edit::EsmifyGameOrder(order, early, names, {Lower(name)});
     ctx->haveOrder = true;
     return true;
 }
@@ -254,7 +281,7 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
         t.failure = res && !res->ok ? res->code + ": " + res->message : r.json.substr(0, 400);
         return 2;
     }
-    t.verify = skqe::edit::VerifyEsmified(t.input, o.out, t.found, ctx.headers, job.cat, ctx.newOrder);
+    t.verify = skqe::edit::VerifyEsmified(t.input, o.out, t.found, ctx.headers, job.cat, ctx.newOrder, ctx.earlyOrder);
     if (t.verify.problems.empty()) {
         // The same rules on the finished file: nothing may be left. (With --dry-run and plan the staging folder is in the overlays too.)
         EsmifyContext again = ctx;
@@ -337,6 +364,7 @@ std::string ReportOf(const Target& t, size_t most) {
     if (t.staged && !a.wasMaster) r += "   E-10 the ESM flag, last\n";
     if (!a.NeedsWork() && !a.Refused() && t.failure.empty()) r += "  Nothing to do: everything a master needs is in place.\n";
     if (a.orderJudged) {
+        if (!a.orderNote.empty()) r += "  " + a.orderNote + ".\n";
         std::map<std::string, std::pair<size_t, size_t>> by;  // winner -> differing, equal
         for (const auto& l : a.losses) (l.same ? by[l.winner].second : by[l.winner].first)++;
         size_t differ = 0;
@@ -399,6 +427,7 @@ Value ReportJson(const Job& job) {
         v.Set("scripts_read", I(static_cast<int64_t>(t.scripts)));
         v.Set("configs_read", I(static_cast<int64_t>(t.configs)));
         v.Set("load_order_judged", B(a.orderJudged));
+        if (!a.orderNote.empty()) v.Set("load_order_note", S(a.orderNote));
         size_t differ = 0;
         for (const auto& l : a.losses) differ += !l.same;
         v.Set("records_lost", I(static_cast<int64_t>(a.losses.size())));
@@ -569,10 +598,18 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         return 2;
     }
     // What is only likely (E-06), or what only other plugins, scripts and configs ask for, does not make a flagged plugin a broken one.
-    size_t others = 0;
-    for (const auto& i : t.found.items) others += i.action == "fix" && i.fromOthers;
+    size_t others = 0, clashes = 0;
+    for (const auto& i : t.found.items) {
+        others += i.action == "fix" && i.fromOthers;
+        clashes += i.action == "report" && i.rule == "E-21" && i.fromOthers;
+    }
     const bool bad = rc || std::any_of(t.found.items.begin(), t.found.items.end(), [](const EsmifyItem& i) { return i.action == "fix" && i.rule != "E-06" && !i.fromOthers; });
-    Say("esmify check: %s %s\n", t.name.c_str(), bad ? "has the ESM flag without everything it needs: esmify run repairs what is marked as fixed" : "has what a master needs of its own");
+    const bool stuck = t.found.Refused() || !t.failure.empty();
+    Say("esmify check: %s %s\n", t.name.c_str(),
+        stuck ? "has the ESM flag and something wrong that esmify run does not repair: put that right first"
+        : bad ? "has the ESM flag without everything it needs: esmify run repairs what is marked as fixed"
+              : "has what a master needs of its own");
+    if (clashes) Say("  %zu cell(s) above lose their references to a plugin that loads later: a clash of the two, not a fault of %s, and esmify run does not repair it\n", clashes, t.name.c_str());
     if (others) Say("  %zu reference(s) above are asked for only by other plugins, scripts or configs: not a fault of %s, and esmify run makes them persistent\n", others, t.name.c_str());
     if (!bad && std::any_of(t.found.items.begin(), t.found.items.end(), [](const EsmifyItem& i) { return i.rule == "E-06"; }))
         Say("  (the unique actors above are a recommendation: esmify run makes them persistent)\n");

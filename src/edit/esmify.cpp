@@ -196,7 +196,7 @@ struct Holders {
     // Grid cells of the plugin's worlds in the other plugins, as the game finds them: (world, x, y) -> the cell (its FormID as the plugin
     // stores it), in load order.
     struct GridCell {
-        int at;  // place in the load order; -1: a master that is not active; kInactive: another plugin that is not
+        int at;  // place in the load order; -1: a master that is not active; kInactive: another plugin that is not (or no order is known)
         uint32_t cell;
         std::string plugin;
         bool master;
@@ -206,7 +206,7 @@ struct Holders {
     std::map<std::tuple<uint32_t, int32_t, int32_t>, std::vector<GridCell>> grid;
     // The persistent cells other plugins have in the plugin's worlds, in load order.
     struct WorldCell {
-        int at;  // place in the load order
+        int at;  // place in the load order; -1: a master that is not active (every one of them when no order is known)
         uint32_t cell;
         std::string plugin;
     };
@@ -290,7 +290,7 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
         if (std::none_of(order.begin(), order.end(), [&](const std::string& n) { return LowerOf(n) == LowerOf(m); })) order.push_back(m);
     // And every other plugin, for its cells alone: it may be switched on.
     const size_t judged = order.size();
-    if (ctx.haveOrder && !gridWorlds.empty()) {
+    if (!gridWorlds.empty()) {
         std::set<std::string> known{LowerOf(self)};
         for (const auto& n : order) known.insert(LowerOf(n));
         for (const auto& [low, h] : headers)
@@ -334,7 +334,7 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
         for (uint32_t v : listed)
             if (at >= 0 && v != UINT32_MAX && forms.count(v) && !held.count(v)) out->onamOnly[v].push_back(static_cast<int>(i));
     });
-    for (auto& [v, list] : out->of) std::stable_sort(list.begin(), list.end(), [](const Holder& a, const Holder& b) { return a.at < b.at; });
+    for (auto& [v, list] : out->of) std::stable_sort(list.begin(), list.end(), [](const Holder& a, const Holder& b) { return a.at != b.at ? a.at < b.at : a.plugin < b.plugin; });
     for (auto& [v, list] : out->onamOnly) std::sort(list.begin(), list.end());
     for (auto& [place, list] : out->grid) std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.at != b.at ? a.at < b.at : a.plugin < b.plugin; });
     for (auto& [world, list] : out->worldCells) std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.at != b.at ? a.at < b.at : a.plugin < b.plugin; });
@@ -487,7 +487,10 @@ struct Analysis {
     const std::string self, selfLow;
     const HeaderMap headers;
     Walked w;
-    std::map<std::string, int> newPlace;  // lower-case plugin name -> its place in the load order after the run
+    // Lower-case plugin name -> its place in the load order after the run; the two differ when the plugin's own place is not known
+    // (EsmifyContext::earlyOrder).
+    std::map<std::string, int> newPlace, earlyPlace;
+    enum class When { Before, After, Either };
     std::unordered_map<uint32_t, const Spot*> refs;
     Holders holders;
     struct Reason {
@@ -517,6 +520,19 @@ struct Analysis {
     bool MineOrMasters(const std::string& plugin) const {
         const std::string low = LowerOf(plugin);
         return low == selfLow || std::any_of(masters.begin(), masters.end(), [&](const std::string& m) { return LowerOf(m) == low; });
+    }
+
+    // Does an active plugin load before or after this one, once this one is a master?
+    When Loads(const std::string& plugin) const {
+        auto after = [&](const std::map<std::string, int>& place) {
+            const auto it = place.find(LowerOf(plugin)), me = place.find(selfLow);
+            return it != place.end() && me != place.end() && it->second > me->second;
+        };
+        const bool late = after(newPlace), early = after(earlyPlace);
+        return late && early ? When::After : late || early ? When::Either : When::Before;
+    }
+    std::string PlaceUnknown(const std::string& plugin) const {
+        return self + " is not active and has no line in plugins.txt, so whether it will load before or after " + plugin + " is not known";
     }
 
     void Masters() {
@@ -576,30 +592,48 @@ struct Analysis {
             if (other == holders.grid.end()) continue;
             // The game makes one cell for a grid, loads every active plugin's record for it in load order, plain plugins too, and the cell ends up
             // with the last one's FormID. Only master-flagged plugins whose cell has that FormID then get their temporary references read.
-            const Holders::GridCell *last = nullptr, *ofMaster = nullptr, *another = nullptr, *inactive = nullptr;
-            int lastAt = INT_MIN;
-            for (const auto& cell : other->second) {
-                const bool mineToo = MineOrMasters(cell.plugin);
-                const auto at = newPlace.find(LowerOf(cell.plugin));
-                if (cell.at == Holders::kInactive) {
-                    if (cell.cell != id && !inactive) inactive = &cell;
-                    continue;
+            auto isActive = [&](const Holders::GridCell& g) { return g.at >= 0; };
+            // The cell that stays, when a plugin that loads after this one has the last and it is another than this one's.
+            auto beatenIn = [&](const std::map<std::string, int>& place) {
+                const auto me = place.find(selfLow);
+                const Holders::GridCell* last = nullptr;
+                int lastAt = me == place.end() ? INT_MAX : me->second;
+                for (const auto& g : other->second) {
+                    const auto at = isActive(g) ? place.find(LowerOf(g.plugin)) : place.end();
+                    if (at != place.end() && at->second > lastAt) last = &g, lastAt = at->second;
                 }
-                if (cell.at < 0 && !mineToo) continue;
-                const int place = at == newPlace.end() ? -1 : at->second;
-                if (place > lastAt) last = &cell, lastAt = place;
-                if (cell.cell == id) continue;
-                if (mineToo && !ofMaster) ofMaster = &cell;
-                if (!another) another = &cell;
+                return last && last->cell != id ? last : nullptr;
+            };
+            const Holders::GridCell *ofMaster = nullptr, *another = nullptr, *inactive = nullptr;
+            for (const auto& g : other->second) {
+                if (g.cell == id) continue;
+                if (MineOrMasters(g.plugin)) ofMaster = ofMaster ? ofMaster : &g;
+                else if (!isActive(g)) inactive = inactive ? inactive : &g;
+                else if (!another || (g.master && !another->master)) another = &g;  // (a master's is the one that loses something)
             }
-            auto named = [&](const Holders::GridCell& g) { return g.plugin + " has another cell (" + g.key + ")"; };
+            const Holders::GridCell *beaten = beatenIn(newPlace), *perhaps = beatenIn(earlyPlace);
+            auto begin = [&](const Holders::GridCell& g) { return "is at grid " + grid + ", where " + g.plugin + " has another cell (" + g.key + ")"; };
+            auto tell = [&](const std::string& text, bool others = false) { Add("E-21", "report", Key(id), "CELL", Edid(*c.node), text, "", others); };
             const std::string one = ". The game makes one cell for a grid and reads a master's temporary references only for the cell of the plugin that loads last there";
-            const auto me = newPlace.find(selfLow);
-            const bool beaten = last && last->cell != id && me != newPlace.end() && lastAt > me->second;
-            if (beaten) unreachable("is at grid " + grid + ", where " + named(*last) + one + ". " + last->plugin + " loads after " + self + ", whose references there would be lost");
-            else if (ofMaster) unreachable("is at grid " + grid + ", where " + named(*ofMaster) + one + ", here " + self + "'s: those in " + ofMaster->plugin + "'s cell are lost. Put this plugin's references into that cell instead");
-            else if (another) Add("E-21", "report", Key(id), "CELL", Edid(*c.node), "is at grid " + grid + ", where " + named(*another) + one + ", here " + self + "'s: those in " + another->plugin + "'s cell are lost, as they are today");
-            else if (inactive) Add("E-21", "report", Key(id), "CELL", Edid(*c.node), "is at grid " + grid + ", where " + named(*inactive) + ". It is not active; if it is switched on, the references of one of the two there are lost");
+            if (beaten && out.wasMaster) {
+                // An affair of two plugins, and as it is already: a run on this one makes it neither better nor worse.
+                tell(begin(*beaten) + one + ". " + beaten->plugin + " loads after " + self + ", whose references there are lost; esmify does not repair that", true);
+            } else if (beaten) {
+                unreachable(begin(*beaten) + one + ". " + beaten->plugin + " loads after " + self + ", whose references there would be lost");
+            } else if (ofMaster) {
+                unreachable(begin(*ofMaster) + one + ", here " + self + "'s: the references lost are those of its master " + ofMaster->plugin + ". Put this plugin's references into that cell instead");
+            } else if (perhaps) {
+                tell(begin(*perhaps) + one + ". " + PlaceUnknown(perhaps->plugin) + ": the one of the two that loads first loses its references there");
+            } else if (another && another->master) {
+                tell(begin(*another) + one + ", here " + self + "'s: those in " + another->plugin + "'s cell are lost" + (ctx.assumed ? " once " + self + " is switched on, with the flag or without" : ", as they are today"));
+            } else if (another) {
+                tell(begin(*another) + one + ", here " + self + "'s. " + another->plugin + " is a plain plugin: its own references are made when the game starts, and the flag changes nothing for them");
+            } else if (inactive) {
+                const auto h = headers.find(LowerOf(inactive->plugin));
+                const bool later = !inactive->master || (h != headers.end() && std::any_of(h->second->masters.begin(), h->second->masters.end(), [&](const std::string& m) { return LowerOf(m) == selfLow; }));
+                tell(begin(*inactive) + (ctx.haveOrder ? ". It is not active; if it is switched on, " : ". No load order is known; if both are active, ") +
+                     (later ? "it loads after " + self + ", whose references there are then lost" : "the one of the two that loads first loses its references there"));
+            }
         }
         // An override that puts a master's cell on another grid.
         std::unordered_map<uint32_t, std::tuple<uint32_t, int32_t, int32_t>> at;
@@ -697,8 +731,6 @@ struct Analysis {
     // A world has one persistent cell in the game: the first that is read. Any other plugin's is thrown away with every persistent
     // reference in it, in plain plugins and masters alike.
     void PersistentCells() {
-        const auto& place = newPlace;
-        const auto me = place.find(selfLow);
         std::map<uint32_t, std::vector<uint32_t>> mine;  // world -> the plugin's persistent cells there
         for (const Spot& c : w.cells)
             if (c.place == CellPlace::Persistent && !Temporary(c)) mine[c.world].push_back(c.node->formId());
@@ -718,15 +750,30 @@ struct Analysis {
             }
             const auto o = holders.worldCells.find(world);
             if (o == holders.worldCells.end()) continue;
+            // In the order the game reads them; a master that is not active is not read, and comes last here. Without a load order the
+            // plugin's master list stands for it.
+            auto placeOf = [&](const std::string& plugin) {
+                const std::string low = LowerOf(plugin);
+                if (ctx.haveOrder) {
+                    const auto it = newPlace.find(low);
+                    return it == newPlace.end() ? INT_MAX : it->second;
+                }
+                return static_cast<int>(std::find_if(masters.begin(), masters.end(), [&](const std::string& n) { return LowerOf(n) == low; }) - masters.begin());
+            };
+            std::vector<const Holders::WorldCell*> list;
+            for (const auto& c : o->second) list.push_back(&c);
+            std::stable_sort(list.begin(), list.end(), [&](const auto* a, const auto* b) { return placeOf(a->plugin) < placeOf(b->plugin); });
+            auto isRead = [&](const Holders::WorldCell& c) { return placeOf(c.plugin) != INT_MAX; };
             // The first among the plugin's masters, and whether they agree.
             const Holders::WorldCell* first = nullptr;
             bool agree = true;
-            for (const auto& c : o->second) {
-                if (!MineOrMasters(c.plugin)) continue;
-                if (!first) first = &c;
-                else if (c.cell != first->cell) agree = false;
+            for (const auto* c : list) {
+                if (!MineOrMasters(c->plugin)) continue;
+                if (!first) first = c;
+                else if (c->cell != first->cell) agree = false;
             }
-            if (m != mine.end() && first && first->cell != m->second.front()) {
+            const bool firstRead = first && isRead(*first);
+            if (m != mine.end() && firstRead && first->cell != m->second.front()) {
                 refuse("has the persistent cell " + Key(m->second.front()) + " here and " + first->plugin + "'s" + (first->cell == UINT32_MAX ? std::string() : " (" + Key(first->cell) + ")") + ", which is read first: " + rule +
                        ". The references of this one may be missing in the game already. Move them to the first one's cell (move-ref), then delete the emptied cell (delete-record)");
                 continue;
@@ -736,17 +783,24 @@ struct Analysis {
                 continue;
             }
             const uint32_t cell = m != mine.end() ? m->second.front() : first ? first->cell : 0;  // 0: the run would make one
-            for (const auto& c : o->second) {
+            // Another plugin's cell that is read before this one's, which is read with the first of its masters that has it, or with the plugin.
+            auto before = [&](const std::map<std::string, int>& place, const std::string& plugin) {
+                const auto at = place.find(LowerOf(plugin)), me = place.find(selfLow), f = firstRead ? place.find(LowerOf(first->plugin)) : place.end();
+                return at != place.end() && me != place.end() && at->second < me->second && (f == place.end() || at->second < f->second);
+            };
+            for (const auto* p : list) {
+                const auto& c = *p;
                 if (cell && c.cell == cell) continue;
+                auto tell = [&](const std::string& text) { Add("E-21", "report", Key(world), "WRLD", "", text); };
                 if (MineOrMasters(c.plugin)) {
-                    Add("E-21", "report", Key(world), "WRLD", "", "has another persistent cell in the plugin's master " + c.plugin + ", besides " + Key(cell) + ": " + rule);
+                    tell("has another persistent cell in the plugin's master " + c.plugin + ", besides " + Key(cell) + ": " + rule + (isRead(c) ? "" : ". " + c.plugin + " is not active; once it is, its cell may be the first"));
                     break;
                 }
-                const auto at = place.find(LowerOf(c.plugin));
-                const bool before = me != place.end() && at != place.end() && at->second < me->second;
+                const bool late = before(newPlace, c.plugin), early = before(earlyPlace, c.plugin), filled = needs.count(world) != 0;
                 if (!cell) refuse("has no persistent cell in the plugin or its masters, and " + c.plugin + " has one of its own: this run would have to make a second, and " + rule);
-                else if (before && !first && needs.count(world)) refuse("has a persistent cell in " + c.plugin + ", which loads before the plugin's own: " + rule);
-                else Add("E-21", "report", Key(world), "WRLD", "", "has another persistent cell in " + c.plugin + ", besides " + Key(cell) + ": " + rule);
+                else if (late && early && filled) refuse("has a persistent cell in " + c.plugin + ", which loads before the plugin's own: " + rule);
+                else if ((late || early) && filled) tell("has another persistent cell in " + c.plugin + ", besides " + Key(cell) + ", and this run puts references into the latter. " + PlaceUnknown(c.plugin) + ", and " + rule);
+                else tell("has another persistent cell in " + c.plugin + ", besides " + Key(cell) + ": " + rule);
                 break;
             }
         }
@@ -1005,9 +1059,8 @@ struct Analysis {
             out.orderNote = "no load order was given or found";
             return;
         }
-        std::map<std::string, int> oldAt, newAt;
+        std::map<std::string, int> oldAt, newAt = newPlace, earlyAt = earlyPlace;
         for (size_t i = 0; i < ctx.oldOrder.size(); ++i) oldAt[LowerOf(ctx.oldOrder[i])] = static_cast<int>(i);
-        for (size_t i = 0; i < ctx.newOrder.size(); ++i) newAt[LowerOf(ctx.newOrder[i])] = static_cast<int>(i);
         int last = -1;
         for (const auto& m : masters) {
             const auto it = newAt.find(LowerOf(m));
@@ -1023,6 +1076,8 @@ struct Analysis {
             return;
         }
         out.orderJudged = true;
+        if (ctx.assumed)
+            out.orderNote = self + " is not active: judged as if it were switched on" + (ctx.earlyOrder.empty() ? ", at its line in plugins.txt" : ", the last in plugins.txt");
         const int myOld = oldAt[selfLow], myNew = newAt[selfLow];
         size_t sharedTopics = 0;
         struct Lost {
@@ -1030,6 +1085,7 @@ struct Analysis {
             std::string type, winner;
         };
         std::vector<Lost> lost;
+        std::map<std::string, std::pair<size_t, std::string>> open;  // its place against this one is not known: plugin -> how many records it could win, the first
         std::map<std::string, std::pair<size_t, std::string>> ignored;  // E-37: plugin -> how many, the first
         for (const auto& [id, all] : holders.of) {
             const auto* f = doc.Find(id);
@@ -1040,15 +1096,30 @@ struct Analysis {
             const Node& n = *doc.At(f->front());
             const std::string t = SigText(n.sig());
             const bool persistent = (n.flags() & 0x400) != 0, persistentAfter = persistent || made.count(id) != 0;
-            std::vector<Holder> before = list, after = list;
+            auto sorted = [](std::vector<Holder> v) {
+                std::stable_sort(v.begin(), v.end(), [](const Holder& a, const Holder& b) { return a.at < b.at; });
+                return v;
+            };
+            auto asMaster = [&](std::map<std::string, int>& place) {
+                std::vector<Holder> v = list;
+                for (Holder& h : v) h.at = place[LowerOf(h.plugin)];
+                v.push_back({place[selfLow], self, true, persistentAfter, true, t});
+                return sorted(std::move(v));
+            };
+            std::vector<Holder> before = list;
             before.push_back({myOld, self, out.wasMaster, persistent, true, t});
-            after.push_back({myNew, self, true, persistentAfter, true, t});
-            for (Holder& h : after)
-                if (h.plugin != self) h.at = newAt[LowerOf(h.plugin)];
-            for (auto* v : {&before, &after}) std::stable_sort(v->begin(), v->end(), [](const Holder& a, const Holder& b) { return a.at < b.at; });
+            before = sorted(std::move(before));
+            const std::vector<Holder> after = asMaster(newAt);
             if (t == "DIAL" && std::any_of(list.begin(), list.end(), [&](const Holder& h) { return (h.at < myOld) != (newAt[LowerOf(h.plugin)] < myNew); })) ++sharedTopics;
             const std::string &a = before[WinnerOf(before)].plugin, &b = after[WinnerOf(after)].plugin;
             if (a == self && b != self) lost.push_back({id, t, b});
+            if (a == self && b == self && !ctx.earlyOrder.empty()) {
+                const std::vector<Holder> early = asMaster(earlyAt);
+                if (const std::string& e = early[WinnerOf(early)].plugin; e != self) {
+                    auto& x = open[e];
+                    if (++x.first == 1 || Key(id) < x.second) x.second = Key(id);
+                }
+            }
             if (IsPlacedReferenceType(t) && persistentAfter && id >> 24 >= own)
                 for (const Holder& h : after)
                     if (h.master && !h.persistent && h.plugin != self) {
@@ -1056,6 +1127,8 @@ struct Analysis {
                         if (++e.first == 1 || Key(id) < e.second) e.second = Key(id);
                     }
         }
+        for (const auto& [plugin, e] : open)
+            Add("E-30", "report", e.second, "", "", plugin + " has " + std::to_string(e.first) + " of the plugin's record(s) too, this one the first. " + PlaceUnknown(plugin) + ": the one of the two that loads last wins them");
         for (const auto& [plugin, e] : ignored)
             Add("E-37", "report", e.second, "", "", plugin + " changes " + std::to_string(e.first) + " persistent reference(s) of the plugin as temporary ones: the game ignores those changes, as it does today. skqe-w esmify on " + plugin + " repairs it");
         std::sort(lost.begin(), lost.end(), [](const Lost& a, const Lost& b) { return a.winner != b.winner ? a.winner < b.winner : a.id < b.id; });
@@ -1094,14 +1167,14 @@ struct Analysis {
             if (h != holders.of.end() && std::any_of(h->second.begin(), h->second.end(), [](const Holder& x) { return x.at >= 0 && (!x.master || x.persistent); })) continue;
             for (int i : at) {
                 const std::string& name = ctx.oldOrder[static_cast<size_t>(i)];
-                if (newAt[LowerOf(name)] < myNew) continue;
+                if (Loads(name) == When::Before) continue;
                 auto& e = stale[name];
                 if (++e.first == 1 || Key(id) < e.second) e.second = Key(id);
                 break;
             }
         }
         for (const auto& [plugin, e] : stale)
-            Add("E-36", "report", e.second, "", "", plugin + " lists " + std::to_string(e.first) + " temporary reference(s) of the plugin in its header (ONAM) without a record for them: after the flag the game never makes them. Run rebuild-onam on " + plugin);
+            Add("E-36", "report", e.second, "", "", plugin + " lists " + std::to_string(e.first) + " temporary reference(s) of the plugin in its header (ONAM) without a record for them: after the flag the game never makes them" + (Loads(plugin) == When::Either ? " if it loads after " + self : std::string()) + ". Run rebuild-onam on " + plugin);
     }
 
     void Run() {
@@ -1109,6 +1182,8 @@ struct Analysis {
         out.wasMaster = InMasterGroup(doc);
         out.light = (doc.tes4()->flags() & 0x200) != 0 || EndsWithText(selfLow, ".esl");
         for (size_t i = 0; i < ctx.newOrder.size(); ++i) newPlace[LowerOf(ctx.newOrder[i])] = static_cast<int>(i);
+        for (size_t i = 0; i < ctx.earlyOrder.size(); ++i) earlyPlace[LowerOf(ctx.earlyOrder[i])] = static_cast<int>(i);
+        if (earlyPlace.empty()) earlyPlace = newPlace;
         Masters();
         WalkTree(doc.root(), Spot{}, &w);
         std::set<uint32_t> forms, gridWorlds;
@@ -1148,8 +1223,11 @@ void EsmifyCopiedCells(const std::wstring& staged, const std::wstring& input, co
         if (r.type == "CELL" && r.formId >> 24 < masters.size() && !before->Find(r.formId)) copied.push_back(&r);
     if (copied.empty()) return;
     std::map<uint32_t, std::string> over;  // the copied cell -> the plugins whose change it hides
+    const std::vector<std::string>& early = ctx.earlyOrder.empty() ? ctx.newOrder : ctx.earlyOrder;
+    auto placeIn = [](const std::vector<std::string>& order, const std::string& n) { return std::find_if(order.begin(), order.end(), [&](const std::string& o) { return LowerOf(o) == LowerOf(n); }); };
     for (const auto& name : ctx.newOrder) {
         if (LowerOf(name) == LowerOf(self)) break;  // a later plugin still wins
+        const bool sure = placeIn(early, name) < placeIn(early, self);
         const auto it = headers.find(LowerOf(name));
         if (it == headers.end() || std::any_of(masters.begin(), masters.end(), [&](const std::string& m) { return LowerOf(m) == LowerOf(name); })) continue;
         const std::vector<uint32_t> map = IndexMap(name, it->second->masters, self, masters);
@@ -1162,7 +1240,7 @@ void EsmifyCopiedCells(const std::wstring& staged, const std::wstring& input, co
                 if (Mapped(map, r.formId) != c->formId) continue;
                 recdiff::SigMap x, y;
                 if (recdiff::Decode(*p, r, &x) && recdiff::Decode(*after, *c, &y) && !recdiff::ChangedFields(x, y).empty())
-                    over[c->formId] += (over[c->formId].empty() ? "" : ", ") + name;
+                    over[c->formId] += (over[c->formId].empty() ? "" : ", ") + name + (sure ? "" : " (if it loads before " + self + ")");
             }
         }
     }

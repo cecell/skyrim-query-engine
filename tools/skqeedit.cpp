@@ -7,6 +7,7 @@
 #include <cstdarg>
 #include <chrono>
 #include <cinttypes>
+#include <climits>
 #include <ctime>
 #include <cstdio>
 #include <filesystem>

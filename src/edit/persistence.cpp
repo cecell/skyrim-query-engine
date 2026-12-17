@@ -1085,11 +1085,25 @@ void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, 
     for (auto& t : pool) t.join();
     for (const auto& path : big) one(path, false);
     std::sort(out->notRead.begin(), out->notRead.end());
+    // The files were searched at the same time: the order must not show it. Of two copies of a referrer the plugin's own is the one to name,
+    // then its masters', then the others' by name.
+    std::unordered_map<std::string, uint32_t> place{{LowerText(self.name()), 0}};
+    for (uint32_t k = 0; k < own; ++k) place.emplace(LowerText(masters[k]), k + 1);
+    auto placeOf = [&](const std::string& plugin) {
+        const auto it = place.find(LowerText(plugin));
+        return it == place.end() ? UINT32_MAX : it->second;
+    };
     for (size_t i = 0; i < wanted.size(); ++i) {
         if (raws[i].empty()) continue;
         std::set<std::string> seen;
         std::vector<PersistenceLink> list;
-        std::stable_sort(raws[i].begin(), raws[i].end(), [](const Raw& a, const Raw& b) { return a.id != b.id ? a.id < b.id : a.referrerKey < b.referrerKey; });
+        std::stable_sort(raws[i].begin(), raws[i].end(), [&](const Raw& a, const Raw& b) {
+            if (a.id != b.id) return a.id < b.id;
+            if (a.referrerKey != b.referrerKey) return a.referrerKey < b.referrerKey;
+            const uint32_t x = placeOf(a.referrerPlugin), y = placeOf(b.referrerPlugin);
+            if (x != y) return x < y;
+            return a.referrerPlugin != b.referrerPlugin ? a.referrerPlugin < b.referrerPlugin : a.field < b.field;
+        });
         for (const Raw& r : raws[i])
             if (seen.insert(r.id + "|" + r.referrerKey + "|" + r.field).second)
                 list.push_back({r.id, r.field, r.referrerKey, r.referrerType, r.referrerEdid, r.referrerPlugin});

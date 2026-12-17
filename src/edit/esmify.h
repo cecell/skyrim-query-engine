@@ -55,6 +55,11 @@ struct EsmifyContext {
     std::vector<EsmifyHeader> headers;       // EsmifyHeaders
     bool haveOrder = false;
     std::vector<std::string> oldOrder, newOrder;  // active plugins, as EsmifyGameOrder gives them
+    // The plugin is not active. It and its masters are in the two lists all the same, as if they were switched on. Where plugins.txt has
+    // no line for it, they have it last of its kind, and `earlyOrder` is `newOrder` with it first of its kind: a plugin that is before it in
+    // one and after it in the other has no known place (empty: every place is known).
+    bool assumed = false;
+    std::vector<std::string> earlyOrder;
     std::vector<EsmifyLiteral> literals;
     std::set<uint32_t> persist;              // stored FormIDs the user asked for
     bool persistScripted = false;
@@ -109,9 +114,10 @@ struct EsmifyVerify {
     std::vector<std::string> newCells;  // persistent cells the run added
     size_t records = 0, atStart = 0, atCellLoad = 0, cells = 0;
 };
-// `order`: the load order after the run (which of two masters' persistent cells comes first); empty: the plugin's master list.
+// `order`: the load order after the run: which of two persistent cells comes first, which cell of a grid comes last. Empty: the plugin's
+// master list, and no other plugin is looked at. `early`: EsmifyContext::earlyOrder.
 EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& staged, const EsmifyAnalysis& plan, const std::vector<EsmifyHeader>& headers,
-                            const PatternCatalog& catalog, const std::vector<std::string>& order = {});
+                            const PatternCatalog& catalog, const std::vector<std::string>& order = {}, const std::vector<std::string>& early = {});
 
 // A file that is master-flagged already, read as the game reads a master (the second half of the above; an OFST is left to the analysis).
 EsmifyVerify ReadAsMasterCheck(const std::wstring& path, const PatternCatalog& catalog);
