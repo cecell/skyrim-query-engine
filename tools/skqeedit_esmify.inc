@@ -27,6 +27,7 @@ struct Target {
     EsmifyAnalysis found;
     EsmifyVerify verify;
     bool staged = false;
+    std::string failure;  // why there is no new file, when no rule refuses the plugin
     size_t scripts = 0, configs = 0;
 };
 
@@ -98,6 +99,15 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
     for (size_t i = 0; i < active.size(); ++i) rank.emplace(Lower(active[i]), static_cast<int>(i));
     // (what the list names before plugins.txt's plugins keeps its place even when plugins.txt names it too)
     for (const char* base : {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"}) rank.erase(base);
+    {
+        std::string ccc, line;
+        ReadFileText((fs::path(opt.data).lexically_normal() / L".." / L"Skyrim.ccc").lexically_normal().wstring(), &ccc);
+        std::istringstream lines(ccc);
+        while (std::getline(lines, line)) {
+            while (!line.empty() && isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+            rank.erase(Lower(line));
+        }
+    }
     const auto names = NamesOf(headers);
     ctx->oldOrder = skqe::edit::EsmifyGameOrder(order, rank, names, {});
     ctx->newOrder = skqe::edit::EsmifyGameOrder(order, rank, names, {Lower(name)});
@@ -145,6 +155,22 @@ std::vector<Value> OpsFor(const std::wstring& input, const EsmifyAnalysis& a) {
         v.Set("form", S(s.editor->FormKeyOf(w)));
         v.Set("sig", S("OFST"));
         ops.push_back(v);
+    }
+    if (a.light && !(a.persist.empty() && a.place.empty())) {
+        // A persistent cell may have to be made. A light plugin's next object ID is often past the light range while IDs in it
+        // are free: it starts at the first free one, and refresh-header sets it right at the end.
+        std::set<uint32_t> used;
+        const uint32_t own = static_cast<uint32_t>(s.editor->masters().size());
+        for (const auto& [id, paths] : s.editor->document().Index())
+            if (id >> 24 >= own) used.insert(id & 0xFFFFFF);
+        uint32_t next = 0x800;
+        while (used.count(next)) ++next;
+        if (next <= 0xFFF) {
+            Value v = op("set-header");
+            v.Set("nextObjectId", I(next));
+            v.Set("force", B(true));
+            ops.push_back(v);
+        }
     }
     std::vector<uint32_t> refs = a.persist;
     refs.insert(refs.end(), a.place.begin(), a.place.end());
@@ -198,7 +224,10 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
     ctx.persistScripted = isMain && job.opt.persistScripted;
     ctx.headers = std::move(headers);
     const std::vector<std::string> persist = isMain ? job.opt.persist : std::vector<std::string>();
-    if (!Analyse(job, t.input, ctx, persist, &t.found)) return 2;
+    if (!Analyse(job, t.input, ctx, persist, &t.found)) {
+        t.failure = "the plugin could not be analysed (the reason is above)";
+        return 2;
+    }
     t.found.items.insert(t.found.items.end(), outsideItems.begin(), outsideItems.end());
     if (job.opt.noScripts) t.found.items.push_back({"E-32", "report", "", "", "", "", "scripts and config files were not searched (--no-scripts): a FormID one of them names may stop resolving"});
     if (t.found.Refused()) return 2;
@@ -216,7 +245,7 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
     RunOne(t.input, OpsFor(t.input, t.found), o, &r);
     if (!r.ok) {
         const OpResult* res = r.results.empty() ? nullptr : &r.results.back();
-        Say("esmify: %s: %s\n", t.name.c_str(), res && !res->ok ? (res->code + ": " + res->message).c_str() : r.json.substr(0, 400).c_str());
+        t.failure = res && !res->ok ? res->code + ": " + res->message : r.json.substr(0, 400);
         return 2;
     }
     t.verify = skqe::edit::VerifyEsmified(t.input, o.out, t.found, ctx.headers, job.cat);
@@ -231,9 +260,9 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
                 if (i.action == "fix" || i.action == "refuse") t.verify.problems.push_back("still to do after the run: " + i.form + " " + i.what);
     }
     if (!t.verify.problems.empty()) {
-        Say("esmify: %s: the new file failed its check, so nothing is kept:\n", t.name.c_str());
-        for (size_t i = 0; i < t.verify.problems.size() && i < 20; ++i) Say("  %s\n", t.verify.problems[i].c_str());
-        if (t.verify.problems.size() > 20) Say("  .. and %zu more\n", t.verify.problems.size() - 20);
+        t.failure = "the new file did not pass its check, so nothing is kept:";
+        for (size_t i = 0; i < t.verify.problems.size() && i < 20; ++i) t.failure += "\n    " + t.verify.problems[i];
+        if (t.verify.problems.size() > 20) t.failure += "\n    .. and " + std::to_string(t.verify.problems.size() - 20) + " more (report.json)";
         return 2;
     }
     skqe::edit::EsmifyCopiedCells(o.out, t.input, ctx, job.cat, &t.found);
@@ -251,6 +280,7 @@ const char* TitleOf(const std::string& rule) {
         {"E-06", "unique actors"},
         {"E-07", "cell position tables (OFST)"},
         {"E-08", "the header's list of overrides (ONAM)"},
+        {"E-09", "the header's counters"},
         {"E-20", "masters that are not master-flagged"},
         {"E-21", "exterior cells the game would not find"},
         {"E-22", "cells the game would not read whole"},
@@ -296,9 +326,10 @@ std::string ReportOf(const Target& t, size_t most) {
         }
     };
     section("refuse", "REFUSED:");
-    section("fix", a.Refused() ? "Would be fixed:" : "Fixed before the flag:");
-    if (a.NeedsWork() && !a.Refused() && !a.wasMaster) r += "   E-10 the ESM flag, last\n";
-    if (!a.NeedsWork() && !a.Refused()) r += "  Nothing to do: everything a master needs is in place.\n";
+    if (!t.failure.empty()) r += "  FAILED: " + t.failure + "\n";
+    section("fix", a.Refused() || !t.staged ? "To fix:" : "Fixed before the flag:");
+    if (t.staged && !a.wasMaster) r += "   E-10 the ESM flag, last\n";
+    if (!a.NeedsWork() && !a.Refused() && t.failure.empty()) r += "  Nothing to do: everything a master needs is in place.\n";
     if (a.orderJudged) {
         std::map<std::string, std::pair<size_t, size_t>> by;  // winner -> differing, equal
         for (const auto& l : a.losses) (l.same ? by[l.winner].second : by[l.winner].first)++;
@@ -319,7 +350,7 @@ std::string ReportOf(const Target& t, size_t most) {
                 r += "    " + list[k].first + ": " + std::to_string(list[k].second.first) + " different, " + std::to_string(list[k].second.second) + " the same\n";
             }
         }
-    } else {
+    } else if (!a.orderNote.empty()) {
         r += "  Load order: not judged (" + a.orderNote + ").\n";
     }
     section("report", "To know:");
@@ -442,6 +473,10 @@ bool ParseArgs(const char* who, const std::vector<std::wstring>& args, Options* 
     }
     if (!fs::is_directory(fs::path(o->data), ec)) {
         fprintf(stderr, "%s: --data %ls is not a folder\n", who, PW(o->data));
+        return false;
+    }
+    if (!o->out.empty() && !wantsOut && !fs::is_directory(fs::path(o->out), ec)) {
+        fprintf(stderr, "%s: --overlay %ls is not a folder\n", who, PW(o->out));
         return false;
     }
     if (fs::path(o->plugin).has_parent_path()) {
@@ -621,8 +656,8 @@ int CmdEsmify(const std::vector<std::wstring>& args) {
         if (args[0] == L"plan") return esmify::CmdPlan(rest);
         if (args[0] == L"run") return esmify::CmdRun(rest);
         if (args[0] == L"check") return esmify::CmdCheck(rest);
-        if (args[0] == L"rollback") return CmdEslifyRecover(true, rest);
-        if (args[0] == L"finish") return CmdEslifyRecover(false, rest);
+        if (args[0] == L"rollback") return CmdEslifyRecover(true, rest, "esmify");
+        if (args[0] == L"finish") return CmdEslifyRecover(false, rest, "esmify");
         fprintf(stderr, "esmify: unknown subcommand %ls (plan, run, check, rollback, finish)\n", PW(args[0]));
         return 2;
     }

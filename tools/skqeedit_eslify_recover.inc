@@ -13,8 +13,10 @@ struct ManifestEntry {
 };
 
 // 0 = done; otherwise the problems are printed.
-int RecoverProject(bool rollback, const fs::path& project) {
-    const char* who = rollback ? "eslify rollback" : "eslify finish";
+int RecoverProject(bool rollback, const fs::path& project, const char* command) {
+    static std::string name;  // (g_who keeps the pointer)
+    name = std::string(command) + (rollback ? " rollback" : " finish");
+    const char* who = name.c_str();
     g_who = who;  // the guard messages (WriteTextFile, RunPathOk) name this command
     const fs::path manifest = project / L"out_manifest.json";
     std::string text, err;
@@ -103,6 +105,20 @@ int RecoverProject(bool rollback, const fs::path& project) {
                                   ? "has no good backup"
                                   : nullptr;
             if (why) ++bad, fprintf(stderr, "%s: %s %s\n", who, e.rel.c_str(), why);
+        }
+        // A plugin converted after this one, with this one as its master, would be left with a plain master.
+        std::set<std::string> mine;
+        for (const auto& e : entries) mine.insert(Lower(e.rel));
+        for (const auto& h : skqe::edit::EsmifyHeaders({}, outDir.wstring())) {
+            if (!h.master || mine.count(Lower(h.name))) continue;
+            for (const auto& m : h.masters)
+                for (const auto& e : entries) {
+                    if (Lower(e.rel) != Lower(m) || e.unchanged) continue;
+                    skqe::edit::EsmifyHeader was;
+                    const fs::path before = e.replacedSha.empty() ? fs::path(Widen(StrOf(mv, "data"))) / Widen(e.rel) : e.backup;
+                    if (skqe::edit::ReadEsmifyHeader(before.wstring(), &was) && !was.master)
+                        ++bad, fprintf(stderr, "%s: %s was converted after %s and needs it master-flagged: undo that run first\n", who, h.name.c_str(), e.rel.c_str());
+                }
         }
         if (bad) {
             fprintf(stderr, "%s: nothing was changed\n", who);

@@ -938,7 +938,7 @@ int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
 }
 
 int CmdEslifyRun(const std::vector<std::wstring>& args);  // skqeedit_eslify_run.inc
-int CmdEslifyRecover(bool rollback, const std::vector<std::wstring>& args);  // rollback | finish (skqeedit_eslify_run.inc)
+int CmdEslifyRecover(bool rollback, const std::vector<std::wstring>& args, const char* command = "eslify");  // rollback | finish (skqeedit_eslify_run.inc)
 int CmdEslifyScan(const std::vector<std::wstring>& args);  // skqeedit_eslify_scan.inc
 int CmdEslifyPatch(const std::vector<std::wstring>& args);  // skqeedit_eslify_patch.inc
 #include "skqeedit_eslify_headers.inc"

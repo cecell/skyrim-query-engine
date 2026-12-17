@@ -903,10 +903,10 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
 }
 
 // skqe-w eslify rollback <project>  |  eslify finish <project>
-int CmdEslifyRecover(bool rollback, const std::vector<std::wstring>& args) {
+int CmdEslifyRecover(bool rollback, const std::vector<std::wstring>& args, const char* command) {
     if (args.size() != 1 || args[0].rfind(L"--", 0) == 0) {
-        fprintf(stderr, "usage: skqe-w eslify %s <project folder>   (the folder of a run whose out_manifest.json says \"committing\")\n", rollback ? "rollback" : "finish");
+        fprintf(stderr, "usage: skqe-w %s %s <project folder>   (the folder of a run whose out_manifest.json says \"committing\")\n", command, rollback ? "rollback" : "finish");
         return 2;
     }
-    return eslify::RecoverProject(rollback, fs::path(args[0]));
+    return eslify::RecoverProject(rollback, fs::path(args[0]), command);
 }

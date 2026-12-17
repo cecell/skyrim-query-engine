@@ -314,6 +314,32 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
             if (!need.count(id) && !dialogue.count(id)) problem(id, "ONAM lists it and the plugin does not change it");
     }
 
+    // A temporary copy of a reference that one of the plugin's masters holds persistent is never read: the game has the form
+    // from the start (the plugin's masters are opened here again, active or not).
+    {
+        const std::vector<std::string> masters = b->mastersUtf8();
+        std::map<std::pair<std::string, uint32_t>, uint32_t> temporary;  // owner (lower case), object ID -> as stored
+        for (const Record& r : b->records())
+            if (Placed(r.type) && !(r.flags & 0x400) && r.formId >> 24 < masters.size()) temporary[{LowerOf(masters[r.formId >> 24]), r.formId & 0xFFFFFF}] = r.formId;
+        for (const auto& m : masters) {
+            if (temporary.empty()) break;
+            const auto h = std::find_if(headers.begin(), headers.end(), [&](const EsmifyHeader& x) { return LowerOf(x.name) == LowerOf(m); });
+            const auto p = h == headers.end() ? nullptr : Plugin::Open(h->path, catalog, &why);
+            if (!p) {
+                v.problems.push_back(m + ": a master that does not read, so its persistent references are not known");
+                continue;
+            }
+            std::vector<std::string> owners = p->mastersUtf8();
+            owners.push_back(p->nameUtf8());
+            for (auto& o : owners) o = LowerOf(o);
+            for (const Record& r : p->records()) {
+                if (!Placed(r.type) || !(r.flags & 0x400)) continue;
+                const auto it = temporary.find({owners[std::min<size_t>(r.formId >> 24, owners.size() - 1)], r.formId & 0xFFFFFF});
+                if (it != temporary.end()) problem(it->second, "a temporary change of a reference that is persistent in " + m + ": the game would ignore it");
+            }
+        }
+    }
+
     // The game's reading of the file.
     const Reading read = ReadAsMaster(after, &v.problems);
     for (const Record& r : b->records()) {

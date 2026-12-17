@@ -301,6 +301,102 @@ void TestChainSharesCell() {
     CHECK(Where(*base, 0x01000832) == "400:0,1,6,8" && Where(*test, 0x02000801) == "400:0,1,6,8");
 }
 
+// The code review's findings (2026-12-17), each on a fixture of its own.
+void TestReviewed() {
+    int rc = -1;
+    const Bytes ref = Ref("REFR", 0, 0x01000801, kRock, {}, 700, 700);
+    {
+        // A master that is not active holds 000801 persistent: the temporary override is found all the same, and the verifier sees it alone.
+        Fixture f(L"skqeedit_esmify_inactive");
+        WriteBytes(f.data / L"Base.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), InteriorCells(InteriorCell(0x01000820, {}, Ref("REFR", 0x400, 0x01000801, kRock)))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "Base.esm"}), InteriorCells(InteriorCell(0x01000820, ref))})));
+        f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        if (const auto d = Opened(f.out / L"Test.esp")) CHECK(Where(*d, 0x01000801) == "400:0,2,3,6,8");
+        const auto flagged = f.temp / L"flagged";
+        std::filesystem::create_directories(flagged);
+        WriteBytes(flagged / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "Base.esm"}, 1, Sub("ONAM", Ids({0x01000801}))), InteriorCells(InteriorCell(0x01000820, ref))})));
+        std::string all;
+        for (const auto& x : VerifyEsmified((f.data / L"Test.esp").wstring(), (flagged / L"Test.esp").wstring(), {}, EsmifyHeaders({}, f.data.wstring()), g_catalog).problems) all += x;
+        CHECK(Has(all, "persistent in Base.esm"));
+    }
+    {
+        // An own cell where a master has another one: refused for the plugin's master, reported for another active one.
+        Fixture f(L"skqeedit_esmify_grid");
+        const Bytes own = TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x01000810, 0, 0, ref)))}));
+        WriteBytes(f.data / L"Test.esp", own);
+        std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "where Skyrim.esm has another cell (Skyrim.esm:000910)"));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x01000810, 5, 5, ref)))})));
+        WriteBytes(f.data / L"More.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x01000810, 5, 5)))})));
+        WriteText(f.temp / L"lo.txt", "*More.esm\n*Test.esp\n");
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "where More.esm has another cell"));
+    }
+    {
+        // A light plugin whose next object ID is past the light range gets its new persistent cell on a free ID.
+        Fixture f(L"skqeedit_esmify_lightid");
+        Bytes head = Join({Sub("HEDR", Hedr(1.71f, 1, 0x1000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Rec("TES4", 0x200, 0, head), Top("WRLD", World(0x01000800, "Own", GridCell(0x01000801, 0, 0, Ref("REFR", 0, 0x01000802, kRock)))),
+                                                         Top("FLST", Rec("FLST", 0, 0x01000803, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000802))})))})));
+        const std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        if (rc) printf("%s\n", t.c_str());
+        if (const auto d = Opened(f.out / L"Test.esp")) {
+            CHECK(Where(*d, 0x01000804) == "400:0,1" && Where(*d, 0x01000802) == "400:0,1,6,8");
+            CHECK((U32At(Tes4Sub(ReadBytes(f.out / L"Test.esp"), "HEDR"), 8) & 0xFFFFFF) == 0x805);
+        }
+    }
+    {
+        // Other.esp as a Creation Club plugin (Skyrim.ccc) that plugins.txt names after Test.esp: it still loads first.
+        Fixture f(L"skqeedit_esmify_ccc");
+        std::filesystem::rename(f.data / L"Other.esp", f.data / L"Other.esm");
+        WriteText(f.temp / L"Skyrim.ccc", "Other.esm\r\n");
+        WriteText(f.temp / L"lo.txt", "*Test.esp\n*Other.esm\n");
+        CHECK(Has(f.Run(L"check", &rc), "Load order: no record changes its winner"));
+    }
+    {
+        // Undoing a master's run while a plugin converted after it still needs it: refused, until that one is undone.
+        Fixture f(L"skqeedit_esmify_undochain");
+        WriteBytes(f.data / L"Base.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x01000820, ref))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "Base.esp"}), Top("STAT", Stat(0x02000800, "S"))})));
+        f.Run(L"run", &rc, L"", L"Base.esp");
+        CHECK(rc == 0);
+        const auto base = E4Project(f.out, false, L"Base.esp");
+        f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        const auto test = E4Project(f.out, false, L"Test.esp");
+        const std::string t = E4RunBoth(L"esmify rollback \"" + base.wstring() + L"\"", &rc);
+        CHECK(rc == 2 && Has(t, "esmify rollback: Test.esp was converted after Base.esp") && std::filesystem::exists(f.out / L"Base.esp"));
+        E4RunBoth(L"esmify rollback \"" + test.wstring() + L"\"", &rc);
+        CHECK(rc == 0);
+        E4RunBoth(L"esmify rollback \"" + base.wstring() + L"\"", &rc);
+        CHECK(rc == 0 && !std::filesystem::exists(f.out / L"Base.esp") && !std::filesystem::exists(f.out / L"Test.esp"));
+    }
+    {
+        // A deleted reference without the flag among the persistent ones; LAND follows ONAM; damage; the counters; a wrong overlay.
+        Fixture f(L"skqeedit_esmify_notes");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x920, {}, Ref("REFR", 0x20, 0x921, kRock)))})));
+        f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        if (const auto d = Opened(f.out / L"Test.esp")) CHECK(Where(*d, 0x921) == "420:0,2,3,6,8");
+        const Bytes land = Rec("LAND", 0, 0x911, Sub("DATA", U32Bytes(1))), otherLand = Rec("LAND", 0, 0x911, Sub("DATA", U32Bytes(2)));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x910, 0, 0, land)))})));
+        WriteBytes(f.data / L"Late.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x910, 0, 0, otherLand)))})));
+        WriteText(f.temp / L"lo.txt", "*Test.esp\n*Late.esm\n");
+        CHECK(!Has(f.Run(L"check", &rc), "different, 0 the same"));  // no ONAM in Late.esm: its LAND does not win (the cell and the world are equal)
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x01000820, Rec("REFR", 0x40000, 0x01000801, Bytes{40, 0, 0, 0, 1, 2, 3})))})));
+        std::string t = f.Run(L"check", &rc);
+        CHECK(rc == 2 && Has(t, "damaged compressed data"));
+        Bytes flagged = TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("STAT", Stat(0x01000950, "A"))}));
+        WriteBytes(f.data / L"Test.esp", flagged);
+        t = f.Run(L"check", &rc);
+        CHECK(rc == 2 && Has(t, "next object ID is one the plugin already uses"));
+        f.Run(L"check", &rc, L"--overlay \"" + (f.temp / L"nothere").wstring() + L"\"");
+        CHECK(rc == 2);
+    }
+}
+
 // A plugin that got the flag and nothing else: check says what is missing, run repairs it.
 void TestRepair() {
     Fixture f(L"skqeedit_esmify_repair");
@@ -453,6 +549,7 @@ void RunEsmifyTests() {
     TestWithMasters();
     TestChainSharesCell();
     TestReports();
+    TestReviewed();
     TestRepair();
     TestRollback();
     TestVerifier();

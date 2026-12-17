@@ -82,13 +82,14 @@ struct EsmifyAnalysis {
     std::vector<uint32_t> offsetWorlds; // WRLD records with an OFST
     size_t onamHave = 0, onamWant = 0;
     bool onamWrong = false;
+    bool headerWrong = false;  // the record count or the next object ID
     std::vector<EsmifyItem> items;
     std::vector<EsmifyLoss> losses;
     bool orderJudged = false;
     std::string orderNote;  // why not
 
     bool Refused() const;
-    bool NeedsWork() const { return !wasMaster || !persist.empty() || !place.empty() || !offsetWorlds.empty() || onamWrong; }
+    bool NeedsWork() const { return !wasMaster || !persist.empty() || !place.empty() || !offsetWorlds.empty() || onamWrong || headerWrong; }
     size_t Count(const std::string& action) const;
 };
 

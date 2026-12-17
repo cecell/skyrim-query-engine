@@ -182,17 +182,19 @@ void WalkTree(const Node& group, const Spot& at, Walked* out) {
     }
 }
 
-// The copy of a record in one plugin of the load order.
+// The copy of a record in another plugin.
 struct Holder {
-    int at = -1;  // place in the load order
+    int at = -1;  // place in the load order; -1: one of the plugin's masters that is not active
     std::string plugin;
     bool master = false, persistent = false, listed = false;
     std::string type;
 };
 
-// Which of the plugin's records the other active plugins hold, and what their ONAM lists.
+// Which of the plugin's records the other active plugins and its masters hold, and what their ONAM lists.
 struct Holders {
     std::unordered_map<uint32_t, std::vector<Holder>> of;
+    // Grid cells of the plugin's worlds in master-flagged plugins: (world, x, y) -> the cell's FormID as the plugin stores it, and the plugin.
+    std::map<std::tuple<uint32_t, int32_t, int32_t>, std::vector<std::pair<uint32_t, std::string>>> grid;
     std::unordered_map<uint32_t, std::vector<int>> onamOnly;  // listed in ONAM by a plugin with no record for it
     std::vector<std::string> notRead;
 };
@@ -229,11 +231,15 @@ HeaderMap ByName(const std::vector<EsmifyHeader>& headers) {
     return m;
 }
 
-void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& headers, const std::set<uint32_t>& forms, const PatternCatalog& catalog, Holders* out) {
+void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& headers, const std::set<uint32_t>& forms, const std::set<uint32_t>& gridWorlds,
+                 const PatternCatalog& catalog, Holders* out) {
     const std::string self = ed.document().name();
     const auto& masters = ed.masters();
-    // The active plugins; without a load order the plugin's own masters.
-    const std::vector<std::string>& order = ctx.haveOrder ? ctx.oldOrder : masters;
+    // The active plugins, and the plugin's masters that are not active (all of them without a load order).
+    std::vector<std::string> order = ctx.haveOrder ? ctx.oldOrder : std::vector<std::string>();
+    const size_t active = order.size();
+    for (const auto& m : masters)
+        if (std::none_of(order.begin(), order.end(), [&](const std::string& n) { return LowerOf(n) == LowerOf(m); })) order.push_back(m);
     std::mutex lock;
     Parallel(order.size(), [&](size_t i) {
         const auto it = headers.find(LowerOf(order[i]));
@@ -248,23 +254,35 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
             out->notRead.push_back(h.name + ": " + why);
             return;
         }
+        const int at = i < active ? static_cast<int>(i) : -1;
         std::set<uint32_t> listed, held;
         for (uint32_t v : h.onam) listed.insert(Mapped(map, v));
         std::vector<std::pair<uint32_t, Holder>> mine;
+        std::vector<std::pair<std::tuple<uint32_t, int32_t, int32_t>, uint32_t>> cells;
         for (const Record& r : p->records()) {
             if (r.type == "TES4") continue;
             const uint32_t v = Mapped(map, r.formId);
+            if (h.master && r.type == "CELL" && r.parent && !(r.flags & (0x400 | kFlagDeleted)) && gridWorlds.count(Mapped(map, r.parent))) {
+                std::vector<Plugin::RawSub> subs;
+                int32_t x = 0, y = 0;
+                if (p->RawSubrecords(r, &subs))
+                    for (const auto& s : subs)
+                        if (s.sig == "XCLC" && s.bytes.size() >= 8) x = static_cast<int32_t>(Le32(s.bytes.data())), y = static_cast<int32_t>(Le32(s.bytes.data() + 4));
+                cells.push_back({std::make_tuple(Mapped(map, r.parent), x, y), v});
+            }
             if (v == UINT32_MAX || !forms.count(v)) continue;
             held.insert(v);
-            mine.push_back({v, {static_cast<int>(i), h.name, h.master, (r.flags & 0x400) != 0, listed.count(v) != 0, r.type}});
+            mine.push_back({v, {at, h.name, h.master, (r.flags & 0x400) != 0, listed.count(v) != 0, r.type}});
         }
         std::lock_guard<std::mutex> g(lock);
         for (auto& [v, x] : mine) out->of[v].push_back(std::move(x));
+        for (const auto& [place, v] : cells) out->grid[place].push_back({v, h.name});
         for (uint32_t v : listed)
-            if (v != UINT32_MAX && forms.count(v) && !held.count(v)) out->onamOnly[v].push_back(static_cast<int>(i));
+            if (at >= 0 && v != UINT32_MAX && forms.count(v) && !held.count(v)) out->onamOnly[v].push_back(static_cast<int>(i));
     });
     for (auto& [v, list] : out->of) std::stable_sort(list.begin(), list.end(), [](const Holder& a, const Holder& b) { return a.at < b.at; });
     for (auto& [v, list] : out->onamOnly) std::sort(list.begin(), list.end());
+    for (auto& [place, list] : out->grid) std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
     std::sort(out->notRead.begin(), out->notRead.end());
 }
 
@@ -272,7 +290,7 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
 size_t WinnerOf(const std::vector<Holder>& h) {
     const std::string& t = h.front().type;
     const bool placed = IsPlacedReferenceType(t);
-    if (!placed && t != "NAVM") return h.size() - 1;
+    if (!placed && t != "NAVM" && t != "LAND") return h.size() - 1;
     // Read at start, in order: every copy of a plain plugin, a master's persistent ones.
     size_t win = SIZE_MAX;
     for (size_t i = 0; i < h.size(); ++i)
@@ -436,6 +454,12 @@ struct Analysis {
         size_t duplicates = 0, badIndex = 0;
         std::string firstDuplicate, firstBad;
         for (const auto& [id, paths] : doc.Index()) {
+            for (const Path& p : paths) {
+                Bytes scratch;
+                const uint8_t* body;
+                size_t size;
+                if (!Document::PlainBody(*doc.At(p), &scratch, &body, &size)) Add("E-23", "refuse", Key(id), SigText(doc.At(p)->sig()), "", "does not read (damaged compressed data)", "damaged_record");
+            }
             if (paths.size() > 1 && ++duplicates == 1) firstDuplicate = Key(id);
             if (id >> 24 > own && ++badIndex == 1) firstBad = Hex6(id);
         }
@@ -456,10 +480,7 @@ struct Analysis {
                 continue;
             }
             Subs s;
-            if (!s.Read(*c.node)) {
-                Add("E-23", "refuse", Key(id), "CELL", "", "does not read (damaged compressed data)", "damaged_record");
-                continue;
-            }
+            if (!s.Read(*c.node)) continue;  // refused above
             const int32_t x = static_cast<int32_t>(s.U32("XCLC", 0)), y = static_cast<int32_t>(s.U32("XCLC", 4));
             const std::string grid = std::to_string(x) + ", " + std::to_string(y);
             auto label = [&](int shift) { return static_cast<uint32_t>(x >> shift) << 16 | (static_cast<uint32_t>(y >> shift) & 0xFFFF); };
@@ -469,6 +490,16 @@ struct Analysis {
             }
             const auto [it, fresh] = first.emplace(std::make_tuple(c.world, x, y), id);
             if (!fresh) unreachable("is at grid " + grid + " like " + Key(it->second) + ": in a master the game only finds the first");
+            // Another master's cell there: the game makes one cell for the grid and reads the children of the plugins that name that cell.
+            const auto other = holders.grid.find(std::make_tuple(c.world, x, y));
+            if (other == holders.grid.end()) continue;
+            for (const auto& [theirs, plugin] : other->second) {
+                if (theirs == id) continue;
+                const std::string text = "is at grid " + grid + ", where " + plugin + " has another cell" + (theirs == UINT32_MAX ? "" : " (" + Key(theirs) + ")") + ": of two masters' cells on one grid the game reads the references of one";
+                if (std::any_of(masters.begin(), masters.end(), [&](const std::string& m) { return LowerOf(m) == LowerOf(plugin); })) unreachable(text);
+                else Add("E-21", "report", Key(id), "CELL", Edid(*c.node), text);
+                break;
+            }
         }
     }
 
@@ -483,7 +514,9 @@ struct Analysis {
         std::vector<uint32_t> targets;
         for (const Spot& s : w.placed) {
             refs[s.node->formId()] = &s;
-            if (Temporary(s) && !Deleted(s)) targets.push_back(s.node->formId());
+            if (!Temporary(s)) continue;
+            if (!Deleted(s)) targets.push_back(s.node->formId());
+            else if (s.group == 8 || s.place == CellPlace::Persistent) Want(s.node->formId(), "E-01", "it is stored with the persistent references");
         }
         std::map<uint32_t, const Node*> cells;
         for (const Spot& c : w.cells) {
@@ -491,7 +524,7 @@ struct Analysis {
             const uint32_t id = c.node->formId();
             const auto h = holders.of.find(id);
             // A plain plugin that holds the cell keeps it in memory from the start.
-            if (h != holders.of.end() && std::any_of(h->second.begin(), h->second.end(), [](const Holder& x) { return !x.master; })) continue;
+            if (h != holders.of.end() && std::any_of(h->second.begin(), h->second.end(), [](const Holder& x) { return !x.master && x.at >= 0; })) continue;
             cells[id] = c.node;
             targets.push_back(id);
         }
@@ -640,6 +673,17 @@ struct Analysis {
         out.onamWant = need.size();
         out.onamWrong = missing || stale;
         if (missing) Add("E-08", "fix", "", "TES4", "", std::to_string(missing) + " change(s) to masters' temporary references, land or navmeshes go into the header's list (ONAM): the game ignores a master's change that is not in it");
+        if (doc.tes4()) {
+            Subs h;
+            uint32_t top = 0;
+            for (const auto& [id, paths] : doc.Index())
+                if (id >> 24 >= own) top = std::max(top, id & 0xFFFFFF);
+            const bool counted = h.Read(*doc.tes4()) && h.U32("HEDR", 4) == doc.CountForHedr();
+            const bool next = out.light || top == 0xFFFFFF || (h.U32("HEDR", 8) & 0xFFFFFF) > top;
+            out.headerWrong = !counted || !next;
+            if (!counted) Add("E-09", "fix", "", "TES4", "", "the header's record count is wrong");
+            if (!next) Add("E-09", "fix", "", "TES4", "", "the header's next object ID is one the plugin already uses");
+        }
         if (stale) Add("E-08", "fix", "", "TES4", "", std::to_string(stale) + " entries of the header's list (ONAM) name nothing it should hold and go: each would take the owner's reference out of the game");
     }
 
@@ -765,9 +809,12 @@ struct Analysis {
         };
         std::vector<Lost> lost;
         std::map<std::string, std::pair<size_t, std::string>> ignored;  // E-37: plugin -> how many, the first
-        for (const auto& [id, list] : holders.of) {
+        for (const auto& [id, all] : holders.of) {
             const auto* f = doc.Find(id);
-            if (!f || f->empty()) continue;
+            std::vector<Holder> list;
+            for (const Holder& h : all)
+                if (h.at >= 0) list.push_back(h);
+            if (!f || f->empty() || list.empty()) continue;
             const Node& n = *doc.At(f->front());
             const std::string t = SigText(n.sig());
             const bool persistent = (n.flags() & 0x400) != 0, persistentAfter = persistent || made.count(id) != 0;
@@ -822,7 +869,7 @@ struct Analysis {
             const auto r = refs.find(id);
             if (r == refs.end() || !Temporary(*r->second) || Deleted(*r->second) || made.count(id)) continue;
             const auto h = holders.of.find(id);
-            if (h != holders.of.end() && std::any_of(h->second.begin(), h->second.end(), [](const Holder& x) { return !x.master || x.persistent; })) continue;
+            if (h != holders.of.end() && std::any_of(h->second.begin(), h->second.end(), [](const Holder& x) { return x.at >= 0 && (!x.master || x.persistent); })) continue;
             for (int i : at) {
                 const std::string& name = ctx.oldOrder[static_cast<size_t>(i)];
                 if (newAt[LowerOf(name)] < myNew) continue;
@@ -841,10 +888,12 @@ struct Analysis {
         out.light = (doc.tes4()->flags() & 0x200) != 0 || EndsWithText(selfLow, ".esl");
         Masters();
         WalkTree(doc.root(), Spot{}, &w);
-        Structure();
-        std::set<uint32_t> forms;
+        std::set<uint32_t> forms, gridWorlds;
         for (const auto& [id, paths] : doc.Index()) forms.insert(id);
-        FindHolders(ed, ctx, headers, forms, catalog, &holders);
+        for (const Spot& c : w.cells)
+            if (c.place == CellPlace::Grid) gridWorlds.insert(c.world);
+        FindHolders(ed, ctx, headers, forms, gridWorlds, catalog, &holders);
+        Structure();
         for (const auto& n : holders.notRead) Add("E-32", "report", "", "", "", "its records are not judged: " + n);
         Links();
         PersistentElsewhere();
@@ -873,6 +922,7 @@ void EsmifyCopiedCells(const std::wstring& staged, const std::wstring& input, co
     for (const Record& r : after->records())
         if (r.type == "CELL" && r.formId >> 24 < masters.size() && !before->Find(r.formId)) copied.push_back(&r);
     if (copied.empty()) return;
+    std::map<uint32_t, std::string> over;  // the copied cell -> the plugins whose change it hides
     for (const auto& name : ctx.newOrder) {
         if (LowerOf(name) == LowerOf(self)) break;  // a later plugin still wins
         const auto it = headers.find(LowerOf(name));
@@ -887,10 +937,12 @@ void EsmifyCopiedCells(const std::wstring& staged, const std::wstring& input, co
                 if (Mapped(map, r.formId) != c->formId) continue;
                 recdiff::SigMap x, y;
                 if (recdiff::Decode(*p, r, &x) && recdiff::Decode(*after, *c, &y) && !recdiff::ChangedFields(x, y).empty())
-                    out->items.push_back({"E-30", "report", "", after->FormKey(c->formId), "CELL", "", "the run copied this world's persistent cell from a master to hold persistent references, and the copy wins over " + name + "'s change of it"});
+                    over[c->formId] += (over[c->formId].empty() ? "" : ", ") + name;
             }
         }
     }
+    for (const auto& [id, names] : over)
+        out->items.push_back({"E-30", "report", "", after->FormKey(id), "CELL", "", "the run copied this world's persistent cell from a master to hold persistent references, and the copy wins over the changes of " + names});
 }
 
 // ---- scripts and configs ------------------------------------------------------------------------------------------------
