@@ -376,15 +376,15 @@ void TestReviewed() {
     {
         // A deleted reference without the flag among the persistent ones; LAND follows ONAM; damage; the counters; a wrong overlay.
         Fixture f(L"skqeedit_esmify_notes");
-        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x920, {}, Ref("REFR", 0x20, 0x921, kRock)))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x01000820, {}, Ref("REFR", 0x20, 0x01000802, kRock)))})));
         f.Run(L"run", &rc);
         CHECK(rc == 0);
-        if (const auto d = Opened(f.out / L"Test.esp")) CHECK(Where(*d, 0x921) == "420:0,2,3,6,8");
+        if (const auto d = Opened(f.out / L"Test.esp")) CHECK(Where(*d, 0x01000802) == "420:0,2,3,6,8");
         const Bytes land = Rec("LAND", 0, 0x911, Sub("DATA", U32Bytes(1))), otherLand = Rec("LAND", 0, 0x911, Sub("DATA", U32Bytes(2)));
         WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x910, 0, 0, land)))})));
         WriteBytes(f.data / L"Late.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("WRLD", World(0xD3C, "Tamriel", GridCell(0x910, 0, 0, otherLand)))})));
         WriteText(f.temp / L"lo.txt", "*Test.esp\n*Late.esm\n");
-        CHECK(!Has(f.Run(L"check", &rc), "different, 0 the same"));  // no ONAM in Late.esm: its LAND does not win (the cell and the world are equal)
+        CHECK(Has(f.Run(L"check", &rc), "Late.esm: 0 different, 2 the same"));  // the cell and the world; no ONAM in Late.esm, so its LAND does not win
         WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x01000820, Rec("REFR", 0x40000, 0x01000801, Bytes{40, 0, 0, 0, 1, 2, 3})))})));
         std::string t = f.Run(L"check", &rc);
         CHECK(rc == 2 && Has(t, "damaged compressed data"));
