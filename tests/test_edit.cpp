@@ -5542,8 +5542,13 @@ void TestCheckOnam() {
     CheckReport r = CheckOf(file, "Test.esm");
     CHECK(CountCode(r, "ONAM_MISSING") == 1 && FirstOf(r, "ONAM_MISSING")->form == "Skyrim.esm:002002" && FirstOf(r, "ONAM_MISSING")->type == "ACHR");
     CHECK(CountCode(r, "ONAM_EXTRA") == 1 && FirstOf(r, "ONAM_EXTRA")->form == "Skyrim.esm:009999");
-    // A plain .esp: ONAM is not checked.
+    // No record behind it and no masters read: it may remove a master's temporary reference, a warning that says so.
+    if (const Finding* e = FirstOf(r, "ONAM_EXTRA"))
+        CHECK(e->severity == "warning" && e->what.find("were not read") != std::string::npos && e->game.find("removes it") != std::string::npos);
+    if (const Finding* m = FirstOf(r, "ONAM_MISSING")) CHECK(m->game.find("ignores this override") != std::string::npos);
+    // A plain .esp: no missing entries (all of its records are made at start).
     CHECK(CountCode(CheckOf(build(Bytes{0x01, 0x20, 0, 0}, 0), "Test.esp"), "ONAM_MISSING") == 0);
+    CHECK(CountCode(CheckOf(build({}, 0), "Test.esp"), "ONAM_MISSING") == 0);
     // refresh-header rebuilds it; the check is then clean, and a second refresh changes nothing.
     Fixture f(file, "Test.esm");
     OpResult res = f.ed->Apply(Op(R"({"op":"refresh-header"})"));
@@ -5556,6 +5561,84 @@ void TestCheckOnam() {
     // No ONAM at all: both temporary overrides are missing.
     r = CheckOf(build({}), "Test.esm");
     CHECK(CountCode(r, "ONAM_MISSING") == 2 && CountCode(r, "ONAM_EXTRA") == 0);
+}
+
+// ONAM entries with no record behind them, judged with and without the masters' files. The game takes a master's
+// temporary reference, LAND or NAVM, when its cell loads, only from the file the last ONAM entry names: an entry for
+// a temporary one with no copy here removes it (warning); a persistent one, another record type, a form no master
+// holds or a copy in a plugin that is no master (made at start) is untouched (note).
+void TestCheckOnamGap() {
+    auto temp = TestTemp() / L"skqeedit_check_onam";
+    std::filesystem::create_directories(temp);
+    auto cellWith = [](uint32_t cellId, const Bytes& pers, const Bytes& tmp) {
+        Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+        Bytes kids;
+        if (!pers.empty()) kids = Join({kids, Group(cellId, 8, pers)});
+        if (!tmp.empty()) kids = Join({kids, Group(cellId, 9, tmp)});
+        return Group(Label("CELL"), 0, Group(cellId & 0xF, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), Group(cellId, 6, kids)}))));
+    };
+    // Skyrim.esm: a temporary REFR 002001 and ACHR 002002, a persistent REFR 002003, a KYWD 000902.
+    WriteStub(temp / L"Skyrim.esm", 1, {},
+              Join({Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x00000902, Sub("EDID", Str("K")))),
+                    cellWith(0x00001000, Rec("REFR", 0x400, 0x00002003, PlacedBody()),
+                             Join({Rec("REFR", 0, 0x00002001, PlacedBody()), Rec("ACHR", 0, 0x00002002, PlacedBody())}))}));
+    // Plain.esp (no master): a temporary REFR of its own, 01002010.
+    WriteStub(temp / L"Plain.esp", 0, {"Skyrim.esm"}, cellWith(0x01001001, {}, Rec("REFR", 0, 0x01002010, PlacedBody())));
+    auto build = [&](uint32_t flags, const Bytes& onam, const Bytes& pers) {
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                           Sub("MAST", Str("Plain.esp")), Sub("DATA", Bytes(8, 0)), Sub("ONAM", onam), Sub("INTV", Bytes{1, 0, 0, 0})});
+        return TrueCount(Join({Rec("TES4", flags, 0, tes4), pers.empty() ? Bytes{} : cellWith(0x00001000, pers, {})}));
+    };
+    auto sevOf = [](const CheckReport& r, const std::string& form) -> std::string {
+        for (const auto& f : r.findings)
+            if (f.code == "ONAM_EXTRA" && f.form == form) return f.severity;
+        return "";
+    };
+    // Test.esm keeps a persistent override of 002003; ONAM lists it, the temporary 002001 and 002002 (no record here),
+    // the KYWD, 009999 (no master holds it), Plain.esp's 002010 and its own 000801.
+    Bytes file = build(1, Ids({0x00002001, 0x00002002, 0x00002003, 0x00000902, 0x00009999, 0x01002010, 0x02000801}),
+                       Rec("REFR", 0x400, 0x00002003, PlacedBody()));
+    CheckReport r = CheckOf(file, "Test.esm", temp.wstring());
+    CHECK(CountCode(r, "ONAM_EXTRA") == 7 && CountCode(r, "ONAM_MISSING") == 0);
+    CHECK(sevOf(r, "Skyrim.esm:002001") == "warning" && sevOf(r, "Skyrim.esm:002002") == "warning");
+    CHECK(sevOf(r, "Skyrim.esm:002003") == "note" && sevOf(r, "Skyrim.esm:000902") == "note" && sevOf(r, "Skyrim.esm:009999") == "note" &&
+          sevOf(r, "Plain.esp:002010") == "note" && sevOf(r, "Test.esm:000801") == "note");
+    for (const auto& f : r.findings) {
+        if (f.code != "ONAM_EXTRA") continue;
+        if (f.form == "Skyrim.esm:002002") CHECK(f.type == "ACHR" && f.what.find("temporary ACHR of Skyrim.esm") != std::string::npos && f.game.find("removes it") != std::string::npos);
+        if (f.form == "Skyrim.esm:002003") CHECK(f.type == "REFR" && f.what.find("persistent REFR override") != std::string::npos);
+        if (f.form == "Skyrim.esm:000902") CHECK(f.type == "KYWD" && f.game.find("not a placed reference") != std::string::npos);
+        if (f.form == "Skyrim.esm:009999") CHECK(f.game.find("no master holds") != std::string::npos);
+        if (f.form == "Plain.esp:002010") CHECK(f.game.find("Plain.esp is not a master") != std::string::npos);
+        if (f.severity == "note") CHECK(f.game.rfind("no effect", 0) == 0);
+    }
+    // Without the masters' files: every entry with no record behind it is a warning that says the masters were not read.
+    r = CheckOf(file, "Test.esm");
+    CHECK(CountCode(r, "ONAM_EXTRA") == 7);
+    for (const char* form : {"Skyrim.esm:002001", "Skyrim.esm:002002", "Skyrim.esm:000902", "Skyrim.esm:009999", "Plain.esp:002010"})
+        CHECK(sevOf(r, form) == "warning");
+    CHECK(sevOf(r, "Skyrim.esm:002003") == "note" && sevOf(r, "Test.esm:000801") == "note");
+    // refresh-header drops every entry with no override behind it; the check is then clean.
+    std::vector<Value> ops = FixOps(r, {"ONAM_EXTRA"}, L"");
+    CHECK(ops.size() == 1 && ops[0].Find("op")->AsString() == "refresh-header");
+    Fixture f(file, "Test.esm");
+    for (const auto& op : ops) CHECK(f.ed->Apply(op).ok);
+    CHECK(CountCode(CheckOf(f.Out(), "Test.esm", temp.wstring()), "ONAM_EXTRA") == 0);
+
+    // A plugin that is no master but keeps an ONAM: its entries fill the same map, so an entry with no record behind it
+    // removes the master's temporary reference too (fix: rebuild-onam); nothing else is reported for it.
+    Bytes plain = build(0, Ids({0x00002001, 0x00002003, 0x00009999}), {});
+    r = CheckOf(plain, "Test.esp", temp.wstring());
+    CHECK(CountCode(r, "ONAM_EXTRA") == 3 && CountCode(r, "ONAM_MISSING") == 0);
+    CHECK(sevOf(r, "Skyrim.esm:002001") == "warning" && sevOf(r, "Skyrim.esm:002003") == "note" && sevOf(r, "Skyrim.esm:009999") == "note");
+    ops = FixOps(r, {"ONAM_EXTRA"}, temp.wstring());
+    CHECK(ops.size() == 1 && ops[0].Find("op")->AsString() == "rebuild-onam");
+    Fixture g(plain, "Test.esp");
+    for (const auto& op : ops) CHECK(g.ed->Apply(op).ok);
+    CHECK(Tes4Sub(g.Out(), "ONAM").empty());
+    CHECK(CountCode(CheckOf(g.Out(), "Test.esp", temp.wstring()), "ONAM_EXTRA") == 0);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
 }
 
 // One ONAM rule for rebuild-onam, refresh-header, SyncOnam and the check: required entries (non-deleted temporary
@@ -8162,6 +8245,7 @@ int TestsMain(int argc, wchar_t** argv) {
     TestCheckRecords();
     TestCheckHeader();
     TestCheckOnam();
+    TestCheckOnamGap();
     TestOnamOneRule();
     TestCheckLowRefByName();
     TestCheckLeNoHeaderStamp();

@@ -913,11 +913,11 @@ struct Editor::Impl {
 
     // rebuild-onam: ONAM made again from the records by the one ONAM rule (OnamExpected, check.h), sorted: every
     // override that belongs, plus the entries already listed that are only accepted (deleted overrides, dialogue:
-    // what to do with those is not decided, so they are neither added nor dropped). Only where the game reads
-    // ONAM: a plugin that keeps one or loads as a master.
+    // what to do with those is not decided, so they are neither added nor dropped). Only for a plugin that keeps one
+    // or loads as a master (a plugin that is no master needs none: all of its records are made at start).
     bool OpRebuildOnam(const Value&) {
         if (!HasOnam() && !InMastersGroup()) {
-            return Fail("bad_op", doc.name() + " has no ONAM and is not a master (no ESM flag, not .esm or .esl): the game reads ONAM only from master files, so there is nothing to rebuild");
+            return Fail("bad_op", doc.name() + " has no ONAM and is not a master (no ESM flag, not .esm or .esl): a plugin that is no master needs none (all of its records are made when the game starts), so there is nothing to rebuild");
         }
         std::vector<uint32_t> want, accepted;
         OnamExpected(doc, SelfIndex(), &want, &accepted);
@@ -13233,7 +13233,8 @@ const char* OpHelp() {
       deleted; deleted ones and dialogue overrides (DIAL, INFO, SCEN, DLBR)
       already listed are kept, never added; sorted. The same rule as
       refresh-header and check. Only for a plugin that keeps ONAM or is a
-      master (ESM flag, .esm or .esl; the game reads it only from masters).
+      master (ESM flag, .esm or .esl). An entry with no record behind it is
+      dropped: the game would take that form from no file when its cell loads.
   {"op":"upgrade-le"[,"ck_drops":true][,"keep_order":true][,"data":"<folder>"]}
       A Skyrim LE plugin (HEDR 0.94, records at form 43 or 40) converted to SE's
       form 44 as the Creation Kit converts it on save; anything else is refused

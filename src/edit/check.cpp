@@ -1029,30 +1029,139 @@ struct Checker {
         if (unknown) rep.skipped.push_back("master order: " + std::to_string(unknown) + " master file(s) missing, their place not judged");
     }
 
+    // What the game does with an ONAM entry for a master's form that this plugin holds no record for. The game keeps
+    // one map FormID -> file, filled from every plugin's ONAM as the headers are read (a later plugin's entry replaces
+    // an earlier one's). When a cell loads, each master-flagged file's temporary children (placed references, LAND,
+    // NAVM) are read in load order, and a record is taken only when the map has no entry for it or names that file.
+    // So the entry stops every master's copy, and this plugin has none to give. It has no effect on a form that
+    // exists before any cell loads: a persistent reference (read at start) or a copy held by a plugin that is not a
+    // master (all of its records are read at start).
+    struct OnamGap {
+        int verdict = -1;  // 1 the game never makes the form, 0 no effect, -1 can't tell (a master's file not read)
+        std::string type, holder, why;
+    };
+    OnamGap JudgeOnamGap(uint32_t stored) {
+        OnamGap g;
+        const uint32_t h = stored >> 24, id = stored & 0xFFFFFF;
+        bool unknown = dir.empty(), temporary = false;
+        for (uint32_t m = h; m < self && !dir.empty(); ++m) {
+            Document* d = ed.MasterFile(m);
+            if (!d) {
+                unknown = true;
+                continue;
+            }
+            // The owner's index in that file's own master list (the owner's own file: its own index).
+            std::vector<std::string> ms = MastersOfDocument(*d);
+            uint32_t index = static_cast<uint32_t>(ms.size());
+            if (m != h) {
+                index = UINT32_MAX;
+                for (size_t i = 0; i < ms.size(); ++i)
+                    if (Lower(ms[i]) == Lower(masters[h])) index = static_cast<uint32_t>(i);
+                if (index == UINT32_MAX) continue;
+            }
+            const std::vector<Path>* found = d->Find(index << 24 | id);
+            if (!found || found->empty()) continue;
+            const Node* n = d->At(found->front());
+            if (!n) continue;
+            const std::string t = SigText(n->sig());
+            if (g.type.empty()) g.type = t;
+            if (t != "LAND" && t != "NAVM" && !IsPlaced(t)) {
+                g.verdict = 0;
+                g.why = "it is a " + t + " in " + masters[m] + ", not a placed reference, LAND or NAVM: ONAM is used only when a cell's temporary children load";
+                return g;
+            }
+            if (IsPlaced(t) && (n->flags() & 0x400)) {
+                g.verdict = 0;
+                g.why = "it is a persistent reference in " + masters[m] + ": persistent references are made when the game starts, without ONAM";
+                return g;
+            }
+            if (!InMasterGroup(*d)) {
+                g.verdict = 0;
+                g.why = masters[m] + " is not a master (no ESM flag, not .esm or .esl): all of its records are made when the game starts, without ONAM";
+                return g;
+            }
+            temporary = true;
+            g.type = t;
+            g.holder = masters[m];
+        }
+        if (temporary) {
+            g.verdict = 1;
+        } else if (!unknown) {
+            g.verdict = 0;
+            g.why = "no master holds a record with that ID";
+        }
+        return g;
+    }
+
     void OnamChecks(const Header& hdr) {
-        if (!InMasterGroup(doc)) return;
+        const bool master = InMasterGroup(doc);
+        if (!master && hdr.onam.empty()) return;
         std::vector<uint32_t> required, accepted;
         OnamExpected(doc, self, &required, &accepted);
         std::vector<uint32_t> have = hdr.onam;
         std::sort(have.begin(), have.end());
-        auto typeOf = [&](uint32_t id) -> std::string {
+        have.erase(std::unique(have.begin(), have.end()), have.end());
+        auto recordOf = [&](uint32_t id) -> const Node* {
             const std::vector<Path>* p = doc.Find(id);
-            if (!p || p->empty()) return "";
-            const Node* n = doc.At(p->front());
-            return n ? SigText(n->sig()) : "";
+            if (!p || p->empty()) return nullptr;
+            return doc.At(p->front());
         };
-        for (uint32_t id : required) {
-            if (std::binary_search(have.begin(), have.end(), id)) continue;
-            rep.findings.push_back(Make("warning", "ONAM_MISSING", FormKey(id), typeOf(id), "ONAM",
-                                        "override of a temporary reference, LAND or NAVM not listed in the header's ONAM",
-                                        "the game reads ONAM to find a master-group plugin's overrides of temporary forms",
-                                        "refresh-header"));
+        // Missing entries matter only in a master: a plugin that is not one has all of its records made at start.
+        if (master) {
+            for (uint32_t id : required) {
+                if (std::binary_search(have.begin(), have.end(), id)) continue;
+                const Node* n = recordOf(id);
+                rep.findings.push_back(Make("warning", "ONAM_MISSING", FormKey(id), n ? SigText(n->sig()) : "", "ONAM",
+                                            "override of a master's temporary reference, LAND or NAVM not listed in the header's ONAM",
+                                            "the game ignores this override: when a cell loads, a master-flagged plugin's copy of a master's "
+                                            "temporary reference, LAND or NAVM is used only if its ONAM lists it, so the master's copy stays",
+                                            "refresh-header"));
+            }
         }
+        const char* fix = master ? "refresh-header" : "rebuild-onam";
         for (uint32_t id : have) {
             if (std::binary_search(required.begin(), required.end(), id) || std::binary_search(accepted.begin(), accepted.end(), id)) continue;
-            rep.findings.push_back(Make("note", "ONAM_EXTRA", FormKey(id), typeOf(id), "ONAM",
-                                        "ONAM lists a form that is no override in this file of a temporary reference, LAND, NAVM or dialogue",
-                                        "the game looks the form up in vain", "refresh-header"));
+            const Node* n = recordOf(id);
+            const std::string form = FormKey(id);
+            if ((id >> 24) >= self) {
+                // This plugin's own form (or an index past its masters, read as its own).
+                if (!master) continue;
+                rep.findings.push_back(Make("note", "ONAM_EXTRA", form, n ? SigText(n->sig()) : "", "ONAM",
+                                            "ONAM lists " + form + ", a form of this plugin's own",
+                                            "no effect: ONAM decides which file's copy of a form is used, and only this plugin has one", fix));
+                continue;
+            }
+            if (n) {
+                // A record is here (a persistent reference, another record type): the game makes this plugin's copy
+                // as it would without the entry.
+                if (!master) continue;
+                const std::string t = SigText(n->sig());
+                const std::string what = IsPlaced(t) ? "a persistent " + t + " override" : "a " + t + " override";
+                rep.findings.push_back(Make("note", "ONAM_EXTRA", form, t, "ONAM",
+                                            "ONAM lists " + form + ", " + what + " in this file, not an override of a temporary reference, LAND or NAVM",
+                                            "no effect: ONAM is used only when a cell's temporary references, LAND and NAVM load, and this "
+                                            "file's record is made as it would be without the entry", fix));
+                continue;
+            }
+            OnamGap g = JudgeOnamGap(id);
+            if (g.verdict == 0) {
+                rep.findings.push_back(Make("note", "ONAM_EXTRA", form, g.type, "ONAM",
+                                            "ONAM lists " + form + " and this file holds no record for it", "no effect: " + g.why, fix));
+            } else if (g.verdict == 1) {
+                rep.findings.push_back(Make("warning", "ONAM_EXTRA", form, g.type, "ONAM",
+                                            "ONAM lists " + form + ", a temporary " + g.type + " of " + g.holder + ", and this file holds no record for it",
+                                            "the game removes it: when the cell loads it takes this " + g.type +
+                                                " only from the file ONAM names, and this file has no copy, so it is never made (unless a "
+                                                "plugin later in the load order lists it in its own ONAM and holds a copy)",
+                                            fix));
+            } else {
+                rep.findings.push_back(Make("warning", "ONAM_EXTRA", form, "", "ONAM",
+                                            "ONAM lists " + form + " and this file holds no record for it (the masters' files were not read)",
+                                            "if it names a master's temporary reference, LAND or NAVM, the game removes it: when the cell "
+                                            "loads it takes it only from the file ONAM names, and this file has no copy, so it is never made "
+                                            "(give --data with the masters to check)",
+                                            fix));
+            }
         }
     }
 };
@@ -1223,6 +1332,7 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
         ops.push_back(std::move(v));
     }
     if (fixes.count("refresh-header")) ops.push_back(op("refresh-header"));
+    else if (fixes.count("rebuild-onam")) ops.push_back(op("rebuild-onam"));  // a plugin that is no master but keeps ONAM
     // A count set to its list's length (a set that puts a wrong count right needs no force).
     for (const auto& [key, value] : countFixes) {
         Value v = op("set");
