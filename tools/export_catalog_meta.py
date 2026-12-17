@@ -98,6 +98,9 @@ display = {}
 for rt, fs, _, d in rows:
     if d and " - " in d:
         display[f"{rt}.{fs}"] = d.split(" - ", 1)[1]
+# Names the reference database has wrong. WEAP NAM7 is the attack loop sound
+# (TNAM is the attack fail sound).
+display["WEAP.NAM7"] = "Attack Loop Sound"
 cat["_multi"] = multi
 cat["_display"] = dict(sorted(display.items()))
 cat["_names"] = NAMES

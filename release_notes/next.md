@@ -16,6 +16,10 @@ Draft for the next release (version number not set yet).
 
 - **build-assets: the forms a script fetches.** `pex` gains `parent_path` (`scripts\<parent>.pex`, searchable as a file name). New tables `pex_form_refs` (every call that fetches a form by a number and a plugin name: `Game.GetFormFromFile`, `GetForm`, `GetFormEx`, and wrappers that pass an integer and then a plugin name; not the `getForm` of JContainers' JMap, JArray and JFormDB; with the call's `kind` literal, propagated, property_default or dynamic, the number as the script holds it, `form_id`, the lower-case `plugin` and what is NULL when the script computes it) and `pex_lookups` (forms fetched by EditorID: `Quest.GetQuest`, `Keyword.GetKeyword`, `GetFormFromEditorID`; and plugins by name: `Game.GetModByName`, `GetLightModByName`; `arg` is the literal text). Both come from the compiled scripts through the skqe-papyrus-tools library (the same reading as `pex refs`), linked into skqe; the CMake pin is `SKQE_PAPYRUS_TAG`.
 
+## Field names
+
+- **WEAP NAM7 is named "Attack Loop Sound"** (it was "Attack Fail Sound", the same as TNAM). NAM7 is the attack loop sound. The name shows in `skqe fields <plugin> WEAP --names` and in the column description (`st_columns.description`) of a newly built plugin database or corpus; column names and exported values are unchanged, and an existing database keeps the old description until it is rebuilt. `skqe-w set` no longer warns of an open catalog row on this field.
+
 ## skqe-w
 
 - **Value names:** `describe` shows names (`value names` / `bit names`) for numbers of fields that have a list but no enum or flag type, the lists a check limits among them, and build-db binds a column to such a list where no other list named it. They are for reading only: `set` takes and refuses what it did before.

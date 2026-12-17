@@ -218,6 +218,12 @@ void TestHeaderFacts(const PatternCatalog& cat) {
     if (bad) CHECK(bad->info().overrideCount == 0);
 }
 
+// xEdit's names for subrecords: WEAP NAM7 is the loop sound, not a second "Attack Fail Sound" like TNAM.
+void TestWeaponSoundNames(const PatternCatalog& cat) {
+    CHECK(cat.Display("WEAP", "NAM7") == "Attack Loop Sound");
+    CHECK(cat.Display("WEAP", "TNAM") == "Attack Fail Sound");
+}
+
 void TestExportRequest() {
     std::vector<ExportTarget> t;
     std::string err;
@@ -2438,6 +2444,8 @@ int TestsMain(int argc, wchar_t** argv) {
     TestTextDecoding();
     if (trace) fprintf(stderr, "test: %s\n", "TestHeaderFacts");
     TestHeaderFacts(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestWeaponSoundNames");
+    TestWeaponSoundNames(cat);
     if (trace) fprintf(stderr, "test: %s\n", "TestExportRequest");
     TestExportRequest();
     if (trace) fprintf(stderr, "test: %s\n", "TestValidPlugin");
