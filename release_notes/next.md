@@ -23,6 +23,7 @@ Draft for the next release (version number not set yet).
 ## Record header flag names
 
 - **Names for more record header flags** (the dictionary's `{rt}_head` lists: view `record_flags_v` / `form_flag_names_v` of a newly built plugin database; an existing database keeps the old lists until it is rebuilt): TES4 bit 9 (0x200) `ESL` (light plugin); REFR 0x8000 `Visible When Distant`, 0x2000000 `No AI Acquire`, 0x20000000 `Don't Havok Settle`, 0x40000000 `No Respawn (inverse of Respawns)`. `skqe-w` takes record header flags as numbers, as before (`set-flags`, `set-header`).
+- **`skqe-w` ops refuse a value of the wrong type** (`bad_op`) instead of reading it as 0, off or the default and reporting the op done: `set-flags` with a name or other text that is no number (or with neither `set` nor `clear`), a number or choice given as `true` / `false`, a yes/no key (`force`, `deleted`, `winners`, ...) given as a number or text, an `objectId`, `grid` or raw hex value that is only partly a number. Numbers and `true` / `false` where they belong are taken as before.
 - **The missing-subrecord warning of `skqe-w`** (`add-record` and the like) no longer says the Creation Kit always writes the listed subrecords. It says what that rests on: the Creation Kit's save code appears to write them without a condition, and some base game records lack such fields too. When it is given is unchanged.
 
 ## skqe-w

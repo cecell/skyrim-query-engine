@@ -96,7 +96,7 @@
         if (!key) return Fail("bad_op", "give " + what);
         int64_t n;
         if (!key->IsString()) {
-            if (!key->ToInt(&n) || n < 0 || static_cast<size_t>(n) >= list.size()) {
+            if (!OpInt(*key, &n) || n < 0 || static_cast<size_t>(n) >= list.size()) {
                 return Fail("not_found", what + " " + JsonOf(*key) + ": " + std::to_string(list.size()) + " here");
             }
             *out = static_cast<size_t>(n);
@@ -127,7 +127,7 @@
             return true;
         }
         int64_t i;
-        if (!v->ToInt(&i) || i < 0 || static_cast<size_t>(i) > (move ? n - 1 : n)) return false;
+        if (!OpInt(*v, &i) || i < 0 || static_cast<size_t>(i) > (move ? n - 1 : n)) return false;
         *out = static_cast<size_t>(i);
         return true;
     }
@@ -164,7 +164,7 @@
 
     bool AliasEntry(VmadEdit& x, const Value& a, vmad::Alias** out) {
         int64_t id;
-        if (!a.ToInt(&id) || a.kind() == Value::Kind::Float || id < 0 || id > 0xFFFE) return Fail("bad_op", "alias: an alias ID, 0 to 65534");
+        if (!OpInt(a, &id) || a.kind() == Value::Kind::Float || id < 0 || id > 0xFFFE) return Fail("bad_op", "alias: an alias ID, 0 to 65534");
         if (!x.v.frag.present || x.v.frag.unknown < 2) return Fail("not_found", x.formText + " VMAD has no alias entries");
         std::vector<vmad::Alias*> hits;
         for (auto& al : x.v.frag.aliases) {
@@ -228,7 +228,7 @@
                         int64_t id;
                         if (a->IsString() && Lower(a->AsString()) == "none") {
                             id = 0xFFFF;
-                        } else if (!a->ToInt(&id) || a->kind() == Value::Kind::Float || id < 0 || id > 0xFFFE) {
+                        } else if (!OpInt(*a, &id) || a->kind() == Value::Kind::Float || id < 0 || id > 0xFFFE) {
                             return Fail("bad_value", name + ".alias: 0 to 65534, or \"None\"");
                         }
                         alias = static_cast<uint16_t>(id);
@@ -279,7 +279,7 @@
                 if (v.IsString() && v.AsString().rfind("raw:", 0) == 0 && v.AsString().size() == 12) {
                     char* end = nullptr;
                     bits = static_cast<uint32_t>(strtoul(v.AsString().c_str() + 4, &end, 16));
-                    if (*end) return Fail("bad_value", name + ": raw:XXXXXXXX, eight hex digits");
+                    if (*end || !isxdigit(static_cast<unsigned char>(v.AsString()[4]))) return Fail("bad_value", name + ": raw:XXXXXXXX, eight hex digits");
                 } else if (IsNum(v)) {
                     float f = static_cast<float>(Num(v));
                     if (std::isinf(f) && !std::isinf(Num(v))) return Fail("bad_value", name + ": too large for a float");
@@ -346,7 +346,7 @@
             return true;
         }
         int64_t n;
-        if (!v->ToInt(&n) || (n != 1 && n != 3)) return false;
+        if (!OpInt(*v, &n) || (n != 1 && n != 3)) return false;
         *out = static_cast<uint8_t>(n);
         return true;
     }
@@ -364,7 +364,7 @@
             return false;
         }
         int64_t n;
-        if (!v->ToInt(&n) || n < 0 || n > 3) return false;
+        if (!OpInt(*v, &n) || n < 0 || n > 3) return false;
         *out = static_cast<uint8_t>(n);
         return true;
     }
@@ -653,7 +653,7 @@
                 return SaveVmad(x, "vmad-remove-alias", "VMAD alias " + JsonOf(*a), force);
             }
             int64_t id;
-            if (!a->ToInt(&id) || a->kind() == Value::Kind::Float || id < 0 || id > 0xFFFE) return Fail("bad_op", "alias: an alias ID, 0 to 65534");
+            if (!OpInt(*a, &id) || a->kind() == Value::Kind::Float || id < 0 || id > 0xFFFE) return Fail("bad_op", "alias: an alias ID, 0 to 65534");
             vmad::Fragments& f = x.v.frag;
             if (!f.present) {
                 f = vmad::Fragments();

@@ -59,7 +59,7 @@
             }
         } else {
             int64_t n;
-            if (!v.ToInt(&n) || n < 0 || n > 0xFFFFFFFFLL) return Fail("bad_value", name + ": expected a FormID (Owner.esm:XXXXXX)");
+            if (!OpInt(v, &n) || n < 0 || n > 0xFFFFFFFFLL) return Fail("bad_value", name + ": expected a FormID (Owner.esm:XXXXXX)");
             *out = static_cast<uint32_t>(n);
         }
         if (*out == 0) {
@@ -173,7 +173,7 @@
                                                   " holds its index in parameter 3: give it as \"param3\" (the reference stays 0)");
                     }
                     int64_t idx;
-                    if (!pv || !pv->ToInt(&idx) || pv->kind() == Value::Kind::Float || idx < INT32_MIN || idx > 0xFFFFFFFFLL) {
+                    if (!pv || !OpInt(*pv, &idx) || pv->kind() == Value::Kind::Float || idx < INT32_MIN || idx > 0xFFFFFFFFLL) {
                         return Fail("needs_value", fieldText + ": run on " + std::to_string(now) +
                                                        " needs its index (alias ID, package data input or event member) as \"param3\" in the same op");
                     }
@@ -285,9 +285,9 @@
             if (!v.Find(k)) return Fail("bad_op", std::string("condition: give ") + k);
         Bytes c(32, 0);
         int64_t n;
-        if (!v.Find("type_flags")->ToInt(&n) || n < 0 || n > 255) return Fail("bad_value", "condition.type_flags: a byte");
+        if (!OpInt(*v.Find("type_flags"), &n) || n < 0 || n > 255) return Fail("bad_value", "condition.type_flags: a byte");
         c[0] = static_cast<uint8_t>(n);
-        if (!v.Find("func_idx")->ToInt(&n) || n < 0 || n > 0xFFFF) return Fail("bad_value", "condition.func_idx: 0 to 65535");
+        if (!OpInt(*v.Find("func_idx"), &n) || n < 0 || n > 0xFFFF) return Fail("bad_value", "condition.func_idx: 0 to 65535");
         c[8] = static_cast<uint8_t>(n);
         c[9] = static_cast<uint8_t>(n >> 8);
         auto put = [&](const char* key, size_t at, bool formFirst) -> bool {
@@ -304,7 +304,7 @@
                 return true;
             }
             if (x->kind() == Value::Kind::Float) return Fail("bad_value", std::string("condition.") + key + ": a whole number");
-            if (!x->ToInt(&n) || n < INT32_MIN || n > 0xFFFFFFFFLL) return Fail("bad_value", std::string("condition.") + key + ": out of range");
+            if (!OpInt(*x, &n) || n < INT32_MIN || n > 0xFFFFFFFFLL) return Fail("bad_value", std::string("condition.") + key + ": out of range");
             PutU32(c.data() + at, static_cast<uint32_t>(n));
             return true;
         };
@@ -358,11 +358,11 @@
         const Value* list = op.Find("list");
         if (list && list->kind() == Value::Kind::Map) {
             int64_t occ = 0;
-            if (const Value* o = list->Find("occurrence"); o && (!o->ToInt(&occ) || occ < 0)) return Fail("bad_op", "list.occurrence: 0 or more");
+            if (const Value* o = list->Find("occurrence"); o && (!OpInt(*o, &occ) || occ < 0)) return Fail("bad_op", "list.occurrence: 0 or more");
             Sig anchor;
             if (const Value* c = list->Find("condition")) {
                 int64_t n;
-                if (!c->ToInt(&n) || n < 0) return Fail("bad_op", "list.condition: 0 or more");
+                if (!OpInt(*c, &n) || n < 0) return Fail("bad_op", "list.condition: 0 or more");
                 size_t seen = 0;
                 for (size_t i = 0; i < b.subs.size(); ++i) {
                     if (!SigIs(b.subs[i].sig, "CTDA") || seen++ != static_cast<size_t>(n)) continue;
@@ -535,7 +535,7 @@
             bool up = tv->AsString() == "up";
             if (up ? from == 0 : from + 1 >= count) return Fail("not_found", "CTDA[" + std::to_string(n) + "] is already " + (up ? "first" : "last") + " in " + where);
             to = up ? from - 1 : from + 1;
-        } else if (tv && tv->ToInt(&t) && t >= 0 && static_cast<size_t>(t) < count) {
+        } else if (tv && OpInt(*tv, &t) && t >= 0 && static_cast<size_t>(t) < count) {
             to = static_cast<size_t>(t);
         } else {
             return Fail("bad_op", "to: \"up\", \"down\" or an index 0 to " + std::to_string(count - 1) + " in " + where);

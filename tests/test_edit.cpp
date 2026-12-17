@@ -7266,6 +7266,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_review317.inc"
 #include "test_validation.inc"
 #include "test_flag_names.inc"
+#include "test_wrong_type.inc"
 #include "test_field_model.inc"
 #include "test_edit_menu.inc"
 #include "test_edit_menu2.inc"
@@ -8290,6 +8291,7 @@ int TestsMain(int argc, wchar_t** argv) {
     RunReview317Tests();
     RunValidationTests();
     RunFlagNamesTests();
+    RunWrongTypeTests();
     RunFieldModelTests();
     RunEditMenuTests();
     RunEditMenu2Tests();

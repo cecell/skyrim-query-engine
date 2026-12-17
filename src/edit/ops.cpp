@@ -93,6 +93,29 @@ bool BoolOr(const Value& op, const char* key, bool dflt) {
     const Value* v = op.Find(key);
     return v && v->kind() == Value::Kind::Bool ? v->AsBool() : dflt;
 }
+// A whole number as an op gives one. Value::ToInt takes true and false as 1 and 0; here they are no number.
+bool OpInt(const Value& v, int64_t* out) { return v.kind() != Value::Kind::Bool && v.ToInt(out); }
+
+// set-flags "set" / "clear": a number, or text that is one number from end to end ("0x400", "1024"). Negative numbers
+// down to -2^31 are their 32 bits, as before; anything wider than 32 bits is no set of record flags.
+bool FlagBitsOf(const Value& v, int64_t* out) {
+    int64_t n = 0;
+    if (v.IsString()) {
+        const std::string& s = v.AsString();
+        const char* begin = s.c_str();
+        char* end = nullptr;
+        errno = 0;
+        n = strtoll(begin, &end, 0);
+        if (end == begin || errno == ERANGE) return false;
+        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+        if (end != begin + s.size()) return false;
+    } else if (!OpInt(v, &n)) {
+        return false;
+    }
+    if (n < INT32_MIN || n > 0xFFFFFFFFLL) return false;
+    *out = n;
+    return true;
+}
 
 bool IsPlacedType(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PMIS" || t == "PARW" || t == "PGRE" || t == "PBEA" || t == "PFLA" ||
@@ -1922,7 +1945,7 @@ struct Editor::Impl {
             const std::string& s = v.AsString();
             char* end = nullptr;
             unsigned long long n = strtoull(s.c_str() + 11, &end, 16);
-            if (s.size() != 20 || end != s.c_str() + 19 || *end != ']') return false;
+            if (s.size() != 20 || end != s.c_str() + 19 || *end != ']' || !isxdigit(static_cast<unsigned char>(s[11]))) return false;
             *id = static_cast<uint32_t>(n);
             *isId = true;
             return true;
@@ -2336,7 +2359,7 @@ struct Editor::Impl {
             if (v->kind() != Value::Kind::Map) return Fail("bad_op", "codepages is {\"language\":code page, ..}");
             for (const auto& m : v->Members()) {
                 int64_t cp;
-                if (!m.second.ToInt(&cp) || cp <= 0 || cp > 65535 || cp == 65001) return Fail("bad_op", "codepages: " + m.first + " needs a code page number");
+                if (!OpInt(m.second, &cp) || cp <= 0 || cp > 65535 || cp == 65001) return Fail("bad_op", "codepages: " + m.first + " needs a code page number");
                 perLanguage[Lower(m.first)] = cp;
             }
         }
@@ -2555,7 +2578,8 @@ struct Editor::Impl {
                 char buf[3] = {h[i], h[i + 1], 0};
                 char* end = nullptr;
                 long v = strtol(buf, &end, 16);
-                if (*end) return Fail("bad_value", "raw needs hex digits");
+                if (*end || !isxdigit(static_cast<unsigned char>(buf[0])) || !isxdigit(static_cast<unsigned char>(buf[1])))
+                    return Fail("bad_value", "raw needs hex digits");
                 out->push_back(static_cast<uint8_t>(v));
             }
             return true;
@@ -6089,8 +6113,15 @@ struct Editor::Impl {
     // An object ID asked for ("objectId", hex text or a number), as the rules on a plugin's own IDs allow it.
     bool ParseObjectId(const Value* want, uint32_t* id) {
         int64_t v = 0;
-        if (want->IsString()) v = strtoll(want->AsString().c_str(), nullptr, 16);
-        else want->ToInt(&v);
+        if (want->IsString()) {
+            const std::string& s = want->AsString();
+            char* end = nullptr;
+            v = strtoll(s.c_str(), &end, 16);
+            while (*end == ' ' || *end == '\t') ++end;
+            if (s.empty() || end != s.c_str() + s.size()) return Fail("bad_op", "objectId is not a hex object ID: " + JsonOf(*want));
+        } else if (!OpInt(*want, &v)) {
+            return Fail("bad_op", "objectId is a number or hex text, not " + JsonOf(*want));
+        }
         if (v <= 0 || v > 0xFFFFFF) return Fail("bad_op", "objectId out of range");
         *id = static_cast<uint32_t>(v);
         return true;
@@ -9151,11 +9182,13 @@ struct Editor::Impl {
         if (!FindUnique(formText, op, &path, &stored)) return false;
         const Node& node = *doc.At(path);
         int64_t set = 0, clear = 0;
-        if (const Value* v = op.Find("set")) {
-            if (!(v->IsString() ? (set = strtoll(v->AsString().c_str(), nullptr, 0), true) : v->ToInt(&set))) return Fail("bad_op", "set must be a number");
-        }
-        if (const Value* v = op.Find("clear")) {
-            if (!(v->IsString() ? (clear = strtoll(v->AsString().c_str(), nullptr, 0), true) : v->ToInt(&clear))) return Fail("bad_op", "clear must be a number");
+        if (!op.Find("set") && !op.Find("clear")) return Fail("bad_op", "set-flags needs \"set\" or \"clear\" (record header flags as a number, such as \"0x400\")");
+        for (const auto& k : {std::make_pair("set", &set), std::make_pair("clear", &clear)}) {
+            const Value* v = op.Find(k.first);
+            if (v && !FlagBitsOf(*v, k.second)) {
+                return Fail("bad_op", std::string("set-flags: \"") + k.first + "\" is not a number of flag bits: " + JsonOf(*v) +
+                                          " (give the bits as a number up to 32 bits, such as \"0x400\"; flag names are not taken)");
+            }
         }
         uint32_t bits = static_cast<uint32_t>(set | clear);
         if (bits & kFlagDeleted) return Fail("bad_op", "use delete-record for the deleted flag");
@@ -10820,7 +10853,7 @@ struct Editor::Impl {
                     const std::string& t = x.AsString();
                     char* end = nullptr;
                     unsigned long v = strtoul(t.c_str(), &end, 16);
-                    if (t.empty() || *end) return Fail("bad_op", "reserve: not a hex object ID: " + t);
+                    if (t.empty() || *end || t.find('-') != std::string::npos) return Fail("bad_op", "reserve: not a hex object ID: " + t);
                     id = static_cast<uint32_t>(v);
                 } else if (x.kind() == Value::Kind::Int) {
                     id = static_cast<uint32_t>(x.AsInt());
@@ -11013,6 +11046,89 @@ struct Editor::Impl {
 #include "edit/ops_navprims.inc"
 #include "edit/ops_restore.inc"
 
+    // A key whose value has the wrong type must not be read as its default (a flag as off, a number as 0, a choice as
+    // the default one) with the op reported done: it is refused before anything changes. null is "not given". Only the
+    // keys an op reads are looked at; values inside lists and maps are checked where they are read.
+    bool TypeGate(const Value& op, const std::string& name) {
+        auto given = [&](const char* k) -> const Value* {
+            const Value* v = op.Find(k);
+            return v && v->kind() != Value::Kind::Null ? v : nullptr;
+        };
+        auto bad = [&](const char* k, const char* wants) {
+            return Fail("bad_op", name + ": \"" + k + "\" " + wants + ", not " + JsonOf(*op.Find(k)));
+        };
+        static const std::map<std::string, std::vector<const char*>> kBools = {
+            {"rebuild-onam", {"deleted"}},
+            {"copy-as-override", {"replace"}},
+            {"add-master", {"fileSize"}},
+            {"clean-masters", {"report", "winners", "winners_among_masters"}},
+            {"add-record", {"persistentCell"}},
+            {"apply-map", {"esl", "force-identity", "force-possible", "check_target"}},
+            {"compact-light", {"esl", "force-identity", "force-possible", "check_target"}},
+            {"renumber", {"force-identity", "force-possible", "check_target"}},
+            {"delete-record", {"withChildren"}},
+            {"remove-override", {"withChildren"}},
+            {"refresh-header", {"count", "next", "onam"}},
+            {"upgrade-le", {"ck_drops", "keep_order"}},
+            {"finalize-navmesh", {"plan"}},
+            {"add-navmesh", {"compressed", "navi"}},
+            {"remove-triangles", {"prune-vertices", "prune_vertices"}},
+            {"set-navmesh-geometry", {"safe-grid"}},
+            {"regenerate", {"keep_rnam_ofst"}},
+            {"regenerate-locations", {"keep_rnam_ofst"}},
+            {"vmad-remove-fragment", {"dropEmpty"}},
+        };
+        if (auto it = kBools.find(name); it != kBools.end())
+            for (const char* k : it->second)
+                if (const Value* v = given(k); v && v->kind() != Value::Kind::Bool) return bad(k, "is true or false");
+        // force: the navmesh geometry ops (and set of a navmesh's NVNM) also take the names of questions (NavReadForce).
+        if (const Value* v = given("force"); v && v->kind() != Value::Kind::Bool) {
+            static const std::set<std::string> kNamed = {"move-vertex", "move-edge", "snap-edge-to-cell-border", "add-triangles",
+                                                         "remove-triangles", "flip-triangle", "set-navmesh-geometry"};
+            const bool named = kNamed.count(name) || (name == "set" && Lower(StrOr(op, "field", "")).rfind("nvnm", 0) == 0);
+            if (!named) return bad("force", "is true or false");
+        }
+        std::vector<const char*> numbers = {"nth", "occurrence"};
+        if (name == "add-condition") numbers.push_back("index");
+        if (name == "move-condition") numbers.push_back("condition");
+        if (name == "move-sub") numbers.push_back("to");
+        if (name == "set-form-version") numbers.push_back("version");
+        if (name == "add-record") numbers.push_back("flags");
+        if (name == "convert-text-utf8") numbers.push_back("codepage");
+        if (name.rfind("vmad-", 0) == 0) numbers.insert(numbers.end(), {"index", "phase", "stage", "log", "format"});
+        int64_t n = 0;
+        for (const char* k : numbers)
+            if (const Value* v = given(k); v && !OpInt(*v, &n)) return bad(k, "is a whole number");
+        // Choices read as text: any other type would be read as the default choice.
+        std::vector<const char*> texts;
+        if (name == "finalize-navmesh" || name == "drop-navmesh" || name == "undelete-navmesh" || name == "delete-navmesh")
+            texts = {"split-tjunctions", "splitTjunctions", "empty-navmeshes", "emptyNavmeshes", "clockwise", "grid"};
+        if (name == "drop-navmesh" || name == "undelete-navmesh") texts.insert(texts.end(), {"patch", "scope", "door-markers"});
+        if (name == "flip-triangle") texts.push_back("mode");
+        if (name == "trim-navi") texts.push_back("nvpp");
+        if (name == "add-master") texts.push_back("at");
+        for (const char* k : texts)
+            if (const Value* v = given(k); v && !v->IsString()) return bad(k, "is text");
+        if (name == "drop-navmesh" || name == "undelete-navmesh")
+            if (const Value* v = given("esl"); v && v->kind() != Value::Kind::Bool && !v->IsString()) return bad("esl", "is auto, yes or no");
+        if (name == "add-record")
+            if (const Value* g = given("grid")) {
+                if (g->kind() != Value::Kind::List || g->Items().size() != 2 || !OpInt(g->Items()[0], &n) || !OpInt(g->Items()[1], &n))
+                    return bad("grid", "is [x, y], two whole numbers");
+            }
+        if (name == "move-ref")
+            if (const Value* p = given("position"); p && p->kind() == Value::Kind::List)
+                for (const Value& c : p->Items())
+                    if (c.kind() == Value::Kind::Bool) return bad("position", "is [x, y, z], three numbers");
+        if (name == "add-record")
+            if (const Value* subs = given("subs"); subs && subs->kind() == Value::Kind::List)
+                for (const Value& s : subs->Items())
+                    if (const Value* f = s.kind() == Value::Kind::Map ? s.Find("force") : nullptr;
+                        f && f->kind() != Value::Kind::Bool && f->kind() != Value::Kind::Null)
+                        return Fail("bad_op", name + ": a sub's \"force\" is true or false, not " + JsonOf(*f));
+        return true;
+    }
+
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
@@ -11063,6 +11179,7 @@ struct Editor::Impl {
             const auto& known = EditOpNames();
             if (std::find(known.begin(), known.end(), name) == known.end()) return Fail("unknown_op", "no op named " + name);
         }
+        if (!TypeGate(op, name)) return false;
         if (!DamageGate(op, name)) return false;
         if (name == "localize") return OpLocalize(op);
         if (name == "delocalize") return OpDelocalize(op);

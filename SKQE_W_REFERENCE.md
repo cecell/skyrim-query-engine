@@ -52,7 +52,7 @@ skqe-w ops                                                       every op with a
 | `duplicate` | `form` | a copy of a record with a new FormID, named `<stem>DUPLICATE001` and up as the Creation Kit names it unless `edid` is given (result: `newEditorId`) |
 | `change-formid` | `form`, `objectId` | renumber one own record and every reference to it |
 | `remove-override` / `delete-record` | `form` | drop an override / delete a record (`withChildren`) |
-| `set-flags` | `form`, `set` / `clear` | record header flags (`"0x400"`) |
+| `set-flags` | `form`, `set` / `clear` | record header flags as a number (`"0x400"`, `1024`); flag names are not taken. At least one of the two |
 | `move-ref` | `form`, `cell` or `position` (`world`) | move a placed reference to another cell, by cell or by position |
 | `move-vertex` | `form`, `index`, `x`, `y`, `z` | move one vertex of a NAVM's geometry (NVNM); it moves for every triangle that uses it; the result's `stale` lists the derived data now out of date |
 | `move-edge` | `form`, `triangle`, `edge`, `a`, `b` | set both end points (`{"x":..,"y":..,"z":..}`) of a triangle's edge (edge 0: vertex 0 to 1, 1: 1 to 2, 2: 2 to 0) |
