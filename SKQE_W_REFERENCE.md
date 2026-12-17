@@ -1612,7 +1612,8 @@ load before all other plugins.
 - `cell_unreachable`: an exterior cell the game would not find in a master (wrong block or sub-block, a second cell on the same grid, a
   persistent cell that is not marked), or whose references it would not read: the game makes one cell for a grid and reads a master's
   temporary references only for the cell of the plugin that loads last there. So another cell on the grid is refused when an active
-  plugin that loads later has it (a plain one always does), and when one of the plugin's masters has it.
+  plugin that loads later has it (a plain one always does), and when one of the plugin's masters has it (then the master's references are
+  the ones lost). A plugin that is flagged already has lost them, and neither plugin alone is at fault: that is reported.
 - `persistent_cell`: the plugin's persistent cell for a world is not the first one the game reads, or the run would have to make a second.
   The game keeps the first and drops any other with its references.
 - `cell_group`: cell children it would not read.
@@ -1624,6 +1625,9 @@ load before all other plugins.
 
 - **Load order** (E-30): every record the plugin wins today and loses as a master, with the plugin that wins then and whether the two copies
   hold different data. Those rows need a patch that loads last. All rows: `load_order_changes.csv`.
+- **A plugin that is not active** is judged as if it and its masters were switched on, and the report says so: at its line in plugins.txt, or
+  without one as the last plugin but for those that have it as a master. Plain plugins load after it once it is a master; where a master
+  would come, before or after it, is then not known, and the report names what depends on it.
 - Exterior cells that scripts, packages or conditions name (E-31): none until the cell loads; the persistent flag does not help.
 - Scripts that work out a FormID at run time, scripts and configs that do not read, config lines that name the plugin and are not understood (E-32). If one
   of them means a temporary reference, name it with `--persist`.
@@ -1635,12 +1639,14 @@ load before all other plugins.
 
 `plan` and `run` make the new file in a staging folder and check it there with a reader of their own, which repeats the game's way of
 reading a master: every record is there once, with the same data, order and place but for the listed changes; every exterior cell is
-found, every persistent reference read at start, every other one with its cell; ONAM is exact; and the rules find nothing left. Any
+found, every persistent reference read at start, every other one with its cell; ONAM is exact; no active plugin that loads later has another
+cell on one of its grids; and the rules find nothing left. Any
 difference: nothing is kept. `plan` then drops the file; `run` moves it into the out folder under `eslify run`'s rules (the same out folder
 may hold the results of both, an earlier result is read before Data; lock, backup, manifest). Each writes `report.txt`, `report.json` and
 `load_order_changes.csv` to its folder.
 
-`check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and has what a master needs, 2 when not. What only other plugins,
+`check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and has what a master needs, 2 when not; its last line says whether
+`run` repairs it. A cell that loses its references to a plugin that loads later is listed (exit 0): `run` cannot repair that. What only other plugins,
 scripts or configs ask for is listed and is no fault of the plugin (exit 0); unique actors (E-06) are a recommendation. The reader goes over the whole file too. `run` on
 such a plugin repairs it. `rollback` undoes a run, finished or cut short, if the files are still the ones the run wrote, no plugin converted
 later needs them, no other run in the folder stands half way, and nothing holds them open; else nothing is touched.
