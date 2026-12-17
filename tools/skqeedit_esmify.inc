@@ -126,8 +126,8 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
     for (const auto& n : order) active.insert(Lower(n));
     ctx->assumed = !active.count(Lower(name));
     const bool known = !ctx->assumed || rank.count(Lower(name)) != 0;
-    // Without a line in plugins.txt: today the last before the first plugin that has it as a master (a patch for it), as a master one end
-    // and the other of the masters.
+    // Without a line in plugins.txt: today the last before the first plugin that has it as a master (a patch for it), as a master the last
+    // of the masters, and the first that its own masters allow: those keep their lines, and a mod manager puts it after them.
     int today = INT_MAX;
     for (const auto& n : order) {
         const auto h = names.find(Lower(n));
@@ -142,7 +142,13 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
         order.push_back(h->second->name);
         rank.emplace(Lower(n), INT_MAX);
         now.emplace(Lower(n), today);
-        early.emplace(Lower(n), -1);  // (behind the base plugins: the sort keeps their order)
+        int after = -1;  // (the base plugins: the sort keeps this one behind them)
+        for (const auto& m : h->second->masters) {
+            const auto x = names.find(Lower(m));
+            const auto at = early.find(Lower(m));
+            if (x != names.end() && x->second->master && at != early.end()) after = std::max(after, at->second | 1);  // the free place behind a line
+        }
+        early.emplace(Lower(n), after);
     };
     if (ctx->assumed) add(name);
     ctx->oldOrder = skqe::edit::EsmifyGameOrder(order, now, names, {});
@@ -616,9 +622,9 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     const bool stuck = t.found.Refused() || !t.failure.empty();
     Say("esmify check: %s %s\n", t.name.c_str(),
         stuck ? "has the ESM flag and something wrong that esmify run does not repair: put that right first"
-        : bad ? "has the ESM flag without everything it needs: esmify run repairs what is marked as fixed"
+        : bad ? "has the ESM flag without everything it needs: esmify run repairs what is listed under \"To fix\""
               : "has what a master needs of its own");
-    if (clashes) Say("  %zu cell(s) above lose their references to a plugin that loads later: a clash of the two, not a fault of %s, and esmify run does not repair it\n", clashes, t.name.c_str());
+    if (clashes) Say("  a run leaves as they are: %zu cell(s) above that lose their references to a plugin that loads later (a clash of the two, not a fault of %s)\n", clashes, t.name.c_str());
     if (others) Say("  %zu reference(s) above are asked for only by other plugins, scripts or configs: not a fault of %s, and esmify run makes them persistent\n", others, t.name.c_str());
     if (!bad && std::any_of(t.found.items.begin(), t.found.items.end(), [](const EsmifyItem& i) { return i.rule == "E-06"; }))
         Say("  (the unique actors above are a recommendation: esmify run makes them persistent)\n");

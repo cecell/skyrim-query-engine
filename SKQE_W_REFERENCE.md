@@ -1630,8 +1630,9 @@ load before all other plugins.
 - **Load order** (E-30): every record the plugin wins today and loses as a master, with the plugin that wins then and whether the two copies
   hold different data. Those rows need a patch that loads last. All rows: `load_order_changes.csv`.
 - **A plugin that is not active** is judged as if it and its masters were switched on, and the report says so: at its line in plugins.txt, or
-  without one as the last plugin but for those that have it as a master. Plain plugins load after it once it is a master; where a master
-  would come, before or after it, is then not known, and the report names what depends on it.
+  without one as the last plugin but for those that have it as a master. Plain plugins load after it once it is a master, and its own
+  masters before it, at their lines; whether a master behind the last of those comes before or after it is not known, and the report
+  names what depends on it.
 - Exterior cells that scripts, packages or conditions name (E-31): none until the cell loads; the persistent flag does not help.
 - Scripts that work out a FormID at run time, scripts and configs that do not read, config lines that name the plugin and are not understood (E-32). If one
   of them means a temporary reference, name it with `--persist`.

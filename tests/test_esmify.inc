@@ -984,6 +984,64 @@ void TestReviewed5() {
     }
 }
 
+// The sixth review's findings (2026-12-17).
+void TestReviewed6() {
+    int rc = -1;
+    auto tamriel = [](const Bytes& kids) { return Top("WRLD", World(0xD3C, "Tamriel", kids)); };
+    auto own = [](const Bytes& kids) { return Top("WRLD", World(0x01000840, "Own", kids)); };
+    auto directCell = [](uint32_t flags, uint32_t id, const Bytes& kids) {
+        return Join({Rec("CELL", flags, id, Join({Sub("DATA", Bytes{2, 0}), Sub("XCLC", Xclc(0, 0))})), Group(id, 6, Group(id, 8, kids))});
+    };
+    auto order = [](const Fixture& f, const char* text) { WriteText(f.temp / L"lo.txt", text); };
+    {
+        // A: no line in plugins.txt. The plugin comes after its masters, which keep their lines: M.esm is before W2.esm in any case, and its
+        // persistent cell is the first. Only what is behind the last of them has an open place.
+        Fixture f(L"skqeedit_esmify_r6place");
+        WriteBytes(f.data / L"W.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), own({})})));
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm"}, 1), own(directCell(0x400, 0x02000830, Ref("REFR", 0x400, 0x02000831, kRock)))})));
+        WriteBytes(f.data / L"W2.esm", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm"}, 1), own(directCell(0x400, 0x02000860, Ref("REFR", 0x400, 0x02000861, kRock)))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "W.esm", "W2.esm"}), own(GridCell(0x03000841, 0, 0, Join({Ref("REFR", 0, 0x03000801, kRock), Ref("REFR", 0, 0x03000802, kRock, Sub("XLKR", Ids({0, 0x03000801})))})))})));
+        order(f, "*W.esm\n*M.esm\n*W2.esm\n");
+        std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "has a persistent cell in M.esm, which loads before the plugin's own") && !Has(t, "is not known"));
+        std::error_code ec;
+        std::filesystem::remove_all(f.out, ec);
+        // The same for a grid and through a master that is switched off too: M.esm, before W2.esm, loses its references for certain.
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000840, 40, -3, Ref("REFR", 0, 0x01000841, kRock)))})));
+        WriteBytes(f.data / L"N.esm", TrueCount(Tes4({"Skyrim.esm", "W2.esm"}, 1)));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "N.esm"}), tamriel(GridCell(0x02000820, 40, -3, Ref("REFR", 0, 0x02000801, kRock)))})));
+        order(f, "*W.esm\n*M.esm\n*W2.esm\n");
+        t = f.Run(L"run", &rc, L"--dry-run");
+        CHECK(rc == 0 && Has(t, "those in M.esm's cell are lost once Test.esp is switched on") && !Has(t, "is not known"));
+        order(f, "*W.esm\n*W2.esm\n*M.esm\n");
+        t = f.Run(L"run", &rc, L"--dry-run");
+        CHECK(rc == 0 && Has(t, "whether it will load before or after M.esm is not known"));
+    }
+    {
+        // B: the later P.esp holds the world's persistent cell without the mark: to the game it is the cell at 0, 0.
+        Fixture f(L"skqeedit_esmify_r6mark");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x910, 0, 0, Ref("REFR", 0, 0x01000801, kRock)))})));
+        WriteBytes(f.data / L"P.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(directCell(0, 0xA00, Ref("REFR", 0x400, 0x01000811, kRock)))})));
+        order(f, "*Test.esp\n*P.esp\n");
+        std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "REFUSED") && Has(t, "P.esp has another cell (Skyrim.esm:000A00), stored as the world's persistent cell but not marked persistent") && !Has(t, "did not pass its check"));
+        // Marked as it should be, it is none.
+        WriteBytes(f.data / L"P.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(directCell(0x400, 0xA00, Ref("REFR", 0x400, 0x01000811, kRock)))})));
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && !Has(t, "E-21"));
+    }
+    {
+        // C: check with something to repair and something that stays.
+        Fixture f(L"skqeedit_esmify_r6check");
+        const Bytes refs = Join({Ref("REFR", 0, 0x01000821, kRock), Ref("REFR", 0, 0x01000822, kRock, Sub("XLKR", Ids({0, 0x01000821})))});
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000820, 40, -3, refs))})));
+        WriteBytes(f.data / L"P.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x01000830, 40, -3))})));
+        order(f, "*Test.esp\n*P.esp\n");
+        const std::string t = f.Run(L"check", &rc);
+        CHECK(rc == 2 && Has(t, "  To fix:") && Has(t, "esmify run repairs what is listed under \"To fix\"") && Has(t, "a run leaves as they are: 1 cell(s) above"));
+    }
+}
+
 // A plugin that got the flag and nothing else: check says what is missing, run repairs it.
 void TestRepair() {
     Fixture f(L"skqeedit_esmify_repair");
@@ -1157,6 +1215,7 @@ void RunEsmifyTests() {
     TestReviewed3();
     TestReviewed4();
     TestReviewed5();
+    TestReviewed6();
     TestRepair();
     TestRollback();
     TestVerifier();

@@ -201,6 +201,7 @@ struct Holders {
         std::string plugin;
         bool master;
         std::string key;  // the cell as Owner.esm:XXXXXX
+        bool direct;      // it sits where the world's persistent cell belongs, and is not marked persistent
     };
     static constexpr int kInactive = -2;
     std::map<std::tuple<uint32_t, int32_t, int32_t>, std::vector<GridCell>> grid;
@@ -248,8 +249,9 @@ HeaderMap ByName(const std::vector<EsmifyHeader>& headers) {
 }
 
 // The grid cells of a plugin the game finds by their place: in a block and sub-block with the right labels (it enters no other), the first
-// on each grid; a cell without grid data counts as 0, 0.
-void EachGridCell(const Plugin& p, const std::function<bool(uint32_t)>& wantsWorld, const std::function<void(const Record&, int32_t, int32_t)>& fn) {
+// on each grid; a cell without grid data counts as 0, 0. A cell directly under its world that is not marked persistent is one of them: the
+// game takes it for a grid cell.
+void EachGridCell(const Plugin& p, const std::function<bool(uint32_t)>& wantsWorld, const std::function<void(const Record&, int32_t, int32_t, bool direct)>& fn) {
     struct Open {
         uint32_t type, label;
     };
@@ -263,8 +265,10 @@ void EachGridCell(const Plugin& p, const std::function<bool(uint32_t)>& wantsWor
             continue;
         }
         const Record& r = p.records()[static_cast<size_t>(n.recordIndex)];
-        if (r.type != "CELL" || (r.flags & 0x400) || open.size() < 4 || open.back().type != 5 || open[open.size() - 2].type != 4 || open[open.size() - 3].type != 1) continue;
-        const uint32_t world = open[open.size() - 3].label;
+        if (r.type != "CELL" || (r.flags & 0x400) || open.empty()) continue;
+        const bool direct = open.back().type == 1;
+        if (!direct && (open.size() < 4 || open.back().type != 5 || open[open.size() - 2].type != 4 || open[open.size() - 3].type != 1)) continue;
+        const uint32_t world = direct ? open.back().label : open[open.size() - 3].label;
         std::vector<Plugin::RawSub> subs;
         if (!wantsWorld(world) || !p.RawSubrecords(r, &subs)) continue;
         int32_t x = 0, y = 0;
@@ -275,7 +279,7 @@ void EachGridCell(const Plugin& p, const std::function<bool(uint32_t)>& wantsWor
                 break;
             }
         auto label = [&](int shift) { return static_cast<uint32_t>(x >> shift) << 16 | (static_cast<uint32_t>(y >> shift) & 0xFFFF); };
-        if (open[open.size() - 2].label == label(5) && open.back().label == label(3) && seen.emplace(world, x, y).second) fn(r, x, y);
+        if ((direct || (open[open.size() - 2].label == label(5) && open.back().label == label(3))) && seen.emplace(world, x, y).second) fn(r, x, y, direct);
     }
 }
 
@@ -326,7 +330,7 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
         }
         // (a deleted cell too: the game finds it by its place all the same)
         EachGridCell(*p, [&](uint32_t world) { return gridWorlds.count(Mapped(map, world)) != 0; },
-                     [&](const Record& r, int32_t x, int32_t y) { cells.push_back({std::make_tuple(Mapped(map, r.parent), x, y), {at, Mapped(map, r.formId), h.name, h.master, p->FormKey(r.formId)}}); });
+                     [&](const Record& r, int32_t x, int32_t y, bool direct) { cells.push_back({std::make_tuple(Mapped(map, r.parent), x, y), {at, Mapped(map, r.formId), h.name, h.master, p->FormKey(r.formId), direct}}); });
         std::lock_guard<std::mutex> g(lock);
         for (auto& [v, x] : mine) out->of[v].push_back(std::move(x));
         for (auto& [place, cell] : cells) out->grid[place].push_back(std::move(cell));
@@ -612,7 +616,7 @@ struct Analysis {
                 else if (!another || (g.master && !another->master)) another = &g;  // (a master's is the one that loses something)
             }
             const Holders::GridCell *beaten = beatenIn(newPlace), *perhaps = beatenIn(earlyPlace);
-            auto begin = [&](const Holders::GridCell& g) { return "is at grid " + grid + ", where " + g.plugin + " has another cell (" + g.key + ")"; };
+            auto begin = [&](const Holders::GridCell& g) { return "is at grid " + grid + ", where " + g.plugin + " has another cell (" + g.key + ")" + (g.direct ? ", stored as the world's persistent cell but not marked persistent, so the game takes it for a grid cell" : ""); };
             auto tell = [&](const std::string& text, bool others = false) { Add("E-21", "report", Key(id), "CELL", Edid(*c.node), text, "", others); };
             const std::string one = ". The game makes one cell for a grid and reads a master's temporary references only for the cell of the plugin that loads last there";
             if (beaten && out.wasMaster) {
