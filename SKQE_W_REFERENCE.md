@@ -72,7 +72,8 @@ skqe-w ops                                                       every op with a
 | `restore` | `actions` | puts records and groups back as their bytes were (what `log --rollback-plan` writes; see the journal section) |
 | `set-header` | any of `author`, `description`, `version`, `esm`, `esl`, `nextObjectId` | the TES4 header |
 | `set-form-version` | `form`, `version` | a record's form version |
-| `refresh-header` / `rebuild-onam` | | record count, next object ID, ONAM |
+| `refresh-header` / `rebuild-onam` | (`deleted`) | record count, next object ID, ONAM; `deleted: true`: deleted temporary overrides are listed too |
+| `persist-refs` | `forms` | a list of placed references: each gets the Persistent flag and its place (the persistent group of its interior cell, or of its world's persistent cell), also one that has the flag and sits in the wrong group |
 | `regenerate` | `what` (`world-bounds`, `cell-fields`, `info-chain`, `location-lists`, or `all`; a list or a comma string), `keep_rnam_ofst` (the old `drop_rnam_ofst: true` is accepted and does nothing; `false` is refused) | data the Creation Kit rewrites on every save: a world's NAM0 / NAM9 from its cells (masters' included), exterior and persistent cells' DATA 0x02 (overrides too) and, for the plugin's own new cells only, XCLW / LTMP / persistent XCLC, new-world defaults, every held world's RNAM and OFST dropped (the Creation Kit writes neither, whatever its settings; `keep_rnam_ofst` keeps them), and each topic's INFO order, PNAM chain and TIFC (a PNAM naming an INFO that is not in the chain yet, a later one, another topic's, a missing form or the INFO itself, puts the INFO first, like a PNAM of 0). A child world's bounds cover its own cells only. Masters needed for worlds and topics they own (`--data`; `needs_data` / `master_missing`). `skqe-w regenerate X.esp --what world-bounds,info-chain --data D --out Y.esp`. `location-lists` (also the op `regenerate-locations`): the lists as the Creation Kit writes them, LCID / ACID (Initially Disabled references without XESP, one entry per list entry), LCEP / ACEP (one {ref, parent, flags} entry per list entry of a reference with XESP, unused bytes zero), only the last XLRT of a reference counts and the earlier ones are removed from it, and a master's cell given a new location lists the cell's unoverridden master temporary references (and, for an exterior cell, the world's persistent references that lie in it) in LCSR. Refusals leave the plugin unchanged: `unnamed_form`, `split_info_group` (info-chain), `opaque_record`. `skqe-w regenerate-locations X.esp --data D --out Y.esp` works as a command too |
 | `localize` / `delocalize` / `convert-text-utf8` | `localize`: `ids` (a `skqe dump-strings` .strings.json) | text into / out of string tables (with `ids`, each text takes its number from the file, shared by equal texts); text to UTF-8 |
 | `undelete-refs` / `clean-itm` / `clean` | | undelete and disable deleted references; drop identical-to-master records |
@@ -1570,6 +1571,70 @@ the masters is refused (it cannot be renumbered for both in one pass). Without i
 `critical_missing_records`. A FaceGeom mesh is accepted by the re-read when it parses and names no old tint of its plugin; it must name
 the new tint only when its source named the old one. Every file operation of run, patch and the editor's save uses the `\\?\` long path
 form, so staged paths past 260 characters work.
+
+## Giving a plugin the ESM flag: `esmify`
+
+```
+skqe-w esmify plan  --data <Data> --plugin X.esp --out-plan <folder> [--overlay <out folder>] [options]
+skqe-w esmify run   --data <Data> --plugin X.esp --out <folder> [--dry-run] [options]
+skqe-w esmify check --data <Data> --plugin X.esp [--overlay <out folder>] [options]
+skqe-w esmify rollback <project folder>
+skqe-w esmify finish   <project folder>
+options: [--load-order <plugins.txt>] [--persist F[,F..]] [--persist-scripted] [--with-masters] [--no-scripts]
+```
+
+Turns `X.esp` into a master-flagged `X.esp`. The flag is the last change, made after everything it would break is fixed, refused or
+reported. The name stays, no FormID changes, so archives, FaceGen, voice, SEQ, strings, scripts and dependents go on working as they
+are and only the plugin itself is written.
+
+**What the flag changes in the game.** A plain plugin's temporary references are made when the game starts and stay. A master's are made
+when their cell loads and go when it unloads, so nothing finds them by FormID in between. A master's change to another master's
+temporary reference, land or navmesh counts only when the header's ONAM lists it, and an ONAM entry without a record takes the
+reference out of the game. A master's exterior cells are found by their grid through the world's groups (or its OFST table). Masters
+load before all other plugins.
+
+**Fixed:**
+
+| rule | what | how |
+|---|---|---|
+| E-01 | a temporary reference with a persistence reason (section "Persistence"), in the plugin, its masters or any plugin in Data that has it as a master, active or not; every copy of a referrer counts | made persistent and moved to the persistent references of its interior cell or its world |
+| E-02 | a temporary reference that a compiled script (GetFormFromFile and the like, loose or in a loaded archive) or a config file (the formats of `eslify`) names by a literal FormID | the same |
+| E-03 | a temporary change, or a deletion, of a reference that is persistent in a master | the same; the game would ignore it |
+| E-04, E-05 | a persistent reference stored in a grid cell, or among temporary ones | moved to where the game reads a master's at start |
+| E-06 | a temporary unique actor that no location's list names | made persistent |
+| E-07 | a world's OFST | removed: the positions do not fit the changed file |
+| E-08, E-09 | ONAM, the record count, the next object ID | made again; deleted temporary overrides are listed too |
+| E-10 | the ESM flag | set |
+
+**Refused** (exit 2, nothing written): a master of the plugin without the ESM flag (`plain_master`; `--with-masters` converts the whole chain
+in order, all or nothing), a missing or unreadable master, an exterior cell the game would not find in a master (wrong block or sub-block, a
+second cell on the same grid, a persistent cell that is not marked; `cell_unreachable`), cell children it would not read (`cell_group`),
+a record twice, a bad master index, the Legendary Edition format.
+
+**Reported**, for you to judge:
+
+- **Load order** (E-30): every record the plugin wins today and loses as a master, with the plugin that wins then and whether the two copies
+  hold different data. Those rows need a patch that loads last. All rows: `load_order_changes.csv`.
+- Exterior cells that scripts, packages or conditions name (E-31): none until the cell loads; the persistent flag does not help.
+- Scripts that work out a FormID at run time, files that do not read, config lines that name the plugin and are not understood (E-32). If one
+  of them means a temporary reference, name it with `--persist`.
+- Temporary references with scripts of their own (E-33): those scripts start with the game today, in a master when the cell first loads.
+  `--persist <forms>` or `--persist-scripted` keeps them as they are.
+- Large references (E-34), deleted navmeshes (E-35), other plugins' ONAM entries and changes that the game ignores (E-36, E-37).
+
+**Saves.** The plugin's place in the load order changes. Best on a new game; what an existing save does is untested.
+
+`plan` and `run` make the new file in a staging folder and check it there with a reader of their own, which repeats the game's way of
+reading a master: every record is there once, with the same data, order and place but for the listed changes; every exterior cell is
+found, every persistent reference read at start, every other one with its cell; ONAM is exact; and the rules find nothing left. Any
+difference: nothing is kept. `plan` then drops the file; `run` moves it into the out folder under `eslify run`'s rules (the same out folder
+may hold the results of both, an earlier result is read before Data; lock, backup, manifest). Each writes `report.txt`, `report.json` and
+`load_order_changes.csv` to its folder.
+
+`check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and needs nothing, 2 when something is missing. `run` on
+such a plugin repairs it. `rollback` undoes a run, finished or cut short, if the files are still the ones the run wrote.
+
+With the ESL flag too, both flags stay: the plugin is light and loads with the masters. `eslify` and `esmify` work in either order.
 
 ## String tables: `strings decompile` / `strings compile`
 

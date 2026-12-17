@@ -275,6 +275,32 @@ void TestReports() {
     CHECK(Has(t, "Load order: no record changes its winner"));
 }
 
+// A chain whose master has a world of its own without a persistent cell: its run makes one, and the dependent's reference goes
+// under a copy of that cell (read from the same run's staging folder), not under a second one.
+void TestChainSharesCell() {
+    Fixture f(L"skqeedit_esmify_chaincell");
+    WriteBytes(f.data / L"Base.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0x01000830, "Own", GridCell(0x01000831, 0, 0, Ref("REFR", 0, 0x01000832, kRock))))})));
+    WriteBytes(f.data / L"Test.esp",
+               TrueCount(Join({Tes4({"Skyrim.esm", "Base.esp"}), Top("WRLD", World(0x01000830, "Own", GridCell(0x01000831, 0, 0, Ref("REFR", 0, 0x02000801, kRock)))),
+                               Top("FLST", Rec("FLST", 0, 0x02000800, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000832)), Sub("LNAM", U32Bytes(0x02000801))})))})));
+    WriteText(f.temp / L"lo.txt", "*Base.esp\n*Test.esp\n");
+    int rc = -1;
+    const std::string t = f.Run(L"run", &rc, L"--with-masters");
+    CHECK(rc == 0);
+    if (rc) printf("%s\n", t.c_str());
+    const auto base = Opened(f.out / L"Base.esp"), test = Opened(f.out / L"Test.esp");
+    CHECK(base && test);
+    if (!base || !test) return;
+    auto persistentCells = [](const Document& d) {
+        std::vector<uint32_t> ids;
+        for (const auto& [id, paths] : d.Index())
+            if (SigText(d.At(paths.front())->sig()) == "CELL" && (d.At(paths.front())->flags() & 0x400)) ids.push_back(id);
+        return ids;
+    };
+    CHECK(persistentCells(*base).size() == 1 && persistentCells(*base) == persistentCells(*test));
+    CHECK(Where(*base, 0x01000832) == "400:0,1,6,8" && Where(*test, 0x02000801) == "400:0,1,6,8");
+}
+
 // A plugin that got the flag and nothing else: check says what is missing, run repairs it.
 void TestRepair() {
     Fixture f(L"skqeedit_esmify_repair");
@@ -425,6 +451,7 @@ void RunEsmifyTests() {
     TestPlanAndDryRun();
     TestRefusals();
     TestWithMasters();
+    TestChainSharesCell();
     TestReports();
     TestRepair();
     TestRollback();
