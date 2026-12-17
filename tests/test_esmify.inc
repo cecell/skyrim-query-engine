@@ -391,7 +391,14 @@ void TestReviewed() {
         Bytes flagged = TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("STAT", Stat(0x01000950, "A"))}));
         WriteBytes(f.data / L"Test.esp", flagged);
         t = f.Run(L"check", &rc);
-        CHECK(rc == 2 && Has(t, "next object ID is one the plugin already uses"));
+        CHECK(rc == 0 && Has(t, "next object ID is not past the plugin's highest one"));
+        // An ONAM entry with no record is a fault; one for a persistent override is not. A unique actor alone does not fail the check.
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 1, Sub("ONAM", Ids({0x921}))), InteriorCells(InteriorCell(0x920, Ref("ACHR", 0, 0x01000802, kUnique), Ref("REFR", 0x400, 0x921, kRock)))})));
+        t = f.Run(L"check", &rc);
+        CHECK(rc == 0 && !Has(t, "E-08") && Has(t, "E-06") && Has(t, "a recommendation"));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 1, Sub("ONAM", Ids({0x913}))), Top("STAT", Stat(0x01000800, "A"))})));
+        t = f.Run(L"check", &rc);
+        CHECK(rc == 2 && Has(t, "name records the plugin does not have"));
         f.Run(L"check", &rc, L"--overlay \"" + (f.temp / L"nothere").wstring() + L"\"");
         CHECK(rc == 2);
     }
@@ -408,6 +415,22 @@ void TestRepair() {
     CHECK(rc == 0);
     f.Run(L"check", &rc, L"--overlay \"" + f.out.wstring() + L"\"");
     CHECK(rc == 0);
+    // A flagged plugin whose OFST fits the file, as Bethesda's do, is fine; one that points elsewhere is not.
+    auto own = [&](uint32_t entry) {
+        const Bytes extra = Join({Sub("NAM0", Floats({0, 0})), Sub("NAM9", Floats({4096, 4096})), Sub("OFST", Ids({0, 0, 0, entry}))});
+        return TrueCount(Join({Tes4({"Skyrim.esm"}, 1), Top("WRLD", World(0x01000800, "Own", GridCell(0x01000801, 1, 1), extra))}));
+    };
+    uint32_t right = 0;
+    {
+        const Bytes b = own(0);
+        std::string err;
+        const auto d = Document::FromMemory(b.data(), b.size(), "Test.esp", &err);
+        right = static_cast<uint32_t>(d->At(d->Find(0x01000801)->front())->span - d->At(d->Find(0x01000800)->front())->span);
+    }
+    WriteBytes(f.data / L"Test.esp", own(right));
+    CHECK(Has(f.Run(L"check", &rc), "is right for the file as it is") && rc == 0);
+    WriteBytes(f.data / L"Test.esp", own(right + 24));
+    CHECK(Has(f.Run(L"check", &rc), "does not fit the changed file") && rc == 2);
     // The ESL flag stays beside the ESM flag.
     WriteBytes(f.data / L"Light.esp", TrueCount(Join({Tes4({"Skyrim.esm"}, 0x200), Top("STAT", Stat(0x01000800, "A"))})));
     f.Run(L"run", &rc, L"", L"Light.esp");

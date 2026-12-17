@@ -559,8 +559,10 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         Say("esmify check: %s is not master-flagged: the list is what esmify run would do\n", t.name.c_str());
         return 2;
     }
-    const bool bad = rc || t.found.NeedsWork();
+    // What is only likely (E-06) does not make a plugin that is flagged already a broken one.
+    const bool bad = rc || std::any_of(t.found.items.begin(), t.found.items.end(), [](const EsmifyItem& i) { return i.action == "fix" && i.rule != "E-06"; });
     Say("esmify check: %s %s\n", t.name.c_str(), bad ? "has the ESM flag without everything it needs: esmify run repairs what is marked as fixed" : "has everything a master needs");
+    if (!bad && t.found.NeedsWork()) Say("  (the unique actors above are a recommendation: esmify run makes them persistent)\n");
     return bad ? 2 : 0;
 }
 

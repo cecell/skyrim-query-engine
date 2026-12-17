@@ -1602,13 +1602,13 @@ load before all other plugins.
 | E-03 | a temporary change, or a deletion, of a reference that is persistent in a master | the same; the game would ignore it |
 | E-04, E-05 | a persistent reference stored in a grid cell, or among temporary ones | moved to where the game reads a master's at start |
 | E-06 | a temporary unique actor that no location's list names | made persistent |
-| E-07 | a world's OFST | removed: the positions do not fit the changed file |
+| E-07 | a world's OFST | removed: the positions do not fit the changed file (`check`: one that fits the file, as in Bethesda's masters, is fine) |
 | E-08, E-09 | ONAM, the record count, the next object ID | made again; deleted temporary overrides are listed too |
 | E-10 | the ESM flag | set |
 
 **Refused** (exit 2, nothing written): a master of the plugin without the ESM flag (`plain_master`; `--with-masters` converts the whole chain
 in order, all or nothing), a missing or unreadable master, an exterior cell the game would not find in a master (wrong block or sub-block, a
-second cell on the same grid, a persistent cell that is not marked; `cell_unreachable`), cell children it would not read (`cell_group`),
+second cell on the same grid, another master's cell there, a persistent cell that is not marked; `cell_unreachable`), cell children it would not read (`cell_group`),
 a record twice, a bad master index, the Legendary Edition format.
 
 **Reported**, for you to judge:
@@ -1631,8 +1631,9 @@ difference: nothing is kept. `plan` then drops the file; `run` moves it into the
 may hold the results of both, an earlier result is read before Data; lock, backup, manifest). Each writes `report.txt`, `report.json` and
 `load_order_changes.csv` to its folder.
 
-`check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and needs nothing, 2 when something is missing. `run` on
-such a plugin repairs it. `rollback` undoes a run, finished or cut short, if the files are still the ones the run wrote.
+`check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and needs nothing (unique actors, E-06, are only recommended there), 2 when something is missing. `run` on
+such a plugin repairs it. `rollback` undoes a run, finished or cut short, if the files are still the ones the run wrote and no plugin converted
+later needs them.
 
 With the ESL flag too, both flags stay: the plugin is light and loads with the masters. `eslify` and `esmify` work in either order.
 

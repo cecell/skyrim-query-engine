@@ -602,7 +602,7 @@ struct Analysis {
                 if (base && ed.Locate(base, &at) == 1 && SigText(at.doc->At(at.path)->sig()) == "NPC_" && n.Read(*at.doc->At(at.path))) u = (n.U32("ACBS") & 0x20) != 0;
                 it = unique.emplace(base, u).first;
             }
-            if (it->second) Want(id, "E-06", "it is a unique actor that no location lists, so quests could not find it while its cell is not loaded");
+            if (it->second) Want(id, "E-06", "it is a unique actor that no location lists, so quests may not find it while its cell is not loaded");
         }
     }
 
@@ -629,6 +629,32 @@ struct Analysis {
                                                       "). Today those scripts start with the game; in a master they start when their cell first loads. --persist <forms> or --persist-scripted keeps them as today");
     }
 
+    // A world's OFST as the game reads it: an entry for each cell of the grid from NAM0 to NAM9, row by row, the cell's place
+    // in the file counted from the world's record. Right: it names every grid cell the plugin has in the world, and nothing else.
+    bool OffsetsRight(const Node& world, const Subs& s) const {
+        const SubView *low = s.First("NAM0"), *high = s.First("NAM9"), *table = s.First("OFST");
+        if (!low || !high || !table || low->size < 8 || high->size < 8 || !world.span) return false;
+        auto grid = [](const SubView* v, size_t at) {
+            float f;
+            std::memcpy(&f, v->data + at, 4);
+            return std::abs(f) < 1e9f ? static_cast<int64_t>(std::floor(f)) >> 12 : INT64_MIN / 4;
+        };
+        const int64_t x0 = grid(low, 0), y0 = grid(low, 4), x1 = grid(high, 0), y1 = grid(high, 4);
+        size_t cells = 0, entries = 0;
+        for (const Spot& c : w.cells) {
+            if (c.place != CellPlace::Grid || c.world != world.formId()) continue;
+            Subs b;
+            if (!b.Read(*c.node) || !c.node->span) return false;
+            const int64_t x = static_cast<int32_t>(b.U32("XCLC", 0)), y = static_cast<int32_t>(b.U32("XCLC", 4));
+            if (x < x0 || x > x1 || y < y0 || y > y1) return false;
+            const uint64_t at = static_cast<uint64_t>((x1 - x0 + 1) * (y - y0) + (x - x0)) * 4;
+            if (at + 4 > table->size || Le32(table->data + at) != static_cast<uint32_t>(c.node->span - world.span)) return false;
+            ++cells;
+        }
+        for (size_t k = 0; k + 4 <= table->size; k += 4) entries += Le32(table->data + k) != 0;
+        return cells == entries;
+    }
+
     // The list of what becomes persistent or moves, in file order.
     void Fixes() {
         for (const Spot& s : w.placed) {
@@ -651,6 +677,11 @@ struct Analysis {
         EachOfType(doc, "WRLD", [&](const Node& n, const Subs& s) {
             if (!s.First("OFST")) return;
             out.offsetWorlds.push_back(n.formId());
+            if (out.wasMaster && OffsetsRight(n, s)) {
+                Add("E-07", "note", Key(n.formId()), "WRLD", Edid(n), "its table of cell positions (OFST) is right for the file as it is; a run that changes the file removes it");
+                return;
+            }
+            out.offsetsWrong = true;
             Add("E-07", "fix", Key(n.formId()), "WRLD", Edid(n), "its table of cell positions (OFST) does not fit the changed file and is removed: the game then finds the cells through the world's groups");
         });
         // ONAM.
@@ -668,7 +699,7 @@ struct Analysis {
         for (uint32_t v : need) missing += !have.count(v);
         for (uint32_t v : have) {
             if (dialogue.count(v)) need.insert(v);
-            else stale += !need.count(v);
+            else stale += !doc.Find(v);  // (an entry for a record the plugin has is harmless at worst: rebuild-onam puts the list right)
         }
         out.onamWant = need.size();
         out.onamWrong = missing || stale;
@@ -680,11 +711,11 @@ struct Analysis {
                 if (id >> 24 >= own) top = std::max(top, id & 0xFFFFFF);
             const bool counted = h.Read(*doc.tes4()) && h.U32("HEDR", 4) == doc.CountForHedr();
             const bool next = out.light || top == 0xFFFFFF || (h.U32("HEDR", 8) & 0xFFFFFF) > top;
-            out.headerWrong = !counted || !next;
-            if (!counted) Add("E-09", "fix", "", "TES4", "", "the header's record count is wrong");
-            if (!next) Add("E-09", "fix", "", "TES4", "", "the header's next object ID is one the plugin already uses");
+            // Nothing in the game depends on either: the Creation Kit reads them. A run sets them right along with the rest.
+            if (!counted) Add("E-09", "note", "", "TES4", "", "the header's record count is wrong (a run corrects it)");
+            if (!next) Add("E-09", "note", "", "TES4", "", "the header's next object ID is not past the plugin's highest one (a run corrects it)");
         }
-        if (stale) Add("E-08", "fix", "", "TES4", "", std::to_string(stale) + " entries of the header's list (ONAM) name nothing it should hold and go: each would take the owner's reference out of the game");
+        if (stale) Add("E-08", "fix", "", "TES4", "", std::to_string(stale) + " entries of the header's list (ONAM) name records the plugin does not have and go: each would take the owner's reference out of the game");
     }
 
     void DeletedNavmeshes() {

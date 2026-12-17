@@ -79,17 +79,17 @@ struct EsmifyAnalysis {
     bool wasMaster = false, light = false;
     std::vector<uint32_t> persist;      // references to make persistent (stored FormIDs, file order)
     std::vector<uint32_t> place;        // references that are persistent and sit where the game does not read them at start
-    std::vector<uint32_t> offsetWorlds; // WRLD records with an OFST
+    std::vector<uint32_t> offsetWorlds; // WRLD records with an OFST (a run removes it)
+    bool offsetsWrong = false;          // one of them does not fit the file as it is, or is about to
     size_t onamHave = 0, onamWant = 0;
     bool onamWrong = false;
-    bool headerWrong = false;  // the record count or the next object ID
     std::vector<EsmifyItem> items;
     std::vector<EsmifyLoss> losses;
     bool orderJudged = false;
     std::string orderNote;  // why not
 
     bool Refused() const;
-    bool NeedsWork() const { return !wasMaster || !persist.empty() || !place.empty() || !offsetWorlds.empty() || onamWrong || headerWrong; }
+    bool NeedsWork() const { return !wasMaster || !persist.empty() || !place.empty() || offsetsWrong || onamWrong; }
     size_t Count(const std::string& action) const;
 };
 
