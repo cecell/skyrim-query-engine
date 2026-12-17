@@ -20,6 +20,11 @@ Draft for the next release (version number not set yet).
 
 - **WEAP NAM7 is named "Attack Loop Sound"** (it was "Attack Fail Sound", the same as TNAM). NAM7 is the attack loop sound. The name shows in `skqe fields <plugin> WEAP --names` and in the column description (`st_columns.description`) of a newly built plugin database or corpus; column names and exported values are unchanged, and an existing database keeps the old description until it is rebuilt. `skqe-w set` no longer warns of an open catalog row on this field.
 
+## Record header flag names
+
+- **Names for more record header flags** (the dictionary's `{rt}_head` lists: view `record_flags_v` / `form_flag_names_v` of a newly built plugin database; an existing database keeps the old lists until it is rebuilt): TES4 bit 9 (0x200) `ESL` (light plugin); REFR 0x8000 `Visible When Distant`, 0x2000000 `No AI Acquire`, 0x20000000 `Don't Havok Settle`, 0x40000000 `No Respawn (inverse of Respawns)`. `skqe-w` takes record header flags as numbers, as before (`set-flags`, `set-header`).
+- **The missing-subrecord warning of `skqe-w`** (`add-record` and the like) no longer says the Creation Kit always writes the listed subrecords. It says what that rests on: the Creation Kit's save code appears to write them without a condition, and some base game records lack such fields too. When it is given is unchanged.
+
 ## skqe-w
 
 - **Value names:** `describe` shows names (`value names` / `bit names`) for numbers of fields that have a list but no enum or flag type, the lists a check limits among them, and build-db binds a column to such a list where no other list named it. They are for reading only: `set` takes and refuses what it did before.

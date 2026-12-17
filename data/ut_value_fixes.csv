@@ -454,3 +454,8 @@ enum,addn_dnam_flags,,delete,
 flag,imad_dof_flags,,delete,
 flag,rela_data_flags,,delete,
 flag,navm_cover_flags,,delete,
+flag,tes4_record_flags,9,set,ESL
+flag,refr_record_flags,15,set,Visible When Distant
+flag,refr_record_flags,25,set,No AI Acquire
+flag,refr_record_flags,29,set,Don't Havok Settle
+flag,refr_record_flags,30,set,No Respawn (inverse of Respawns)

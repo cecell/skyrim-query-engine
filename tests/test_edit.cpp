@@ -30,6 +30,7 @@
 
 #include <papyrus/pex.hpp>  // (before the test files that are included inside a namespace: the check-assets pex fixtures)
 
+#include "data_files.h"
 #include "edit/persistence.h"
 #include "bash_tags_run.h"
 #include "plugin_skip.h"

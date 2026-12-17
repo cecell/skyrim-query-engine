@@ -32,7 +32,7 @@ public:
         Sig sig;
         int position;
         bool extraList;
-        bool always;  // the Creation Kit writes it unconditionally
+        bool always;  // no condition seen on it in the Creation Kit's save code
     };
     const std::vector<Entry>* Of(const std::string& recordType) const;
 

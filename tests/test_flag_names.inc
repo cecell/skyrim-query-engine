@@ -179,7 +179,71 @@ void TestSetEveryRecordOfTypeCli() {
     CHECK(f.doc && FlagsOf(f, 0x01000800) == (kFlagNpcA & ~0x4u) && FlagsOf(f, 0x00000900) == 0x1 && FlagsOf(f, 0x01000801) == 0x1);
 }
 
+// The record header flag names (data/ut_reference.sql, {rt}_head), and what skqe-w does with the header flags and the
+// ARMA weight-model counts: numbers, as before (no name was given to a weight-model bit: the byte is a count).
+std::string HeadNames(sqlite3* db, const char* kind) {
+    std::string out;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT v.bit, v.label FROM ut_flag_values v JOIN ut_flag_kinds k ON k.id = v.fk_kind "
+                               "WHERE k.kind_name = ?1 ORDER BY v.bit", -1, &st, nullptr) != SQLITE_OK) return "?";
+    sqlite3_bind_text(st, 1, kind, -1, SQLITE_STATIC);
+    while (sqlite3_step(st) == SQLITE_ROW)
+        out += std::to_string(sqlite3_column_int(st, 0)) + "=" + reinterpret_cast<const char*>(sqlite3_column_text(st, 1)) + ";";
+    sqlite3_finalize(st);
+    return out;
+}
+
+void TestHeaderFlagNames() {
+    std::string sql;
+    CHECK(ReadDataFile(L"ut_reference.sql", &sql));
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(HeadNames(db, "tes4_head") == "0=ESM;4=Optimized;7=Localized;9=ESL;");
+    const std::string refr = HeadNames(db, "refr_head");
+    for (const char* name : {";15=Visible When Distant;", ";25=No AI Acquire;", ";29=Don't Havok Settle;",
+                             ";30=No Respawn (inverse of Respawns);", ";10=Persistent;", ";28=Reflected By Auto Water;"})
+        CHECK(refr.find(name) != std::string::npos);
+    CHECK(HeadNames(db, "arma_dnam").empty());
+    sqlite3_close(db);
+}
+
+void TestHeaderFlagsByNumber() {
+    const Bytes arma = PluginWith(0, 0x801, Group(Label("ARMA"), 0, Rec("ARMA", 0, 0x01000800, Join({
+        Sub("EDID", Str("FlagArma")), Sub("DNAM", Bytes{0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0})}))));
+    // The count byte: a whole number, and bits by number, as before.
+    for (const char* value : {"3", R"({"add":[0]})", R"({"add":["0x1"]})", R"({"remove":[1],"add":[0]})"}) {
+        Fixture f(arma);
+        const std::string op = std::string(R"({"op":"set","form":"Test.esp:000800","field":"DNAM.weight_slider_male","value":)") + value + "}";
+        CHECK(f.ed->Apply(Op(op.c_str())).ok);
+    }
+    // set-flags takes the newly named bits as numbers, on any record.
+    Fixture f(FlagPlugin());
+    for (const char* bits : {"0x8000", "0x2000000", "0x20000000", "0x40000000"}) {
+        const std::string set = std::string(R"({"op":"set-flags","form":"Test.esp:000802","set":")") + bits + "\"}";
+        const std::string clear = std::string(R"({"op":"set-flags","form":"Test.esp:000802","clear":")") + bits + "\"}";
+        CHECK(f.ed->Apply(Op(set.c_str())).ok);
+        CHECK(f.ed->Apply(Op(clear.c_str())).ok);
+    }
+    CHECK(f.ed->Apply(Op(R"({"op":"set-header","esl":true})")).ok);
+}
+
+// The missing-subrecord warning says what it rests on, not that a save always writes them.
+void TestMissingFieldsWarningText() {
+    Fixture f(FlagPlugin());
+    const OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"WEAP","edid":"BareSword"})"));
+    CHECK(r.ok);
+    std::string all;
+    for (const std::string& w : r.warnings) all += w + "\n";
+    CHECK(all.find("WEAP: this record lacks these, which the Creation Kit's save code appears to write without a condition "
+                   "(some base game records lack such fields too): ") != std::string::npos);
+    CHECK(all.find("always writes") == std::string::npos);
+}
+
 void RunFlagNamesTests() {
+    TestHeaderFlagNames();
+    TestHeaderFlagsByNumber();
+    TestMissingFieldsWarningText();
     TestFlagNamesOneRecord();
     TestFlagBitsUnlinked();
     TestSetEveryRecordOfType();

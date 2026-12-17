@@ -6380,8 +6380,9 @@ struct Editor::Impl {
         });
     }
 
-    // What a Creation Kit save always writes for this type, and the record lacks.
-    // Only a warning: values for them are the caller's to choose.
+    // Subrecords the record lacks that field_order.csv marks `always`: a static read of the CK's save code showed no
+    // condition on them. That is not proof a save writes them (base master records lack some), so the text says no
+    // more. Only a warning: values for them are the caller's to choose.
     void MissingFieldsWarning(const std::string& t, const OwnedBody& b) {
         const auto* order = e.data_->order.Of(t);
         if (!order) return;
@@ -6392,7 +6393,8 @@ struct Editor::Impl {
             for (const SubView& s : b.subs) there = there || s.sig == en.sig;
             if (!there) missing += (missing.empty() ? "" : " ") + SigText(en.sig);
         }
-        if (!missing.empty()) Warn(t + ": the Creation Kit always writes these and this record lacks them: " + missing);
+        if (!missing.empty()) Warn(t + ": this record lacks these, which the Creation Kit's save code appears to write without a condition "
+                                   "(some base game records lack such fields too): " + missing);
     }
 
     // --- FormID remapping --------------------------------------------------

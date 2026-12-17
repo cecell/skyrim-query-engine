@@ -4292,6 +4292,11 @@ DELETE FROM ut_flag_kinds WHERE kind_name = 'rela_data_flags';
 DELETE FROM ut_flag_values WHERE fk_kind = (SELECT id FROM ut_flag_kinds WHERE kind_name = 'navm_cover_flags');
 DELETE FROM ut_flag_kinds WHERE kind_name = 'navm_cover_flags';
 
+INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'tes4_record_flags'), 9, 'ESL') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'refr_record_flags'), 15, 'Visible When Distant') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'refr_record_flags'), 25, 'No AI Acquire') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'refr_record_flags'), 29, 'Don''t Havok Settle') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'refr_record_flags'), 30, 'No Respawn (inverse of Respawns)') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
 -- kind names: data/ut_kind_names.csv
 UPDATE ut_enum_kinds SET kind_name = 'bptd_bpnd_actor_value' WHERE kind_name = 'actor_value';
 INSERT INTO ut_enum_kinds (kind_name, description) SELECT 'mgef_data_actor_value', description FROM ut_enum_kinds WHERE kind_name = 'bptd_bpnd_actor_value';
