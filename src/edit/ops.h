@@ -310,7 +310,8 @@ public:
         bool typed = false;
         std::vector<std::string> types;
     };
-    bool FormRefsOf(const Node& record, std::vector<FormRef>* out) const;
+    // undecoded (when given): the indexes of the subrecords that do not decode, whose FormIDs are therefore not in *out.
+    bool FormRefsOf(const Node& record, std::vector<FormRef>* out, std::vector<size_t>* undecoded = nullptr) const;
     // COED +4 values that are a Global's FormID by the ops' rule (the owner is an NPC_, found here, in a master or in
     // the data folder; 0 and -1 are none), per record of this plugin: sig COED, path "global_variable_or_rank",
     // typed GLOB. What FormRefsOf can't know (the catalog marks +4 as a number). Not thread-safe; call it once.

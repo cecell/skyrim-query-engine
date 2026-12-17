@@ -372,13 +372,22 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
         std::map<std::pair<std::string, uint32_t>, uint32_t> temporary;  // owner (lower case), object ID -> as stored
         for (const Record& r : b->records())
             if (Placed(r.type) && !(r.flags & 0x400) && r.formId >> 24 < masters.size()) temporary[{LowerOf(masters[r.formId >> 24]), r.formId & 0xFFFFFF}] = r.formId;
-        // The plugin's own cells in masters' worlds: (world's owner, its ID, x, y).
+        // The plugin's cells in masters' worlds: (world's owner, its ID, x, y), and their persistent cells: (world's owner, its ID).
         std::map<std::tuple<std::string, uint32_t, int32_t, int32_t>, uint32_t> cells;
+        std::map<std::pair<std::string, uint32_t>, uint32_t> worldCells;
+        std::vector<std::string> mineOwners = masters;
+        mineOwners.push_back(b->nameUtf8());
+        for (auto& o : mineOwners) o = LowerOf(o);
+        auto key = [](const std::vector<std::string>& owners, uint32_t id) { return std::make_pair(owners[std::min<size_t>(id >> 24, owners.size() - 1)], id & 0xFFFFFF); };
         int32_t x, y;
-        for (const Record& r : b->records())
-            if (r.formId >> 24 >= masters.size() && r.parent >> 24 < masters.size() && GridOf(*b, r, &x, &y)) cells[{LowerOf(masters[r.parent >> 24]), r.parent & 0xFFFFFF, x, y}] = r.formId;
+        for (const Record& r : b->records()) {
+            if (r.type != "CELL" || !r.parent) continue;
+            const auto world = key(mineOwners, r.parent);
+            if ((r.flags & 0x400) && !worldCells.emplace(world, r.formId).second) problem(r.formId, "a second persistent cell of its world: the game would drop it with the references in it");
+            if (GridOf(*b, r, &x, &y)) cells[{world.first, world.second, x, y}] = r.formId;
+        }
         for (const auto& m : masters) {
-            if (temporary.empty() && cells.empty()) break;
+            if (temporary.empty() && cells.empty() && worldCells.empty()) break;
             const auto h = std::find_if(headers.begin(), headers.end(), [&](const EsmifyHeader& x) { return LowerOf(x.name) == LowerOf(m); });
             const auto p = h == headers.end() ? nullptr : Plugin::Open(h->path, catalog, &why);
             if (!p) {
@@ -389,9 +398,15 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
             owners.push_back(p->nameUtf8());
             for (auto& o : owners) o = LowerOf(o);
             for (const Record& r : p->records()) {
-                if (!cells.empty() && GridOf(*p, r, &x, &y)) {
-                    const auto c = cells.find({owners[std::min<size_t>(r.parent >> 24, owners.size() - 1)], r.parent & 0xFFFFFF, x, y});
-                    if (c != cells.end()) problem(c->second, "a cell of its own where " + m + " has one: the game would read the references of only one of them");
+                if (r.type == "CELL" && r.parent) {
+                    const auto world = key(owners, r.parent);
+                    if (r.flags & 0x400) {
+                        const auto c = worldCells.find(world);
+                        if (c != worldCells.end() && key(mineOwners, c->second) != key(owners, r.formId)) problem(c->second, "a persistent cell where " + m + " has another: the game would drop one with the references in it");
+                    } else if (!cells.empty() && GridOf(*p, r, &x, &y)) {
+                        const auto c = cells.find({world.first, world.second, x, y});
+                        if (c != cells.end() && key(mineOwners, c->second) != key(owners, r.formId)) problem(c->second, "a cell where " + m + " has another: the game would read the references of only one of them");
+                    }
                 }
                 if (!Placed(r.type) || !(r.flags & 0x400)) continue;
                 const auto it = temporary.find({owners[std::min<size_t>(r.formId >> 24, owners.size() - 1)], r.formId & 0xFFFFFF});

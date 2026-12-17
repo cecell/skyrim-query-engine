@@ -94,7 +94,8 @@ std::string PersistencePayload(const std::string& kind, const std::string& quest
 // Every reason of many references at once (skqe-w esmify). `targets`: placed references the editor's plugin holds, as it
 // stores them; a record of another type (an exterior cell) gets only the links that name it. Searched: the plugin, its masters, and the plugin files in `files` (its dependents). Every copy of a
 // referrer counts, not only the load order's winner: which copy wins depends on a load order that can change, and a
-// flag too many costs a little memory while one too few breaks the link.
+// flag too many costs a little memory while one too few breaks the link. A file is searched for the targets whose owner it can
+// name (the owner, or a plugin with it as a master).
 struct PersistenceLink {
     std::string id;  // P-001 ...
     std::string field;
@@ -102,7 +103,8 @@ struct PersistenceLink {
 };
 struct PersistenceBatch {
     std::unordered_map<uint32_t, std::vector<PersistenceLink>> reasons;  // only targets that have one
-    std::vector<std::string> notRead;  // "<plugin>: why": a file whose links are unknown
+    // "<plugin>: why": a file, or records of it, whose links are unknown.
+    std::vector<std::string> notRead;
     uint64_t baseUnknown = 0;          // targets whose base object is in a master that was not read
 };
 void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, const std::vector<std::wstring>& files, PersistenceBatch* out);

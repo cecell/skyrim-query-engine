@@ -46,6 +46,7 @@ std::vector<std::string> EsmifyGameOrder(const std::vector<std::string>& order, 
 
 // A FormID of the plugin that something outside the plugins names.
 struct EsmifyLiteral {
+    std::string owner;  // the plugin it names (lower case): this one, or a master whose reference this one changes
     uint32_t objectId = 0;
     std::string where;  // "script foo.pex (Function)", "config SKSE\Plugins\x.ini:12"
 };
@@ -57,6 +58,7 @@ struct EsmifyContext {
     std::vector<EsmifyLiteral> literals;
     std::set<uint32_t> persist;              // stored FormIDs the user asked for
     bool persistScripted = false;
+    bool allowUnread = false;                // go on although a plugin, or records of it, could not be read
 };
 
 // One thing found.
@@ -112,13 +114,14 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
 // A file that is master-flagged already, read as the game reads a master (the second half of the above; an OFST is left to the analysis).
 EsmifyVerify ReadAsMasterCheck(const std::wstring& path, const PatternCatalog& catalog);
 
-// The FormIDs of `plugin` that compiled scripts and config files name. *items gets what cannot be told (E-32).
+// The FormIDs of `plugin` and of its `masters` that compiled scripts and config files name. *items gets what cannot be told
+// of the plugin's own (E-32).
 struct EsmifyOutside {
     std::vector<EsmifyLiteral> literals;
     std::vector<EsmifyItem> items;
     size_t scriptsRead = 0, configsRead = 0;
 };
 bool ReadEsmifyOutside(const std::wstring& data, const std::wstring& overlay, const std::wstring& pluginsTxt, const std::wstring& exeDir,
-                       const std::string& plugin, EsmifyOutside* out, std::string* error);
+                       const std::string& plugin, const std::vector<std::string>& masters, EsmifyOutside* out, std::string* error);
 
 }  // namespace skqe::edit

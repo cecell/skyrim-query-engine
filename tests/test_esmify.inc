@@ -421,7 +421,7 @@ void TestReviewed2() {
         CHECK(rc == 2 && Has(t, "where Skyrim.esm has another cell") && !std::filesystem::exists(f.out / L"Test.esp"));
         std::string all;
         for (const auto& x : VerifyEsmified((f.data / L"Test.esp").wstring(), (f.data / L"Test.esp").wstring(), {}, EsmifyHeaders({}, f.data.wstring()), g_catalog).problems) all += x;
-        CHECK(Has(all, "a cell of its own where Skyrim.esm has one"));
+        CHECK(Has(all, "a cell where Skyrim.esm has another"));
         // A master's cell put on another grid: reported.
         WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x910, 5, 5, ref))})));
         CHECK(Has(f.Run(L"run", &rc), "is at grid 5, 5 here and at 0, 0 in") && rc == 0);
@@ -490,6 +490,181 @@ void TestReviewed2() {
         WriteBytes(f.data / L"Test.esp", light(0x1000, 0xFFF));
         f.Run(L"run", &rc);
         CHECK(rc == 0 && nextOf() == 0x806);  // 000804 is the cell, 000805 is taken
+    }
+}
+
+// The third review's findings (2026-12-17). f.Run goes through skqe-w, so each case can be run against an older build too.
+void TestReviewed3() {
+    int rc = -1;
+    auto tamriel = [](const Bytes& kids) { return Top("WRLD", World(0xD3C, "Tamriel", kids)); };
+    auto verify = [](const Fixture& f, const std::filesystem::path& staged) {
+        std::string all;
+        for (const auto& x : VerifyEsmified((f.data / L"Test.esp").wstring(), staged.wstring(), {}, EsmifyHeaders({}, f.data.wstring()), g_catalog).problems) all += x + "\n";
+        return all;
+    };
+    const Bytes ref = Ref("REFR", 0, 0x01000801, kRock), ref2 = Ref("REFR", 0, 0x02000801, kRock), ref3 = Ref("REFR", 0, 0x03000801, kRock);
+    {
+        // 1: another cell of a master on the grid, whoever owns the plugin's one: an injected cell, a master's cell moved onto another's,
+        // and a cell two masters dispute. The analysis and the verifier each see it.
+        Fixture f(L"skqeedit_esmify_r3grid");
+        const Bytes own5 = GridCell(0x01000810, 5, 5);
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(own5)})));
+        WriteBytes(f.data / L"N.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000820, 5, 5))})));
+        auto refused = [&](const Bytes& plugin, const char* what) {
+            WriteBytes(f.data / L"Test.esp", plugin);
+            const std::string t = f.Run(L"run", &rc);
+            CHECK(rc == 2 && Has(t, what) && !std::filesystem::exists(f.out / L"Test.esp"));
+            CHECK(Has(verify(f, f.data / L"Test.esp"), "has another: the game would read the references of only one of them"));
+        };
+        refused(TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x00555555, 0, 0, ref))})), "where Skyrim.esm has another cell");
+        refused(TrueCount(Join({Tes4({"Skyrim.esm", "M.esm"}), tamriel(GridCell(0x00000910, 5, 5, ref2))})), "where M.esm has another cell");
+        refused(TrueCount(Join({Tes4({"Skyrim.esm", "M.esm", "N.esm"}), tamriel(GridCell(0x01000810, 5, 5, ref3))})), "where N.esm has another cell");
+        // 7: a master's deleted cell holds its grid like any other.
+        WriteBytes(f.data / L"M.esm", TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(Group(Packed(5, 5, 5), 4, Group(Packed(5, 5, 3), 5, Rec("CELL", 0x20, 0x01000810, Join({Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(5, 5))})))))})));
+        refused(TrueCount(Join({Tes4({"Skyrim.esm", "M.esm"}), tamriel(GridCell(0x02000811, 5, 5, ref2))})), "where M.esm has another cell");
+    }
+    {
+        // 2 and 3: a plugin, or a record or field of it, that does not read stops the run; --allow-unreadable goes on and says so.
+        Fixture f(L"skqeedit_esmify_r3unread");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x01000820, ref))})));
+        const Bytes good = ReadBytes(f.data / L"Dep.esp");
+        auto stops = [&](const char* what) {
+            std::string t = f.Run(L"run", &rc);
+            CHECK(rc == 2 && Has(t, "REFUSED") && Has(t, what) && Has(t, "--allow-unreadable") && !std::filesystem::exists(f.out / L"Test.esp"));
+            if (!Has(t, what)) printf("expected %s in:\n%s\n", what, t.c_str());
+            t = f.Run(L"run", &rc, L"--allow-unreadable --dry-run");
+            CHECK(rc == 0 && Has(t, "not read, so what it needs"));
+        };
+        WriteBytes(f.data / L"Dep.esp", Bytes(good.begin(), good.end() - 20));
+        stops("Dep.esp: damaged plugin");
+        WriteBytes(f.data / L"Dep.esp", Bytes(good.begin(), good.begin() + 10));
+        stops("Dep.esp: it is empty or cut short");
+        // A compressed record that does not inflate.
+        WriteBytes(f.data / L"Dep.esp", TrueCount(Join({Tes4({"Test.esp"}), Top("ACTI", Rec("ACTI", 0x40000, 0x01000800, Bytes{40, 0, 0, 0, 1, 2, 3}))})));
+        stops("Dep.esp: 1 damaged record(s), the first Dep.esp:000800");
+        // A script field cut short that still holds the reference's FormID.
+        Bytes vmad = Vmad(0x00000801);
+        vmad[4] = 2;  // two scripts announced, one there
+        WriteBytes(f.data / L"Dep.esp", TrueCount(Join({Tes4({"Test.esp"}), Top("ACTI", Rec("ACTI", 0, 0x01000800, Join({Sub("EDID", Str("L")), Sub("VMAD", vmad)})))})));
+        stops("Dep.esp: 1 damaged record(s)");
+#ifdef _WIN32
+        // Held open by another program: the reason is the real one.
+        WriteBytes(f.data / L"Dep.esp", good);
+        HANDLE h = CreateFileW((f.data / L"Dep.esp").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        stops("Dep.esp: it cannot be opened: ");
+        CHECK(!Has(f.Run(L"check", &rc), "does not start with a TES4"));
+        CloseHandle(h);
+#endif
+        WriteBytes(f.data / L"Dep.esp", good);
+        f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        if (const auto d = Opened(f.out / L"Test.esp")) CHECK(Where(*d, 0x01000801) == "400:0,2,3,6,8");
+    }
+    {
+        // 4: a plugin that does not have Test.esp as a master names a master's reference that Test.esp changes; so does a script.
+        Fixture f(L"skqeedit_esmify_r3any");
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(GridCell(0x910, 0, 0, Join({Ref("REFR", 0, 0x913, kRock, {}, 300, 300), Ref("REFR", 0, 0x914, kRock, {}, 300, 300)})))})));
+        WriteBytes(f.data / L"Other.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("ACTI", Rec("ACTI", 0, 0x01000800, Join({Sub("EDID", Str("L")), Sub("VMAD", Vmad(0x913))})))})));
+        const std::string pex = pexfx::ScriptWith("Finder", {}, {{"OnInit", {pexfx::Call({"Game", "GetFormFromFile", {{'i', "", 0x914}, {'s', "Skyrim.esm"}}})}}});
+        WriteBytes(f.data / L"Scripts" / L"finder.pex", Bytes(pex.begin(), pex.end()));
+        const std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "in Other.esp, names it in VMAD") && Has(t, "finder.pex (OnInit) names it"));
+        if (const auto d = Opened(f.out / L"Test.esp")) CHECK(Where(*d, 0x913) == "400:0,1,6,8" && Where(*d, 0x914) == "400:0,1,6,8");
+    }
+    {
+        // 5: undoing a run while another one in the folder stands half way: refused. A file that cannot be replaced: nothing is touched.
+        Fixture f(L"skqeedit_esmify_r3undo");
+        WriteBytes(f.data / L"Base.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), InteriorCells(InteriorCell(0x01000820, ref))})));
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm", "Base.esp"}), Top("STAT", Stat(0x02000800, "S"))})));
+        f.Run(L"run", &rc, L"", L"Base.esp");
+        f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        const auto base = E4Project(f.out, false, L"Base.esp"), test = E4Project(f.out, false, L"Test.esp");
+        const Bytes manifest = ReadBytes(test / L"out_manifest.json");
+        std::string m(manifest.begin(), manifest.end());
+        const size_t at = m.find("\"done\"");
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) m.replace(at, 6, "\"committing\"");
+        WriteText(test / L"out_manifest.json", m);
+        const std::string t = E4RunBoth(L"esmify rollback \"" + base.wstring() + L"\"", &rc);
+        CHECK(rc == 2 && Has(t, "stopped half way") && std::filesystem::exists(f.out / L"Base.esp"));
+        E4RunBoth(L"esmify rollback \"" + test.wstring() + L"\"", &rc);
+        CHECK(rc == 0);
+#ifdef _WIN32
+        f.Run(L"run", &rc, L"", L"Other.esp");
+        std::error_code ec;
+        std::filesystem::remove_all(f.out, ec);
+        f.Run(L"run", &rc, L"--with-masters");
+        CHECK(rc == 0);
+        const auto both = E4Project(f.out, false, L"Test.esp");
+        const auto before = E4Tree(f.out);
+        HANDLE h = CreateFileW((f.out / L"Test.esp").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const std::string u = E4RunBoth(L"esmify rollback \"" + both.wstring() + L"\"", &rc);
+        CloseHandle(h);
+        CHECK(rc == 2 && Has(u, "open in another program") && Has(u, "nothing was changed") && E4Tree(f.out) == before);
+        E4RunBoth(L"esmify rollback \"" + both.wstring() + L"\"", &rc);
+        CHECK(rc == 0 && !std::filesystem::exists(f.out / L"Base.esp") && !std::filesystem::exists(f.out / L"Test.esp"));
+#endif
+    }
+    {
+        // 6: a light plugin whose broken link names the first free ID: the new cell and the next object ID step past it.
+        Fixture f(L"skqeedit_esmify_r3light");
+        Bytes head = Join({Sub("HEDR", Hedr(1.71f, 1, 0x1000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        WriteBytes(f.data / L"Test.esp",
+                   TrueCount(Join({Rec("TES4", 0x200, 0, head), Top("WRLD", World(0x01000800, "Own", GridCell(0x01000801, 0, 0, Ref("REFR", 0, 0x01000802, kRock)))),
+                                   Top("FLST", Join({Rec("FLST", 0, 0x01000803, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000802)), Sub("LNAM", U32Bytes(0x01000804)), Sub("LNAM", U32Bytes(0x01000806))})),
+                                                     Rec("FLST", 0, 0x01000FFF, Sub("EDID", Str("H")))}))})));
+        const std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        if (rc) printf("%s\n", t.c_str());
+        if (const auto d = Opened(f.out / L"Test.esp")) CHECK(Where(*d, 0x01000805) == "400:0,1");
+        CHECK((U32At(Tes4Sub(ReadBytes(f.out / L"Test.esp"), "HEDR"), 8) & 0xFFFFFF) == 0x807);
+    }
+    {
+        // 8: a flagged plugin whose cell record is damaged is not excused because another plugin names the reference in it.
+        Fixture f(L"skqeedit_esmify_r3hide");
+        Bytes b = TrueCount(Join({Tes4({"Skyrim.esm"}, 1), InteriorCells(InteriorCell(0x01000820, ref))}));
+        const char cell[] = {'C', 'E', 'L', 'L'};
+        auto at = std::find_end(b.begin(), b.end(), cell, cell + 4);
+        CHECK(at != b.end());
+        if (at != b.end()) at[3] = 'M';
+        WriteBytes(f.data / L"Test.esp", b);
+        f.Run(L"check", &rc);
+        CHECK(rc == 2);
+        f.Run(L"run", &rc);
+        CHECK(rc == 2);
+        // The same for a fault the rules do not look at: the reader's word counts beside a fix for the same reference.
+        Bytes c = TrueCount(Join({Tes4({"Skyrim.esm"}, 1), tamriel(GridCell(0x01000810, 5, 5, ref))}));
+        WriteBytes(f.data / L"Test.esp", c);
+        f.Run(L"check", &rc);
+        CHECK(rc == 0);
+    }
+    {
+        // A second persistent cell in a world: the game drops it with its references.
+        Fixture f(L"skqeedit_esmify_r3world");
+        auto cell = [](uint32_t id, const Bytes& kids) {
+            return Join({Rec("CELL", 0x400, id, Join({Sub("DATA", Bytes{2, 0}), Sub("XCLC", Xclc(0, 0))})), Group(id, 6, Group(id, 8, kids))});
+        };
+        const Bytes two = TrueCount(Join({Tes4({"Skyrim.esm"}), tamriel(cell(0x01000830, Ref("REFR", 0x400, 0x01000801, kRock)))}));
+        WriteBytes(f.data / L"Test.esp", two);
+        std::string t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "has the persistent cell Test.esp:000830 here and another one in the plugin's masters"));
+        CHECK(Has(verify(f, f.data / L"Test.esp"), "a persistent cell where Skyrim.esm has another"));
+        // Test.esp's own world has none, and a plugin on top of it made one: a second would take its place.
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0x01000840, "Own", GridCell(0x01000841, 0, 0, ref)))})));
+        WriteBytes(f.data / L"Dep.esp", TrueCount(Join({Tes4({"Test.esp"}), Top("WRLD", World(0x840, "Own", cell(0x01000830, Join({Ref("REFR", 0x400, 0x01000802, 0x900), Ref("REFR", 0x400, 0x01000803, 0x900, Sub("XLKR", Ids({0, 0x801})))}))))})));
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 2 && Has(t, "Dep.esp has one of its own"));
+        // The same when nothing has to go into it: only said when the plugin has its own, else nothing to say.
+        WriteBytes(f.data / L"Dep.esp", TrueCount(Join({Tes4({"Test.esp"}), Top("WRLD", World(0x840, "Own", cell(0x01000830, Ref("REFR", 0x400, 0x01000802, 0x900))))})));
+        f.Run(L"run", &rc);
+        CHECK(rc == 0);
+        WriteBytes(f.data / L"Test.esp", TrueCount(Join({Tes4({"Skyrim.esm"}), Top("WRLD", World(0x01000840, "Own", Join({cell(0x01000850, Ref("REFR", 0x400, 0x01000804, kRock)), GridCell(0x01000841, 0, 0, ref)})))})));
+        std::error_code ec;
+        std::filesystem::remove_all(f.out, ec);
+        t = f.Run(L"run", &rc);
+        CHECK(rc == 0 && Has(t, "has another persistent cell in Dep.esp, besides Test.esp:000850"));
     }
 }
 
@@ -604,7 +779,7 @@ void TestVerifier() {
         ed.SetDataFolder(f.data.wstring());
         EsmifyContext ctx;
         ctx.headers = headers;
-        ctx.literals = {{0x825, "x"}, {0x826, "x"}};
+        ctx.literals = {{"test.esp", 0x825, "x"}, {"test.esp", 0x826, "x"}};
         AnalyseEsmify(ed, ctx, &plan);
     }
     const auto good = f.out / L"Test.esp", bad = f.temp / L"Bad" / L"Test.esp";
@@ -663,6 +838,7 @@ void RunEsmifyTests() {
     TestReports();
     TestReviewed();
     TestReviewed2();
+    TestReviewed3();
     TestRepair();
     TestRollback();
     TestVerifier();

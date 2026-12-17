@@ -175,7 +175,7 @@ void WalkTree(const Node& group, const Spot& at, Walked* out) {
             s.place = PlaceIn(gt);
             const Node* before = i ? group.children[i - 1].get() : nullptr;
             std::string why;
-            if (!before || before->isGroup || before->formId() != s.cell) out->refused.push_back({"has children that do not follow the cell's own record", s.cell});
+            if (!before || before->isGroup || before->formId() != s.cell || SigText(before->sig()) != "CELL") out->refused.push_back({"has children that do not follow the cell's own record", s.cell});
             else if (!CellGroupsRead(n, &why)) out->refused.push_back({why, s.cell});
         }
         WalkTree(n, s, out);
@@ -195,6 +195,13 @@ struct Holders {
     std::unordered_map<uint32_t, std::vector<Holder>> of;
     // Grid cells of the plugin's worlds in master-flagged plugins: (world, x, y) -> the cell's FormID as the plugin stores it, and the plugin.
     std::map<std::tuple<uint32_t, int32_t, int32_t>, std::vector<std::pair<uint32_t, std::string>>> grid;
+    // The persistent cells other plugins have in the plugin's worlds, in load order.
+    struct WorldCell {
+        int at;  // place in the load order
+        uint32_t cell;
+        std::string plugin;
+    };
+    std::map<uint32_t, std::vector<WorldCell>> worldCells;
     std::unordered_map<uint32_t, std::vector<int>> onamOnly;  // listed in ONAM by a plugin with no record for it
     std::vector<std::string> notRead;
 };
@@ -259,10 +266,13 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
         for (uint32_t v : h.onam) listed.insert(Mapped(map, v));
         std::vector<std::pair<uint32_t, Holder>> mine;
         std::vector<std::pair<std::tuple<uint32_t, int32_t, int32_t>, uint32_t>> cells;
+        std::vector<std::pair<uint32_t, uint32_t>> persistentCells;  // world, cell
         for (const Record& r : p->records()) {
             if (r.type == "TES4") continue;
             const uint32_t v = Mapped(map, r.formId);
-            if (h.master && r.type == "CELL" && r.parent && !(r.flags & (0x400 | kFlagDeleted)) && gridWorlds.count(Mapped(map, r.parent))) {
+            if (r.type == "CELL" && r.parent && (r.flags & 0x400) && gridWorlds.count(Mapped(map, r.parent))) persistentCells.push_back({Mapped(map, r.parent), v});
+            // (a deleted cell too: the game finds it by its grid all the same)
+            if (h.master && r.type == "CELL" && r.parent && !(r.flags & 0x400) && gridWorlds.count(Mapped(map, r.parent))) {
                 std::vector<Plugin::RawSub> subs;
                 int32_t x = 0, y = 0;
                 if (p->RawSubrecords(r, &subs))
@@ -277,12 +287,14 @@ void FindHolders(const Editor& ed, const EsmifyContext& ctx, const HeaderMap& he
         std::lock_guard<std::mutex> g(lock);
         for (auto& [v, x] : mine) out->of[v].push_back(std::move(x));
         for (const auto& [place, v] : cells) out->grid[place].push_back({v, h.name});
+        for (const auto& [world, v] : persistentCells) out->worldCells[world].push_back({at, v, h.name});
         for (uint32_t v : listed)
             if (at >= 0 && v != UINT32_MAX && forms.count(v) && !held.count(v)) out->onamOnly[v].push_back(static_cast<int>(i));
     });
     for (auto& [v, list] : out->of) std::stable_sort(list.begin(), list.end(), [](const Holder& a, const Holder& b) { return a.at < b.at; });
     for (auto& [v, list] : out->onamOnly) std::sort(list.begin(), list.end());
     for (auto& [place, list] : out->grid) std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    for (auto& [world, list] : out->worldCells) std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.at != b.at ? a.at < b.at : a.plugin < b.plugin; });
     std::sort(out->notRead.begin(), out->notRead.end());
 }
 
@@ -311,17 +323,30 @@ bool ReadEsmifyHeader(const std::wstring& path, EsmifyHeader* out) {
     out->name = skqe::platform::ToUtf8(fs::path(path).filename().wstring());
     const std::string low = LowerOf(out->name);
     out->master = EndsWithText(low, ".esm") || EndsWithText(low, ".esl");
-    auto fail = [&](const char* why) {
+    auto fail = [&](const std::string& why) {
         out->why = why;
         return false;
     };
-    std::ifstream in(LongPathOf(fs::path(path)), std::ios::binary);
+    skqe::platform::InputFile in;
+    std::string error;
+    if (!in.Open(skqe::platform::ResolveCase(LongPathOf(fs::path(path))), &error)) {
+        // "error N": the system's number (a file that another program holds open is the usual one).
+        const size_t digits = error.find_first_of("0123456789");
+        const uint32_t code = digits == std::string::npos ? 0 : static_cast<uint32_t>(strtoul(error.c_str() + digits, nullptr, 10));
+        return fail("it cannot be opened: " + (code ? skqe::platform::ErrorText(code) : std::string()) + " (" + error + ")");
+    }
+    auto readAll = [&](uint8_t* to, size_t n) {
+        size_t done = 0, got = 0;
+        while (done < n && in.Read(to + done, n - done, &got) && got > 0) done += got;
+        return done == n;
+    };
     uint8_t head[kHeaderSize];
-    if (!in.read(reinterpret_cast<char*>(head), sizeof head) || std::memcmp(head, "TES4", 4) != 0) return fail("it does not start with a TES4 header record");
+    if (!readAll(head, sizeof head)) return fail("it is empty or cut short");
+    if (std::memcmp(head, "TES4", 4) != 0) return fail("it does not start with a TES4 header record");
     const uint32_t size = Le32(head + 4);
     if (size > (64u << 20)) return fail("its header record is too large");
     Bytes body(size);
-    if (size && !in.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(size))) return fail("its header record is cut short");
+    if (!readAll(body.data(), size)) return fail("its header record is cut short");
     out->flags = Le32(head + 8);
     out->master = out->master || (out->flags & 1) != 0;
     for (const SubView& s : ParseBody(body.data(), body.size()).subs) {
@@ -505,13 +530,13 @@ struct Analysis {
             // Another master's cell there: the game makes one cell for the grid and reads the children of the plugins that name that cell.
             const auto other = holders.grid.find(std::make_tuple(c.world, x, y));
             if (other == holders.grid.end()) continue;
-            // An own cell where one of its masters has one: refused. Any other clash (with a plugin that is no master of it, or between two
-            // of its masters, which is there without it too): reported.
+            // One of the plugin's masters has another cell there: refused, whether this one is the plugin's own or a master's it changes (today, as a
+            // plain plugin, its references there all load). A plugin that is no master of it: reported.
             const std::pair<uint32_t, std::string>* clash = nullptr;
             bool refused = false;
             for (const auto& cell : other->second) {
                 if (cell.first == id) continue;
-                const bool refuse = id >> 24 >= own && MineOrMasters(cell.second);
+                const bool refuse = MineOrMasters(cell.second);
                 if (!clash || (refuse && !refused)) clash = &cell;
                 refused = refused || refuse;
             }
@@ -559,15 +584,19 @@ struct Analysis {
             cells[id] = c.node;
             targets.push_back(id);
         }
-        std::vector<std::wstring> dependents;
+        // Every plugin that can name one of them: it has the owner as a master. (A master's reference that this plugin changes is there
+        // from the start today, for whoever names it.) The plugin's own masters are searched anyway.
+        std::set<std::string> owners;
+        for (uint32_t id : targets) owners.insert(id >> 24 < own ? LowerOf(masters[id >> 24]) : selfLow);
+        std::vector<std::wstring> others;
         for (const auto& h : ctx.headers) {
-            if (LowerOf(h.name) == selfLow) continue;
-            if (!h.readable) Add("E-32", "report", "", "", "", "whether " + h.name + " uses the plugin is not known: " + h.why);
-            else if (std::any_of(h.masters.begin(), h.masters.end(), [&](const std::string& m) { return LowerOf(m) == selfLow; })) dependents.push_back(h.path);
+            if (MineOrMasters(h.name)) continue;
+            if (!h.readable) Unread(h.name + ": " + h.why);
+            else if (std::any_of(h.masters.begin(), h.masters.end(), [&](const std::string& m) { return owners.count(LowerOf(m)) != 0; })) others.push_back(h.path);
         }
         PersistenceBatch batch;
-        PersistenceReasonsOfMany(ed, targets, dependents, &batch);
-        for (const auto& n : batch.notRead) Add("E-32", "report", "", "", "", "its links into the plugin are not judged: " + n);
+        PersistenceReasonsOfMany(ed, targets, others, &batch);
+        for (const auto& n : batch.notRead) Unread(n);
         const std::string cellText = "is an exterior cell, and in a master it does not exist until it loads: ";
         for (uint32_t id : targets) {
             const auto b = batch.reasons.find(id);
@@ -582,7 +611,11 @@ struct Analysis {
             Want(id, "E-01", LinkText(inside != links.end() ? *inside : links.front()) + (links.size() > 1 ? " and " + std::to_string(links.size() - 1) + " more" : ""), inside == links.end());
         }
         for (const auto& l : ctx.literals) {
-            const uint32_t id = own << 24 | (l.objectId & 0xFFFFFF);
+            uint32_t index = own;
+            for (uint32_t k = 0; k < own; ++k)
+                if (LowerOf(masters[k]) == l.owner) index = k;
+            if (index == own && l.owner != selfLow) continue;
+            const uint32_t id = index << 24 | (l.objectId & 0xFFFFFF);
             const auto it = refs.find(id);
             if (it != refs.end() && Temporary(*it->second) && !Deleted(*it->second)) Want(id, "E-02", l.where + " names it", true);
             if (cells.count(id)) Add("E-31", "report", Key(id), "CELL", "", cellText + l.where + " names it");
@@ -591,6 +624,69 @@ struct Analysis {
             const auto it = refs.find(id);
             if (it == refs.end()) Add("E-33", "refuse", Key(id), "", "", "--persist names it, and it is no placed reference in the plugin", "bad_persist");
             else if (Temporary(*it->second)) Want(id, "E-33", "--persist asks for it");
+        }
+    }
+
+    // A plugin (or records of one) that does not read may name a reference that has to become persistent: nobody can tell.
+    std::set<std::string> unread;
+    void Unread(const std::string& what) {
+        if (!unread.insert(LowerOf(what.substr(0, what.find(": ")))).second) return;
+        if (ctx.allowUnread) Add("E-32", "report", "", "", "", "not read, so what it needs from the plugin is not known: " + what);
+        else Add("E-32", "refuse", "", "", "", what + ". What it needs from the plugin is not known, and a reference it finds by FormID would be lost. Close the program that holds it, or repair or remove it; --allow-unreadable goes on without it", "unreadable_plugin");
+    }
+
+    // A world has one persistent cell in the game: the first that is read. Any other plugin's is thrown away with every persistent
+    // reference in it, in plain plugins and masters alike.
+    void PersistentCells() {
+        std::map<std::string, int> place;
+        for (size_t i = 0; i < ctx.newOrder.size(); ++i) place[LowerOf(ctx.newOrder[i])] = static_cast<int>(i);
+        const auto me = place.find(selfLow);
+        std::map<uint32_t, std::vector<uint32_t>> mine;  // world -> the plugin's persistent cells there
+        for (const Spot& c : w.cells)
+            if (c.place == CellPlace::Persistent && !Temporary(c)) mine[c.world].push_back(c.node->formId());
+        const std::set<uint32_t> moved(out.place.begin(), out.place.end());
+        std::set<uint32_t> needs;  // worlds in which this run puts references into the persistent cell
+        for (const Spot& s : w.placed)
+            if (s.world && (made.count(s.node->formId()) || moved.count(s.node->formId()))) needs.insert(s.world);
+        std::set<uint32_t> worlds = needs;
+        for (const auto& [world, cells] : mine) worlds.insert(world);
+        const std::string rule = "the game keeps one persistent cell for a world, the first it reads, and drops any other with the references in it";
+        for (const uint32_t world : worlds) {
+            const auto m = mine.find(world);
+            auto refuse = [&](const std::string& text) { Add("E-21", "refuse", Key(world), "WRLD", "", text, "persistent_cell"); };
+            if (m != mine.end() && m->second.size() > 1) {
+                refuse("has " + std::to_string(m->second.size()) + " persistent cells in the plugin: " + rule);
+                continue;
+            }
+            const auto o = holders.worldCells.find(world);
+            if (o == holders.worldCells.end()) continue;
+            // The first among the plugin's masters, and whether they agree.
+            const Holders::WorldCell* first = nullptr;
+            bool agree = true;
+            for (const auto& c : o->second) {
+                if (!MineOrMasters(c.plugin)) continue;
+                if (!first) first = &c;
+                else if (c.cell != first->cell) agree = false;
+            }
+            if (m != mine.end() && first && (first->cell != m->second.front() || !agree)) {
+                refuse("has the persistent cell " + Key(m->second.front()) + " here and another one in the plugin's masters (" + first->plugin + " comes first): " + rule +
+                       ". The references of the second are missing in the game today already: move them to the first one's cell (move-ref)");
+                continue;
+            }
+            if (m == mine.end() && !agree) {
+                refuse("has different persistent cells in the plugin's masters, and references here have to go into one: " + rule);
+                continue;
+            }
+            const uint32_t cell = m != mine.end() ? m->second.front() : first ? first->cell : 0;  // 0: the run would make one
+            for (const auto& c : o->second) {
+                if (MineOrMasters(c.plugin) || (cell && c.cell == cell)) continue;
+                const auto at = place.find(LowerOf(c.plugin));
+                const bool before = me != place.end() && at != place.end() && at->second < me->second;
+                if (!cell) refuse("has no persistent cell in the plugin or its masters, and " + c.plugin + " has one of its own: this run would have to make a second, and " + rule);
+                else if (before && !first && needs.count(world)) refuse("has a persistent cell in " + c.plugin + ", which loads before the plugin's own: " + rule);
+                else Add("E-21", "report", Key(world), "WRLD", "", "has another persistent cell in " + c.plugin + ", besides " + Key(cell) + ": " + rule);
+                break;
+            }
         }
     }
 
@@ -955,15 +1051,17 @@ struct Analysis {
         std::set<uint32_t> forms, gridWorlds;
         for (const auto& [id, paths] : doc.Index()) forms.insert(id);
         for (const Spot& c : w.cells)
-            if (c.place == CellPlace::Grid) gridWorlds.insert(c.world);
+            if (c.world) gridWorlds.insert(c.world);
         FindHolders(ed, ctx, headers, forms, gridWorlds, catalog, &holders);
         Structure();
-        for (const auto& n : holders.notRead) Add("E-32", "report", "", "", "", "its records are not judged: " + n);
+        for (const auto& n : holders.notRead)
+            if (!MineOrMasters(n.substr(0, n.find(": ")))) Unread(n);
         Links();
         PersistentElsewhere();
         UniqueActors();
         Scripted();
         Fixes();
+        PersistentCells();
         DeletedNavmeshes();
         LargeReferences();
         LoadOrder();
@@ -1012,7 +1110,7 @@ void EsmifyCopiedCells(const std::wstring& staged, const std::wstring& input, co
 // ---- scripts and configs ------------------------------------------------------------------------------------------------
 
 bool ReadEsmifyOutside(const std::wstring& data, const std::wstring& overlay, const std::wstring& pluginsTxt, const std::wstring& exeDir,
-                       const std::string& plugin, EsmifyOutside* out, std::string* error) {
+                       const std::string& plugin, const std::vector<std::string>& masters, EsmifyOutside* out, std::string* error) {
     ConfigFormats formats;
     if (!LoadConfigFormats(exeDir, &formats, error)) return false;
     DataFilesOptions o;
@@ -1026,8 +1124,22 @@ bool ReadEsmifyOutside(const std::wstring& data, const std::wstring& overlay, co
     const std::string target = LowerOf(plugin);
     auto unknown = [&](const std::string& what) { out->items.push_back({"E-32", "report", "", "", "", "", what}); };
     for (const auto& w : files.Warnings()) unknown("not searched: " + w);
-    auto names = [&](const std::vector<uint8_t>& b) {
-        return std::search(b.begin(), b.end(), target.begin(), target.end(), [](uint8_t a, char c) { return tolower(a) == static_cast<unsigned char>(c); }) != b.end();
+    std::vector<std::string> owners = {target};
+    for (const auto& m : masters) owners.push_back(LowerOf(m));
+    // The owners a file names: at each ".es" the names that end there.
+    auto named = [&](const std::vector<uint8_t>& b) {
+        std::set<size_t> found;
+        for (size_t dot = 0; dot + 4 <= b.size(); ++dot) {
+            if (b[dot] != '.' || (b[dot + 1] | 0x20) != 'e' || (b[dot + 2] | 0x20) != 's') continue;
+            for (size_t k = 0; k < owners.size(); ++k) {
+                const std::string& n = owners[k];
+                if (dot + 4 < n.size()) continue;
+                if (std::equal(n.begin(), n.end(), b.begin() + static_cast<ptrdiff_t>(dot + 4 - n.size()),
+                               [](char c, uint8_t a) { return static_cast<unsigned char>(c) == (a < 0x80 ? static_cast<uint8_t>(tolower(a)) : a); }))
+                    found.insert(k);
+            }
+        }
+        return found;
     };
     for (const auto& f : files.List("scripts\\")) {
         if (!EndsWithText(LowerOf(f.path), ".pex")) continue;
@@ -1039,19 +1151,22 @@ bool ReadEsmifyOutside(const std::wstring& data, const std::wstring& overlay, co
             continue;
         }
         ++out->scriptsRead;
-        if (!names(bytes)) continue;
+        const std::set<size_t> in = named(bytes);
+        if (in.empty()) continue;
+        const bool mine = in.count(0) != 0;
         std::vector<assets::FactRow> rows;
         bool more = false;
         const std::string err = assets::ReadFileFacts("pex", bytes.data(), bytes.size(), true, false, &rows, &more, true);
-        if (!err.empty()) unknown("script " + f.path + " names the plugin and does not read (" + err + ")");
+        if (!err.empty() && mine) unknown("script " + f.path + " names the plugin and does not read (" + err + ")");
         size_t computed = 0;
         for (const auto& r : rows) {
             // file_id, idx, object, state, function, ip, callee, kind, raw_id, form_id, plugin, plugin_kind, variable, plugin_variable
             if (r.table != "pex_form_refs" || r.cells.size() < 12) continue;
             const Cell &id = r.cells[9], &name = r.cells[10], &how = r.cells[11];
-            if (how.s == "none" || (how.s == "literal" && LowerOf(name.s) != target)) continue;
-            if (how.s == "literal" && id.t == Cell::T::Int) out->literals.push_back({static_cast<uint32_t>(id.i) & 0xFFFFFF, "script " + f.path + " (" + r.cells[4].s + ")"});
-            else ++computed;
+            const std::string owner = LowerOf(name.s);
+            if (how.s == "none" || (how.s == "literal" && std::find(owners.begin(), owners.end(), owner) == owners.end())) continue;
+            if (how.s == "literal" && id.t == Cell::T::Int) out->literals.push_back({owner, static_cast<uint32_t>(id.i) & 0xFFFFFF, "script " + f.path + " (" + r.cells[4].s + ")"});
+            else if (mine && (how.s != "literal" || owner == target)) ++computed;
         }
         if (computed) unknown("script " + f.path + " works out " + std::to_string(computed) + " form(s) at run time: if one is a temporary reference of the plugin, name it with --persist");
     }
@@ -1072,11 +1187,13 @@ bool ReadEsmifyOutside(const std::wstring& data, const std::wstring& overlay, co
             unknown("config " + f.path + " is in UTF-16 and is not searched");
             continue;
         }
-        if (!names(bytes)) continue;
-        const ConfigRemap r = RemapConfig(*fmt, std::string(bytes.begin(), bytes.end()), plugin, none);
-        for (const auto& [line, id] : r.ids) out->literals.push_back({id & 0xFFFFFF, "config " + f.path + ":" + std::to_string(line)});
-        for (const auto& g : r.findings)
-            if (g.tag == "GAP") unknown("config " + f.path + ":" + std::to_string(g.line) + ": " + g.text);
+        for (const size_t k : named(bytes)) {
+            const ConfigRemap r = RemapConfig(*fmt, std::string(bytes.begin(), bytes.end()), owners[k], none);
+            for (const auto& [line, id] : r.ids) out->literals.push_back({owners[k], id & 0xFFFFFF, "config " + f.path + ":" + std::to_string(line)});
+            if (k) continue;  // (a master's name in a line that is not understood says nothing about this plugin)
+            for (const auto& g : r.findings)
+                if (g.tag == "GAP") unknown("config " + f.path + ":" + std::to_string(g.line) + ": " + g.text);
+        }
     }
     return true;
 }

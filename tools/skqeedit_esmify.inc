@@ -17,7 +17,7 @@ using skqe::edit::EsmifyVerify;
 struct Options {
     std::wstring data, plugin, loadOrder, out, outPlan;
     std::vector<std::string> persist;
-    bool persistScripted = false, withMasters = false, noScripts = false, dryRun = false;
+    bool persistScripted = false, withMasters = false, noScripts = false, dryRun = false, allowUnread = false;
 };
 
 // One plugin of the run.
@@ -141,16 +141,6 @@ Value FormList(const skqe::edit::Editor& ed, const std::vector<uint32_t>& ids) {
     return l;
 }
 
-uint32_t NextObjectIdOf(const skqe::edit::Document& d) {
-    skqe::edit::Bytes scratch;
-    const uint8_t* body;
-    size_t size;
-    if (!skqe::edit::Document::PlainBody(*d.tes4(), &scratch, &body, &size)) return 0;
-    for (const auto& s : skqe::edit::ParseBody(body, size).subs)
-        if (skqe::edit::SigText(s.sig) == "HEDR" && s.size >= 12) return s.data[8] | s.data[9] << 8 | s.data[10] << 16;
-    return 0;
-}
-
 // The ops that turn the input into the new file.
 std::vector<Value> OpsFor(const std::wstring& input, const EsmifyAnalysis& a) {
     std::vector<Value> ops;
@@ -167,40 +157,6 @@ std::vector<Value> OpsFor(const std::wstring& input, const EsmifyAnalysis& a) {
         v.Set("sig", S("OFST"));
         ops.push_back(v);
     }
-    uint32_t lightNext = 0;  // the next object ID to leave at the end; 0: what the ops make of it
-    if (a.light && !(a.persist.empty() && a.place.empty())) {
-        // A persistent cell may have to be made, and a light plugin's next object ID is often past the light range, or in use,
-        // while IDs in it are free. It then counts from past the highest one, or, when that is past the range too, from the first gap.
-        std::set<uint32_t> used;
-        const uint32_t own = static_cast<uint32_t>(s.editor->masters().size());
-        for (const auto& [id, paths] : s.editor->document().Index())
-            if (id >> 24 >= own) used.insert(id & 0xFFFFFF);
-        const uint32_t stored = NextObjectIdOf(s.editor->document());
-        uint32_t next = used.empty() ? 0x800 : std::max<uint32_t>(0x800, *used.rbegin() + 1);
-        const bool gap = next > 0xFFF;
-        auto free = [&](uint32_t n) {
-            while (used.count(n)) ++n;
-            return n;
-        };
-        if (gap) next = free(0x800);
-        if (gap && next <= 0xFFF) {
-            // At most one new cell for each world: the ID left at the end is free whatever was made.
-            std::set<uint32_t> worlds;
-            for (const auto& [id, paths] : s.editor->document().Index())
-                if (SigText(s.editor->document().At(paths.front())->sig()) == "WRLD") worlds.insert(id);
-            lightNext = next;
-            for (size_t k = 0; k < worlds.size(); ++k) lightNext = free(lightNext + 1);
-            if (lightNext > 0xFFF) lightNext = 0;
-        }
-        if ((stored > 0xFFF || used.count(stored)) && next <= 0xFFF) {
-            Value v = op("set-header");
-            v.Set("nextObjectId", I(next));
-            v.Set("force", B(true));
-            ops.push_back(v);
-        } else {
-            lightNext = 0;
-        }
-    }
     std::vector<uint32_t> refs = a.persist;
     refs.insert(refs.end(), a.place.begin(), a.place.end());
     if (!refs.empty()) {
@@ -216,12 +172,6 @@ std::vector<Value> OpsFor(const std::wstring& input, const EsmifyAnalysis& a) {
     onam.Set("deleted", B(true));
     ops.push_back(onam);
     ops.push_back(op("refresh-header"));
-    if (lightNext) {
-        Value v = op("set-header");
-        v.Set("nextObjectId", I(lightNext));
-        v.Set("force", B(true));
-        ops.push_back(v);
-    }
     return ops;
 }
 
@@ -247,7 +197,7 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
     std::vector<EsmifyItem> outsideItems;
     if (!job.opt.noScripts) {
         skqe::edit::EsmifyOutside outside;
-        if (!skqe::edit::ReadEsmifyOutside(job.opt.data, job.opt.out, OrderFile(job.opt), ExeFolder(), t.name, &outside, &error)) {
+        if (!skqe::edit::ReadEsmifyOutside(job.opt.data, job.opt.out, OrderFile(job.opt), ExeFolder(), t.name, me->second->masters, &outside, &error)) {
             Say("esmify: scripts and configs: %s\n", error.c_str());
             return 2;
         }
@@ -257,6 +207,7 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
         t.configs = outside.configsRead;
     }
     ctx.persistScripted = isMain && job.opt.persistScripted;
+    ctx.allowUnread = job.opt.allowUnread;
     ctx.headers = std::move(headers);
     const std::vector<std::string> persist = isMain ? job.opt.persist : std::vector<std::string>();
     if (!Analyse(job, t.input, ctx, persist, &t.found)) {
@@ -269,12 +220,15 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
     if (t.found.wasMaster && (job.staging.empty() || !t.found.NeedsWork())) {
         // The rules look at what they know; the reader goes over the whole file.
         t.verify = skqe::edit::ReadAsMasterCheck(t.input, job.cat);
-        // (what a run would put right is not a failure)
-        std::set<std::string> fixed;
+        // What a run would put right is listed as a fix already: a reference in the wrong place, and nothing else of that reference.
+        std::set<std::string> misplaced, unflagged;
         for (const auto& i : t.found.items)
-            if (i.action == "fix" && !i.form.empty()) fixed.insert(i.form);
+            if (i.action == "fix") (i.rule == "E-04" || i.rule == "E-05" ? misplaced : unflagged).insert(i.form);
         auto& p = t.verify.problems;
-        p.erase(std::remove_if(p.begin(), p.end(), [&](const std::string& x) { return fixed.count(x.substr(0, x.find(": "))) != 0; }), p.end());
+        p.erase(std::remove_if(p.begin(), p.end(), [&](const std::string& x) {
+                    const std::string form = x.substr(0, x.find(": "));
+                    return (misplaced.count(form) && x.find("would not read at start") != std::string::npos) || (unflagged.count(form) && x.find("among the persistent ones") != std::string::npos);
+                }), p.end());
         if (!p.empty()) {
             t.failure = "the game would not read all of it as a master:";
             for (size_t i = 0; i < p.size() && i < 20; ++i) t.failure += "\n    " + p[i];
@@ -512,6 +466,7 @@ bool ParseArgs(const char* who, const std::vector<std::wstring>& args, Options* 
         } else if (a == L"--persist-scripted") o->persistScripted = true;
         else if (a == L"--with-masters") o->withMasters = true;
         else if (a == L"--no-scripts") o->noScripts = true;
+        else if (a == L"--allow-unreadable") o->allowUnread = true;
         else if (a == L"--dry-run" && wantsOut) o->dryRun = true;
         else {
             fprintf(stderr, "%s: unknown option %ls\n", who, PW(a));

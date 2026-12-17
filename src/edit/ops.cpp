@@ -9219,6 +9219,24 @@ struct Editor::Impl {
     bool OpPersistRefs(const Value& op) {
         const Value* forms = op.Find("forms");
         if (!forms || forms->kind() != Value::Kind::List || forms->Items().empty()) return Fail("bad_op", "persist-refs needs forms: a list of references (Owner.esm:XXXXXX)");
+        // A new persistent cell may be needed. A light plugin's next object ID is often past the light range, or in use, while IDs in it
+        // are free: it goes to a free one (no record's, and none that a broken reference names), before and after.
+        auto freeLightNext = [&] {
+            if (!IsLightSelf()) return true;
+            const uint32_t stored = NextObjectId();
+            const std::vector<uint32_t> ids = SelfObjectIds();
+            const std::set<uint32_t>& named = DanglingCached();
+            auto taken = [&](uint32_t n) { return std::binary_search(ids.begin(), ids.end(), n) || named.count(n) != 0; };
+            uint32_t next = stored & 0xFFFFFF;
+            if (next <= 0xFFF && !taken(next)) return true;
+            next = ids.empty() ? 0x800 : std::max<uint32_t>(0x800, ids.back() + 1);
+            while (next <= 0xFFF && taken(next)) ++next;
+            if (next > 0xFFF)
+                for (next = 0x800; next <= 0xFFF && taken(next);) ++next;
+            return next > 0xFFF || RefreshHedr((stored & 0xFF000000u) | next);  // (none free: adding a record says so)
+        };
+        const size_t records = doc.Index().size();
+        if (!freeLightNext()) return false;
         size_t done = 0;
         for (const Value& f : forms->Items()) {
             if (!f.IsString()) return Fail("bad_op", "persist-refs: forms must be texts (Owner.esm:XXXXXX)");
@@ -9254,6 +9272,7 @@ struct Editor::Impl {
             ++done;
         }
         if (!done) Changed(doc.name(), "unchanged", "flags");
+        if (doc.Index().size() != records && !freeLightNext()) return false;
         res.counts["persisted"] = done;
         return true;
     }
@@ -11204,7 +11223,7 @@ bool Editor::FormIdsOf(const Node& record, std::vector<std::pair<Sig, uint32_t>>
 
 namespace {
 // Every FormID leaf of a record, with its path; false when the body won't inflate or split.
-bool RefsOfRecord(const Node& record, bool localized, const PatternCatalog& cat, std::vector<Editor::FormRef>* out) {
+bool RefsOfRecord(const Node& record, bool localized, const PatternCatalog& cat, std::vector<Editor::FormRef>* out, std::vector<size_t>* undecoded = nullptr) {
     Bytes scratch;
     const uint8_t* body;
     size_t size;
@@ -11213,6 +11232,7 @@ bool RefsOfRecord(const Node& record, bool localized, const PatternCatalog& cat,
     if (parsed.issue != BodyIssue::None) return false;
     auto traces = TraceSubs(SigText(record.sig()), record.formVersion(), localized, parsed.subs, cat);
     for (size_t i = 0; i < parsed.subs.size(); ++i) {
+        if (undecoded && traces[i].hasPattern && !traces[i].decoded) undecoded->push_back(i);
         for (const TraceLeaf& l : traces[i].leaves) {
             if (!l.pattern || !LeafIsFormId(*l.pattern) || l.size != 4) continue;
             Editor::FormRef r{parsed.subs[i].sig, l.path, U32(parsed.subs[i].data + l.offset)};
@@ -11227,8 +11247,8 @@ bool RefsOfRecord(const Node& record, bool localized, const PatternCatalog& cat,
 }
 }  // namespace
 
-bool Editor::FormRefsOf(const Node& record, std::vector<FormRef>* out) const {
-    return RefsOfRecord(record, localized_, *data_->catalog, out);
+bool Editor::FormRefsOf(const Node& record, std::vector<FormRef>* out, std::vector<size_t>* undecoded) const {
+    return RefsOfRecord(record, localized_, *data_->catalog, out, undecoded);
 }
 
 std::unordered_map<const Node*, std::vector<Editor::FormRef>> Editor::CoedGlobalRefs() {

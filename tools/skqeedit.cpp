@@ -2960,12 +2960,13 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
   skqe-w esmify plan  --data <Data> --plugin X.esp --out-plan <folder> [--overlay <out folder>] [options]
   skqe-w esmify run   --data <Data> --plugin X.esp --out <folder> [--dry-run] [options]
   skqe-w esmify check --data <Data> --plugin X.esp [--overlay <out folder>] [options]
-      options: [--load-order <plugins.txt>] [--persist F[,F..]] [--persist-scripted] [--with-masters] [--no-scripts]
+      options: [--load-order <plugins.txt>] [--persist F[,F..]] [--persist-scripted] [--with-masters] [--no-scripts] [--allow-unreadable]
       Gives a plugin the ESM flag, as the last step: first every reference that something finds by FormID (records of any
       plugin in Data, scripts, configs) is made persistent and put where the game reads it, changes to persistent
       references follow, stale cell tables (OFST) go, the header's override list (ONAM), record count and next object ID are
       rebuilt. The name stays X.esp and no FormID changes. Refused, with the reasons: a master without the ESM flag
-      (--with-masters converts the chain in order), cells the game would not find or read in a master, damage. Reported:
+      (--with-masters converts the chain in order), cells the game would not find or read in a master, damage, a plugin in
+      Data that cannot be read and so may name something here (--allow-unreadable goes on without it). Reported:
       every record whose winner changes because a master loads earlier (load_order_changes.csv), forms scripts work out at
       run time, exterior cells named by FormID, references with scripts, large references, deleted navmeshes. The new file
       is checked with a reader of its own before anything is written. plan makes and checks it and drops it again; run

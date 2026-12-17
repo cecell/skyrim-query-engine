@@ -264,14 +264,17 @@ struct Hit {
 
 // Scans one document's records for FormIDs naming the targets (`locals`: the value as d stores it -> target index).
 // prefilter: only records whose bytes hold one of the values are traced.
+// unread (when given): how many records could not be read whole, and the first of them.
 void ScanDocument(const Editor& ed, const Document& d, const std::vector<std::string>& dm, size_t docIndex,
-                  const std::unordered_map<uint32_t, size_t>& locals, std::vector<Hit>* out) {
+                  const std::unordered_map<uint32_t, size_t>& locals, std::vector<Hit>* out, std::pair<size_t, uint32_t>* unread = nullptr, bool oneThread = false) {
     if (locals.empty()) return;
     std::vector<const Node*> recs;
     RecordsOf(d.root(), &recs);
-    std::vector<uint32_t> values;
-    for (const auto& [v, t] : locals) values.push_back(v);
-    const bool small = values.size() <= 32;
+    // Only records whose bytes hold one of the values are decoded: a bit per hash first, then the table.
+    constexpr uint32_t kBits = 1u << 20;
+    std::vector<uint64_t> bits(kBits / 64);
+    auto bitOf = [](uint32_t v) { return (v * 2654435761u) >> 12; };
+    for (const auto& [v, t] : locals) bits[bitOf(v) / 64] |= uint64_t{1} << (bitOf(v) % 64);
     std::mutex lock;
     std::atomic<size_t> next{0};
     auto work = [&]() {
@@ -283,25 +286,32 @@ void ScanDocument(const Editor& ed, const Document& d, const std::vector<std::st
             if (rt == "LAND") continue;  // holds no reference to a placed reference
             Bytes scratch;
             ParsedBody pb;
-            if (!SubsOf(n, &scratch, &pb)) continue;
-            if (small) {
-                bool any = false;
-                for (const SubView& s : pb.subs) {
-                    if (s.size < 4) continue;
-                    for (size_t o = 0; !any && o + 4 <= s.size; ++o) {
-                        const uint32_t w = Le32(s.data + o);
-                        for (uint32_t v : values)
-                            if (w == v) {
-                                any = true;
-                                break;
-                            }
-                    }
-                    if (any) break;
-                }
-                if (!any) continue;
+            auto notRead = [&] {
+                if (!unread) return;
+                std::lock_guard<std::mutex> g(lock);
+                if (++unread->first == 1 || n.formId() < unread->second) unread->second = n.formId();
+            };
+            if (!SubsOf(n, &scratch, &pb)) {
+                notRead();
+                continue;
             }
+            if (pb.issue != BodyIssue::None) notRead();  // what is left of it after the damage is unknown
+            auto holdsOne = [&](const SubView& s) {
+                for (size_t o = 0; o + 4 <= s.size; ++o) {
+                    const uint32_t w = Le32(s.data + o), b = bitOf(w);
+                    if ((bits[b / 64] >> (b % 64) & 1) && w != n.formId() && locals.count(w)) return true;
+                }
+                return false;
+            };
+            if (std::none_of(pb.subs.begin(), pb.subs.end(), holdsOne)) continue;
             std::vector<Editor::FormRef> refs;
-            if (!ed.FormRefsOf(n, &refs)) continue;
+            std::vector<size_t> undecoded;
+            if (!ed.FormRefsOf(n, &refs, &undecoded)) {
+                if (pb.issue == BodyIssue::None) notRead();
+                continue;
+            }
+            // A field that does not decode (a script's, cut short) and holds one of the values: perhaps a link, perhaps not.
+            if (std::any_of(undecoded.begin(), undecoded.end(), [&](size_t k) { return k < pb.subs.size() && holdsOne(pb.subs[k]); })) notRead();
             std::string edid;
             bool edidRead = false;
             for (const auto& r : refs) {
@@ -331,7 +341,7 @@ void ScanDocument(const Editor& ed, const Document& d, const std::vector<std::st
         out->insert(out->end(), mine.begin(), mine.end());
     };
     unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-    if (recs.size() < 2000) threads = 1;
+    if (recs.size() < 2000 || oneThread) threads = 1;
     std::vector<std::thread> pool;
     for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
     work();
@@ -1012,8 +1022,8 @@ void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, 
         wanted.push_back(t);
         raws.push_back(std::move(r));
     }
-    auto scan = [&](const Document& d, const std::vector<std::string>& dm) {
-        d.Index();
+    std::mutex lock;
+    auto scan = [&](const Document& d, const std::vector<std::string>& dm, bool oneThread) {
         std::vector<uint32_t> indexIn(own + 1);  // this plugin's master index -> that file's (UINT32_MAX: it can't name the owner)
         for (uint32_t k = 0; k <= own; ++k) {
             const uint32_t local = LocalIn(d, dm, LowerText(k < own ? masters[k] : self.name()), 0);
@@ -1025,22 +1035,47 @@ void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, 
             if (to != UINT32_MAX) locals[to << 24 | (wanted[i] & 0xFFFFFF)] = i;
         }
         std::vector<Hit> hits;
-        ScanDocument(ed, d, dm, 0, locals, &hits);
+        std::pair<size_t, uint32_t> unread{0, 0};
+        ScanDocument(ed, d, dm, 0, locals, &hits, &unread, oneThread);
+        std::lock_guard<std::mutex> g(lock);
+        if (unread.first)
+            out->notRead.push_back(d.name() + ": " + std::to_string(unread.first) + " damaged record(s), the first " + OwnerOf(d, dm, unread.second) + ":" + HexId(unread.second));
         for (const Hit& h : hits)
             raws[h.target].push_back({h.reason, h.field, h.referrerOwner + ":" + HexId(h.referrerId), h.referrerType, h.referrerEdid, h.plugin});
     };
-    scan(self, masters);
+    scan(self, masters, false);
     for (uint32_t k = 0; k < own; ++k) {
         Document* d = ed.MasterFile(k);
         if (!d) out->notRead.push_back(masters[k] + ": a master that was not found or does not read");
-        else scan(*d, MastersOfDocument(*d));
+        else scan(*d, MastersOfDocument(*d), false);
     }
+    // Many files, most of them small: one thread each, and the few big ones on their own.
+    std::vector<std::wstring> small, big;
     for (const std::wstring& path : files) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(skqe::platform::FsPath(path), ec);
+        (!ec && size > (uint64_t{16} << 20) ? big : small).push_back(path);
+    }
+    auto one = [&](const std::wstring& path, bool oneThread) {
         std::string why;
         const auto d = Document::Open(path, &why);
-        if (!d) out->notRead.push_back(Utf8(std::filesystem::path(path).filename().wstring()) + ": " + why);
-        else scan(*d, MastersOfDocument(*d));
-    }
+        if (d) {
+            scan(*d, MastersOfDocument(*d), oneThread);
+            return;
+        }
+        std::lock_guard<std::mutex> g(lock);
+        out->notRead.push_back(Utf8(std::filesystem::path(path).filename().wstring()) + ": " + why);
+    };
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (size_t i; (i = next++) < small.size();) one(small[i], true);
+    };
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < std::min<size_t>(small.size(), std::max(1u, std::min(16u, std::thread::hardware_concurrency()))); ++t) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+    for (const auto& path : big) one(path, false);
+    std::sort(out->notRead.begin(), out->notRead.end());
     for (size_t i = 0; i < wanted.size(); ++i) {
         if (raws[i].empty()) continue;
         std::set<std::string> seen;

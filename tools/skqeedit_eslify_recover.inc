@@ -103,7 +103,9 @@ int RecoverProject(bool rollback, const fs::path& project, const char* command) 
                               : Lower(now) != Lower(e.sha)                           ? "is no longer the file the run wrote"
                               : !e.replacedSha.empty() && (!Exists(e.backup) || !FileSha256(e.backup.wstring(), &old) || Lower(old) != Lower(e.replacedSha))
                                   ? "has no good backup"
-                                  : nullptr;
+                              : !CanReplace(e.dest) ? "cannot be replaced: it is open in another program or read-only"
+                              : !e.replacedSha.empty() && !CanReplace(e.backup) ? "has a backup that cannot be moved: it is open in another program or read-only"
+                                                                                : nullptr;
             if (why) ++bad, fprintf(stderr, "%s: %s %s\n", who, e.rel.c_str(), why);
         }
         // A plugin that a later run in this out folder converted, with one converted here as its master, would lose it.
@@ -118,6 +120,10 @@ int RecoverProject(bool rollback, const fs::path& project, const char* command) 
             std::string mt, e3;
             skqe::Value other;
             if (SameFolder(it->path(), project) || !ReadFileText((it->path() / L"out_manifest.json").wstring(), &mt) || !skqe::ParseJson(mt, &other, &e3)) continue;
+            if (StrOf(other, "state") == "committing") {
+                ++bad, fprintf(stderr, "%s: %ls stopped half way (its state is \"committing\"): roll it back or finish it first\n", who, PW(it->path().filename().wstring()));
+                continue;
+            }
             if (StrOf(other, "command") != "esmify" || StrOf(other, "state") != "done") continue;
             for (const auto& name : names(other, "made_masters")) {
                 skqe::edit::EsmifyHeader h;
