@@ -1598,7 +1598,7 @@ load before all other plugins.
 | rule | what | how |
 |---|---|---|
 | E-01 | a temporary reference with a persistence reason (section "Persistence"), in the plugin, its masters or any plugin in Data that has it as a master, active or not; every copy of a referrer counts | made persistent and moved to the persistent references of its interior cell or its world |
-| E-02 | a temporary reference that a compiled script (GetFormFromFile and the like, loose or in a loaded archive) or a config file (the formats of `eslify`) names by a literal FormID | the same |
+| E-02 | a temporary reference that a compiled script (GetFormFromFile and the like, loose or in a loaded archive) or a config file (the formats of `eslify`) names by a literal FormID (not Base Object Swapper's `_SWAP.ini`, which compares FormIDs as references load) | the same |
 | E-03 | a temporary change, or a deletion, of a reference that is persistent in a master | the same; the game would ignore it |
 | E-04, E-05 | a persistent reference stored in a grid cell, or among temporary ones | moved to where the game reads a master's at start |
 | E-06 | a temporary unique actor that no location's list names | made persistent |
@@ -1608,7 +1608,7 @@ load before all other plugins.
 
 **Refused** (exit 2, nothing written): a master of the plugin without the ESM flag (`plain_master`; `--with-masters` converts the whole chain
 in order, all or nothing), a missing or unreadable master, an exterior cell the game would not find in a master (wrong block or sub-block, a
-second cell on the same grid, another master's cell there, a persistent cell that is not marked; `cell_unreachable`), cell children it would not read (`cell_group`),
+second cell on the same grid, an own cell where one of its masters has one, a persistent cell that is not marked; `cell_unreachable`), cell children it would not read (`cell_group`),
 a record twice, a bad master index, the Legendary Edition format.
 
 **Reported**, for you to judge:
@@ -1631,7 +1631,8 @@ difference: nothing is kept. `plan` then drops the file; `run` moves it into the
 may hold the results of both, an earlier result is read before Data; lock, backup, manifest). Each writes `report.txt`, `report.json` and
 `load_order_changes.csv` to its folder.
 
-`check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and needs nothing (unique actors, E-06, are only recommended there), 2 when something is missing. `run` on
+`check` looks at one plugin and writes nothing: exit 0 when it is master-flagged and has what a master needs, 2 when not. What only other plugins,
+scripts or configs ask for is listed and is no fault of the plugin (exit 0); unique actors (E-06) are a recommendation. The reader goes over the whole file too. `run` on
 such a plugin repairs it. `rollback` undoes a run, finished or cut short, if the files are still the ones the run wrote and no plugin converted
 later needs them.
 

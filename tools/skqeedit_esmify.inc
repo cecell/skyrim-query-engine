@@ -102,6 +102,7 @@ bool OrderOf(const Options& opt, const std::vector<EsmifyHeader>& headers, const
     {
         std::string ccc, line;
         ReadFileText((fs::path(opt.data).lexically_normal() / L".." / L"Skyrim.ccc").lexically_normal().wstring(), &ccc);
+        if (ccc.rfind("\xEF\xBB\xBF", 0) == 0) ccc.erase(0, 3);
         std::istringstream lines(ccc);
         while (std::getline(lines, line)) {
             while (!line.empty() && isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
@@ -140,6 +141,16 @@ Value FormList(const skqe::edit::Editor& ed, const std::vector<uint32_t>& ids) {
     return l;
 }
 
+uint32_t NextObjectIdOf(const skqe::edit::Document& d) {
+    skqe::edit::Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!skqe::edit::Document::PlainBody(*d.tes4(), &scratch, &body, &size)) return 0;
+    for (const auto& s : skqe::edit::ParseBody(body, size).subs)
+        if (skqe::edit::SigText(s.sig) == "HEDR" && s.size >= 12) return s.data[8] | s.data[9] << 8 | s.data[10] << 16;
+    return 0;
+}
+
 // The ops that turn the input into the new file.
 std::vector<Value> OpsFor(const std::wstring& input, const EsmifyAnalysis& a) {
     std::vector<Value> ops;
@@ -156,20 +167,38 @@ std::vector<Value> OpsFor(const std::wstring& input, const EsmifyAnalysis& a) {
         v.Set("sig", S("OFST"));
         ops.push_back(v);
     }
+    uint32_t lightNext = 0;  // the next object ID to leave at the end; 0: what the ops make of it
     if (a.light && !(a.persist.empty() && a.place.empty())) {
-        // A persistent cell may have to be made. A light plugin's next object ID is often past the light range while IDs in it
-        // are free: it starts at the first free one, and refresh-header sets it right at the end.
+        // A persistent cell may have to be made, and a light plugin's next object ID is often past the light range, or in use,
+        // while IDs in it are free. It then counts from past the highest one, or, when that is past the range too, from the first gap.
         std::set<uint32_t> used;
         const uint32_t own = static_cast<uint32_t>(s.editor->masters().size());
         for (const auto& [id, paths] : s.editor->document().Index())
             if (id >> 24 >= own) used.insert(id & 0xFFFFFF);
-        uint32_t next = 0x800;
-        while (used.count(next)) ++next;
-        if (next <= 0xFFF) {
+        const uint32_t stored = NextObjectIdOf(s.editor->document());
+        uint32_t next = used.empty() ? 0x800 : std::max<uint32_t>(0x800, *used.rbegin() + 1);
+        const bool gap = next > 0xFFF;
+        auto free = [&](uint32_t n) {
+            while (used.count(n)) ++n;
+            return n;
+        };
+        if (gap) next = free(0x800);
+        if (gap && next <= 0xFFF) {
+            // At most one new cell for each world: the ID left at the end is free whatever was made.
+            std::set<uint32_t> worlds;
+            for (const auto& [id, paths] : s.editor->document().Index())
+                if (SigText(s.editor->document().At(paths.front())->sig()) == "WRLD") worlds.insert(id);
+            lightNext = next;
+            for (size_t k = 0; k < worlds.size(); ++k) lightNext = free(lightNext + 1);
+            if (lightNext > 0xFFF) lightNext = 0;
+        }
+        if ((stored > 0xFFF || used.count(stored)) && next <= 0xFFF) {
             Value v = op("set-header");
             v.Set("nextObjectId", I(next));
             v.Set("force", B(true));
             ops.push_back(v);
+        } else {
+            lightNext = 0;
         }
     }
     std::vector<uint32_t> refs = a.persist;
@@ -187,6 +216,12 @@ std::vector<Value> OpsFor(const std::wstring& input, const EsmifyAnalysis& a) {
     onam.Set("deleted", B(true));
     ops.push_back(onam);
     ops.push_back(op("refresh-header"));
+    if (lightNext) {
+        Value v = op("set-header");
+        v.Set("nextObjectId", I(lightNext));
+        v.Set("force", B(true));
+        ops.push_back(v);
+    }
     return ops;
 }
 
@@ -231,6 +266,22 @@ int DoTarget(Job& job, const std::string& name, bool isMain) {
     t.found.items.insert(t.found.items.end(), outsideItems.begin(), outsideItems.end());
     if (job.opt.noScripts) t.found.items.push_back({"E-32", "report", "", "", "", "", "scripts and config files were not searched (--no-scripts): a FormID one of them names may stop resolving"});
     if (t.found.Refused()) return 2;
+    if (t.found.wasMaster && (job.staging.empty() || !t.found.NeedsWork())) {
+        // The rules look at what they know; the reader goes over the whole file.
+        t.verify = skqe::edit::ReadAsMasterCheck(t.input, job.cat);
+        // (what a run would put right is not a failure)
+        std::set<std::string> fixed;
+        for (const auto& i : t.found.items)
+            if (i.action == "fix" && !i.form.empty()) fixed.insert(i.form);
+        auto& p = t.verify.problems;
+        p.erase(std::remove_if(p.begin(), p.end(), [&](const std::string& x) { return fixed.count(x.substr(0, x.find(": "))) != 0; }), p.end());
+        if (!p.empty()) {
+            t.failure = "the game would not read all of it as a master:";
+            for (size_t i = 0; i < p.size() && i < 20; ++i) t.failure += "\n    " + p[i];
+            if (p.size() > 20) t.failure += "\n    .. and " + std::to_string(p.size() - 20) + " more";
+            return 2;
+        }
+    }
     if (job.staging.empty() || !t.found.NeedsWork()) return 0;
 
     OutputArgs o;
@@ -404,6 +455,7 @@ Value ReportJson(const Job& job) {
             x.Set("rule", S(i.rule));
             x.Set("action", S(i.action));
             if (!i.code.empty()) x.Set("code", S(i.code));
+            if (i.fromOthers) x.Set("from_others", B(true));
             if (!i.form.empty()) x.Set("form", S(i.form));
             if (!i.type.empty()) x.Set("type", S(i.type));
             if (!i.edid.empty()) x.Set("editor_id", S(i.edid));
@@ -479,6 +531,7 @@ bool ParseArgs(const char* who, const std::vector<std::wstring>& args, Options* 
         fprintf(stderr, "%s: --overlay %ls is not a folder\n", who, PW(o->out));
         return false;
     }
+    o->data = fs::absolute(fs::path(o->data), ec).wstring();
     if (fs::path(o->plugin).has_parent_path()) {
         fprintf(stderr, "%s: --plugin takes the name of a plugin in the data folder, not a path\n", who);
         return false;
@@ -559,10 +612,14 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         Say("esmify check: %s is not master-flagged: the list is what esmify run would do\n", t.name.c_str());
         return 2;
     }
-    // What is only likely (E-06) does not make a plugin that is flagged already a broken one.
-    const bool bad = rc || std::any_of(t.found.items.begin(), t.found.items.end(), [](const EsmifyItem& i) { return i.action == "fix" && i.rule != "E-06"; });
-    Say("esmify check: %s %s\n", t.name.c_str(), bad ? "has the ESM flag without everything it needs: esmify run repairs what is marked as fixed" : "has everything a master needs");
-    if (!bad && t.found.NeedsWork()) Say("  (the unique actors above are a recommendation: esmify run makes them persistent)\n");
+    // What is only likely (E-06), or what only other plugins, scripts and configs ask for, does not make a flagged plugin a broken one.
+    size_t others = 0;
+    for (const auto& i : t.found.items) others += i.action == "fix" && i.fromOthers;
+    const bool bad = rc || std::any_of(t.found.items.begin(), t.found.items.end(), [](const EsmifyItem& i) { return i.action == "fix" && i.rule != "E-06" && !i.fromOthers; });
+    Say("esmify check: %s %s\n", t.name.c_str(), bad ? "has the ESM flag without everything it needs: esmify run repairs what is marked as fixed" : "has what a master needs of its own");
+    if (others) Say("  %zu reference(s) above are asked for only by other plugins, scripts or configs: not a fault of %s, and esmify run makes them persistent\n", others, t.name.c_str());
+    if (!bad && std::any_of(t.found.items.begin(), t.found.items.end(), [](const EsmifyItem& i) { return i.rule == "E-06"; }))
+        Say("  (the unique actors above are a recommendation: esmify run makes them persistent)\n");
     return bad ? 2 : 0;
 }
 
@@ -643,6 +700,13 @@ int CmdRun(const std::vector<std::wstring>& args) {
     commit.outside = &none;
     commit.dropStaging = [&] { DropFolder(job.staging); };
     commit.extra.Set("command", S("esmify"));
+    {
+        // Which plugins got the flag in this run (rollback: a plugin converted later must not lose its master).
+        Value made = Value::List();
+        for (const auto& t : job.targets)
+            if (t.staged && !t.found.wasMaster) made.Items().push_back(S(t.name));
+        commit.extra.Set("made_masters", made);
+    }
     if (const int rc2 = CommitStaged(commit)) return finish(rc2);
     FlushDeferredJournal(&job.journal, outDir);
     Say("\nesmify run: done: %zu plugin(s) written into %s. Undo with: skqe-w esmify rollback \"%s\"\n", commit.files.size() - commit.unchangedCount, Narrow(outDir.wstring()).c_str(),

@@ -106,19 +106,26 @@ int RecoverProject(bool rollback, const fs::path& project, const char* command) 
                                   : nullptr;
             if (why) ++bad, fprintf(stderr, "%s: %s %s\n", who, e.rel.c_str(), why);
         }
-        // A plugin converted after this one, with this one as its master, would be left with a plain master.
-        std::set<std::string> mine;
-        for (const auto& e : entries) mine.insert(Lower(e.rel));
-        for (const auto& h : skqe::edit::EsmifyHeaders({}, outDir.wstring())) {
-            if (!h.master || mine.count(Lower(h.name))) continue;
-            for (const auto& m : h.masters)
-                for (const auto& e : entries) {
-                    if (Lower(e.rel) != Lower(m) || e.unchanged) continue;
-                    skqe::edit::EsmifyHeader was;
-                    const fs::path before = e.replacedSha.empty() ? fs::path(Widen(StrOf(mv, "data"))) / Widen(e.rel) : e.backup;
-                    if (skqe::edit::ReadEsmifyHeader(before.wstring(), &was) && !was.master)
-                        ++bad, fprintf(stderr, "%s: %s was converted after %s and needs it master-flagged: undo that run first\n", who, h.name.c_str(), e.rel.c_str());
-                }
+        // A plugin that a later run in this out folder converted, with one converted here as its master, would lose it.
+        auto names = [](const skqe::Value& m, const char* key) {
+            std::set<std::string> out;
+            if (const skqe::Value* l = m.Find(key))
+                for (const skqe::Value& x : l->Items()) out.insert(Lower(x.AsString()));
+            return out;
+        };
+        const std::set<std::string> mine = names(mv, "made_masters");
+        for (auto it = fs::directory_iterator(LP(outDir / L"ESLification" / L"projects"), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::string mt, e3;
+            skqe::Value other;
+            if (SameFolder(it->path(), project) || !ReadFileText((it->path() / L"out_manifest.json").wstring(), &mt) || !skqe::ParseJson(mt, &other, &e3)) continue;
+            if (StrOf(other, "command") != "esmify" || StrOf(other, "state") != "done") continue;
+            for (const auto& name : names(other, "made_masters")) {
+                skqe::edit::EsmifyHeader h;
+                if (mine.count(name) || !skqe::edit::ReadEsmifyHeader((outDir / Widen(name)).wstring(), &h) || !h.master) continue;
+                for (const auto& m : h.masters)
+                    if (mine.count(Lower(m)))
+                        ++bad, fprintf(stderr, "%s: %s was converted after %s and needs it master-flagged: undo that run first (%ls)\n", who, SpelledIn(outDir.wstring(), h.name).c_str(), m.c_str(), PW(it->path().filename().wstring()));
+            }
         }
         if (bad) {
             fprintf(stderr, "%s: nothing was changed\n", who);

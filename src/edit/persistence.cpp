@@ -1014,12 +1014,15 @@ void PersistenceReasonsOfMany(Editor& ed, const std::vector<uint32_t>& targets, 
     }
     auto scan = [&](const Document& d, const std::vector<std::string>& dm) {
         d.Index();
+        std::vector<uint32_t> indexIn(own + 1);  // this plugin's master index -> that file's (UINT32_MAX: it can't name the owner)
+        for (uint32_t k = 0; k <= own; ++k) {
+            const uint32_t local = LocalIn(d, dm, LowerText(k < own ? masters[k] : self.name()), 0);
+            indexIn[k] = local == UINT32_MAX ? UINT32_MAX : local >> 24;
+        }
         std::unordered_map<uint32_t, size_t> locals;
         for (size_t i = 0; i < wanted.size(); ++i) {
-            const uint32_t v = wanted[i], index = std::min(v >> 24, own);
-            const std::string owner = LowerText(index < own ? masters[index] : self.name());
-            const uint32_t local = LocalIn(d, dm, owner, v & 0xFFFFFF);
-            if (local != UINT32_MAX) locals[local] = i;
+            const uint32_t to = indexIn[std::min(wanted[i] >> 24, own)];
+            if (to != UINT32_MAX) locals[to << 24 | (wanted[i] & 0xFFFFFF)] = i;
         }
         std::vector<Hit> hits;
         ScanDocument(ed, d, dm, 0, locals, &hits);

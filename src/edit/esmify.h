@@ -66,6 +66,7 @@ struct EsmifyItem {
     std::string code;    // refuse: a stable name
     std::string form, type, edid;
     std::string what;
+    bool fromOthers = false;  // a fix that only another plugin, a script or a config asks for
 };
 
 // A record whose winning copy changes when the plugin moves up.
@@ -107,6 +108,9 @@ struct EsmifyVerify {
 };
 EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& staged, const EsmifyAnalysis& plan, const std::vector<EsmifyHeader>& headers,
                             const PatternCatalog& catalog);
+
+// A file that is master-flagged already, read as the game reads a master (the second half of the above; an OFST is left to the analysis).
+EsmifyVerify ReadAsMasterCheck(const std::wstring& path, const PatternCatalog& catalog);
 
 // The FormIDs of `plugin` that compiled scripts and config files name. *items gets what cannot be told (E-32).
 struct EsmifyOutside {

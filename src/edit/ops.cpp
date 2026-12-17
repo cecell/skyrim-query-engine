@@ -5455,7 +5455,7 @@ struct Editor::Impl {
         op.Set("persistentCell", Value::Bool(true));
         Value data = Value::Map();
         data.Set("sig", Value::Str("DATA"));
-        data.Set("raw", Value::Str("0000"));
+        data.Set("raw", Value::Str("0200"));  // Has Water: as the Creation Kit writes a world's persistent cell
         Value xclc = Value::Map();
         xclc.Set("sig", Value::Str("XCLC"));
         xclc.Set("raw", Value::Str("000000000000000000000000"));

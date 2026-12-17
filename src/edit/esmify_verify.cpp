@@ -157,7 +157,56 @@ void Drop(RawSubs* s, const char* sig) {
     s->erase(std::remove_if(s->begin(), s->end(), [&](const Plugin::RawSub& x) { return x.sig == sig; }), s->end());
 }
 
+// The game's reading of the whole file: what it would not find, or lose.
+void CheckReading(const Laid& f, bool offsetsToo, EsmifyVerify* v) {
+    const Plugin& p = f.p;
+    auto problem = [&](uint32_t id, const std::string& text) { v->problems.push_back(p.FormKey(id) + ": " + text); };
+    const Reading read = ReadAsMaster(f, &v->problems);
+    for (const Record& r : p.records()) {
+        ++v->records;
+        if (r.type == "WRLD" && offsetsToo) {
+            RawSubs s;
+            if (p.RawSubrecords(r, &s) && std::any_of(s.begin(), s.end(), [](const Plugin::RawSub& x) { return x.sig == "OFST"; })) problem(r.formId, "the world still has an OFST");
+        }
+        if (r.type == "CELL") {
+            ++v->cells;
+            if (!(r.flags & 0x400) && !read.cellsFound.count(r.formId)) problem(r.formId, "the game would not find this cell");
+        }
+        const bool refr = Placed(r.type), ground = r.type == "LAND" || r.type == "NAVM";
+        if (!refr && !ground) continue;
+        const bool start = read.atStart.count(r.formId) != 0, cell = read.atCell.count(r.formId) != 0;
+        v->atStart += start;
+        v->atCellLoad += cell;
+        if (refr && (r.flags & 0x400) && !start) problem(r.formId, "a persistent reference that the game would not read at start");
+        if (refr && !(r.flags & 0x400) && start) problem(r.formId, "a temporary reference among the persistent ones: the game would lose it when its cell unloads");
+        if ((ground || !(r.flags & 0x400)) && !cell) problem(r.formId, "a " + r.type + " that the game would not read when its cell loads");
+    }
+}
+
+// A grid cell's place; false when it is none (an interior, a world's persistent cell) or does not read.
+bool GridOf(const Plugin& p, const Record& r, int32_t* x, int32_t* y) {
+    RawSubs subs;
+    if (r.type != "CELL" || !r.parent || (r.flags & 0x400) || !p.RawSubrecords(r, &subs)) return false;
+    *x = *y = 0;
+    for (const auto& s : subs)
+        if (s.sig == "XCLC" && s.bytes.size() >= 8) {
+            *x = static_cast<int32_t>(U32(s.bytes.data()));
+            *y = static_cast<int32_t>(U32(s.bytes.data() + 4));
+            break;
+        }
+    return true;
+}
+
 }  // namespace
+
+EsmifyVerify ReadAsMasterCheck(const std::wstring& path, const PatternCatalog& catalog) {
+    EsmifyVerify v;
+    std::string why;
+    const auto p = Plugin::Open(path, catalog, &why);
+    if (!p) v.problems.push_back("the file does not read: " + why);
+    else CheckReading(Laid(*p), false, &v);
+    return v;
+}
 
 EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& staged, const EsmifyAnalysis& plan, const std::vector<EsmifyHeader>& headers,
                             const PatternCatalog& catalog) {
@@ -199,7 +248,9 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
         uint32_t top = 0;
         for (const Record& r : b->records())
             if (r.type != "TES4" && r.formId >> 24 >= own) top = std::max(top, r.formId & 0xFFFFFF);
-        if (!b->info().light && (b->info().nextObjectId & 0xFFFFFF) <= top && top != 0xFFFFFF) v.problems.push_back("the header's next object ID is in use");
+        const uint32_t next = b->info().nextObjectId & 0xFFFFFF;
+        if (!b->info().light && next <= top && top != 0xFFFFFF) v.problems.push_back("the header's next object ID is in use");
+        if (b->info().light && b->Find(own << 24 | next) && !a->Find(own << 24 | (a->info().nextObjectId & 0xFFFFFF))) v.problems.push_back("the header's next object ID is in use, and was not before");
     }
 
     // Every record of the input, unchanged but for what was planned.
@@ -321,8 +372,13 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
         std::map<std::pair<std::string, uint32_t>, uint32_t> temporary;  // owner (lower case), object ID -> as stored
         for (const Record& r : b->records())
             if (Placed(r.type) && !(r.flags & 0x400) && r.formId >> 24 < masters.size()) temporary[{LowerOf(masters[r.formId >> 24]), r.formId & 0xFFFFFF}] = r.formId;
+        // The plugin's own cells in masters' worlds: (world's owner, its ID, x, y).
+        std::map<std::tuple<std::string, uint32_t, int32_t, int32_t>, uint32_t> cells;
+        int32_t x, y;
+        for (const Record& r : b->records())
+            if (r.formId >> 24 >= masters.size() && r.parent >> 24 < masters.size() && GridOf(*b, r, &x, &y)) cells[{LowerOf(masters[r.parent >> 24]), r.parent & 0xFFFFFF, x, y}] = r.formId;
         for (const auto& m : masters) {
-            if (temporary.empty()) break;
+            if (temporary.empty() && cells.empty()) break;
             const auto h = std::find_if(headers.begin(), headers.end(), [&](const EsmifyHeader& x) { return LowerOf(x.name) == LowerOf(m); });
             const auto p = h == headers.end() ? nullptr : Plugin::Open(h->path, catalog, &why);
             if (!p) {
@@ -333,6 +389,10 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
             owners.push_back(p->nameUtf8());
             for (auto& o : owners) o = LowerOf(o);
             for (const Record& r : p->records()) {
+                if (!cells.empty() && GridOf(*p, r, &x, &y)) {
+                    const auto c = cells.find({owners[std::min<size_t>(r.parent >> 24, owners.size() - 1)], r.parent & 0xFFFFFF, x, y});
+                    if (c != cells.end()) problem(c->second, "a cell of its own where " + m + " has one: the game would read the references of only one of them");
+                }
                 if (!Placed(r.type) || !(r.flags & 0x400)) continue;
                 const auto it = temporary.find({owners[std::min<size_t>(r.formId >> 24, owners.size() - 1)], r.formId & 0xFFFFFF});
                 if (it != temporary.end()) problem(it->second, "a temporary change of a reference that is persistent in " + m + ": the game would ignore it");
@@ -341,26 +401,7 @@ EsmifyVerify VerifyEsmified(const std::wstring& input, const std::wstring& stage
     }
 
     // The game's reading of the file.
-    const Reading read = ReadAsMaster(after, &v.problems);
-    for (const Record& r : b->records()) {
-        ++v.records;
-        if (r.type == "WRLD") {
-            RawSubs s;
-            if (b->RawSubrecords(r, &s) && std::any_of(s.begin(), s.end(), [](const Plugin::RawSub& x) { return x.sig == "OFST"; })) problem(r.formId, "the world still has an OFST");
-        }
-        if (r.type == "CELL") {
-            ++v.cells;
-            if (!(r.flags & 0x400) && !read.cellsFound.count(r.formId)) problem(r.formId, "the game would not find this cell");
-        }
-        const bool refr = Placed(r.type), ground = r.type == "LAND" || r.type == "NAVM";
-        if (!refr && !ground) continue;
-        const bool start = read.atStart.count(r.formId) != 0, cell = read.atCell.count(r.formId) != 0;
-        v.atStart += start;
-        v.atCellLoad += cell;
-        if (refr && (r.flags & 0x400) && !start) problem(r.formId, "a persistent reference that the game would not read at start");
-        if (refr && !(r.flags & 0x400) && start) problem(r.formId, "a temporary reference among the persistent ones: the game would lose it when its cell unloads");
-        if ((ground || !(r.flags & 0x400)) && !cell) problem(r.formId, "a " + r.type + " that the game would not read when its cell loads");
-    }
+    CheckReading(after, true, &v);
     return v;
 }
 

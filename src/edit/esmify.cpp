@@ -421,7 +421,11 @@ struct Analysis {
     Walked w;
     std::unordered_map<uint32_t, const Spot*> refs;
     Holders holders;
-    std::map<uint32_t, std::pair<std::string, std::string>> why;  // a reference to make persistent -> rule, text
+    struct Reason {
+        std::string rule, text;
+        bool fromOthers;
+    };
+    std::map<uint32_t, Reason> why;  // a reference to make persistent
     std::set<uint32_t> made;
 
     Analysis(Editor& e, const EsmifyContext& c, EsmifyAnalysis& o)
@@ -429,14 +433,22 @@ struct Analysis {
           self(doc.name()), selfLow(LowerOf(self)), headers(ByName(c.headers)) {}
 
     void Add(const std::string& rule, const char* action, const std::string& form, const std::string& type, const std::string& edid, const std::string& what,
-             const char* code = "") {
-        out.items.push_back({rule, action, code, form, type, edid, what});
+             const char* code = "", bool fromOthers = false) {
+        out.items.push_back({rule, action, code, form, type, edid, what, fromOthers});
     }
     std::string Key(uint32_t id) { return id ? ed.FormKeyOf(id) : std::string(); }
     static std::string Edid(const Node& n) { return Editor::EditorIdOfRecord(n); }
     static bool Temporary(const Spot& s) { return !(s.node->flags() & 0x400); }
     static bool Deleted(const Spot& s) { return (s.node->flags() & kFlagDeleted) != 0; }
-    void Want(uint32_t id, const char* rule, const std::string& text) { why.emplace(id, std::make_pair(std::string(rule), text)); }
+    // The first reason is the one told; one of the plugin's own (or its masters') counts over another plugin's.
+    void Want(uint32_t id, const char* rule, const std::string& text, bool fromOthers = false) {
+        const auto [it, fresh] = why.emplace(id, Reason{rule, text, fromOthers});
+        if (!fresh && it->second.fromOthers && !fromOthers) it->second = {rule, text, false};
+    }
+    bool MineOrMasters(const std::string& plugin) const {
+        const std::string low = LowerOf(plugin);
+        return low == selfLow || std::any_of(masters.begin(), masters.end(), [&](const std::string& m) { return LowerOf(m) == low; });
+    }
 
     void Masters() {
         if (ed.version() > 0 && ed.version() < 1.0f) Add("E-23", "refuse", "", "TES4", "", "the plugin is in the older (Legendary Edition) format: convert it first", "le_format");
@@ -461,10 +473,10 @@ struct Analysis {
                 if (!Document::PlainBody(*doc.At(p), &scratch, &body, &size)) Add("E-23", "refuse", Key(id), SigText(doc.At(p)->sig()), "", "does not read (damaged compressed data)", "damaged_record");
             }
             if (paths.size() > 1 && ++duplicates == 1) firstDuplicate = Key(id);
-            if (id >> 24 > own && ++badIndex == 1) firstBad = Hex6(id);
+            if (id >> 24 > own && ++badIndex == 1) firstBad = Hex6(id >> 24).substr(4) + Hex6(id);
         }
         if (duplicates) Add("E-23", "refuse", firstDuplicate, "", "", std::to_string(duplicates) + " record(s) are in the plugin twice", "duplicate_record");
-        if (badIndex) Add("E-23", "refuse", "", "", "", std::to_string(badIndex) + " record(s) name a master past the end of the master list (first " + firstBad + ")", "bad_master_index");
+        if (badIndex) Add("E-23", out.wasMaster ? "report" : "refuse", "", "", "", std::to_string(badIndex) + " record(s) name a master past the end of the master list (first " + firstBad + ")", "bad_master_index");
         for (const auto& [text, at] : w.refused) Add("E-22", "refuse", Key(at), "", "", text, "cell_group");
         for (const Spot& s : w.placed)
             if (s.place == CellPlace::None) Add("E-22", "refuse", Key(s.node->formId()), s.type, "", "is a placed reference outside any cell", "cell_group");
@@ -493,13 +505,32 @@ struct Analysis {
             // Another master's cell there: the game makes one cell for the grid and reads the children of the plugins that name that cell.
             const auto other = holders.grid.find(std::make_tuple(c.world, x, y));
             if (other == holders.grid.end()) continue;
-            for (const auto& [theirs, plugin] : other->second) {
-                if (theirs == id) continue;
-                const std::string text = "is at grid " + grid + ", where " + plugin + " has another cell" + (theirs == UINT32_MAX ? "" : " (" + Key(theirs) + ")") + ": of two masters' cells on one grid the game reads the references of one";
-                if (std::any_of(masters.begin(), masters.end(), [&](const std::string& m) { return LowerOf(m) == LowerOf(plugin); })) unreachable(text);
-                else Add("E-21", "report", Key(id), "CELL", Edid(*c.node), text);
-                break;
+            // An own cell where one of its masters has one: refused. Any other clash (with a plugin that is no master of it, or between two
+            // of its masters, which is there without it too): reported.
+            const std::pair<uint32_t, std::string>* clash = nullptr;
+            bool refused = false;
+            for (const auto& cell : other->second) {
+                if (cell.first == id) continue;
+                const bool refuse = id >> 24 >= own && MineOrMasters(cell.second);
+                if (!clash || (refuse && !refused)) clash = &cell;
+                refused = refused || refuse;
             }
+            if (!clash) continue;
+            const std::string text = "is at grid " + grid + ", where " + clash->second + " has another cell" + (clash->first == UINT32_MAX ? "" : " (" + Key(clash->first) + ")") +
+                                     ": of two masters' cells on one grid the game reads the references of one";
+            if (refused) unreachable(text);
+            else Add("E-21", "report", Key(id), "CELL", Edid(*c.node), text);
+        }
+        // An override that puts a master's cell on another grid.
+        std::unordered_map<uint32_t, std::tuple<uint32_t, int32_t, int32_t>> at;
+        for (const auto& [place, id] : first) at.emplace(id, place);
+        for (const auto& [place, list] : holders.grid)
+            for (const auto& [theirs, plugin] : list) {
+                const auto mine = at.find(theirs);
+                if (mine == at.end() || mine->second == place) continue;
+                Add("E-21", "report", Key(theirs), "CELL", "", "is at grid " + std::to_string(std::get<1>(mine->second)) + ", " + std::to_string(std::get<2>(mine->second)) + " here and at " +
+                                                                   std::to_string(std::get<1>(place)) + ", " + std::to_string(std::get<2>(place)) + " in " + plugin + ": in a master the game may use either place");
+                at.erase(mine);
         }
     }
 
@@ -546,12 +577,14 @@ struct Analysis {
                 for (const auto& l : links) Add("E-31", "report", Key(id), "CELL", Edid(*c->second), cellText + LinkText(l));
                 continue;
             }
-            Want(id, "E-01", LinkText(links.front()) + (links.size() > 1 ? " and " + std::to_string(links.size() - 1) + " more" : ""));
+            // A link of the plugin's own, or of a master's, is the one to name.
+            const auto inside = std::find_if(links.begin(), links.end(), [&](const PersistenceLink& l) { return l.referrer.empty() || MineOrMasters(l.referrerPlugin); });
+            Want(id, "E-01", LinkText(inside != links.end() ? *inside : links.front()) + (links.size() > 1 ? " and " + std::to_string(links.size() - 1) + " more" : ""), inside == links.end());
         }
         for (const auto& l : ctx.literals) {
             const uint32_t id = own << 24 | (l.objectId & 0xFFFFFF);
             const auto it = refs.find(id);
-            if (it != refs.end() && Temporary(*it->second) && !Deleted(*it->second)) Want(id, "E-02", l.where + " names it");
+            if (it != refs.end() && Temporary(*it->second) && !Deleted(*it->second)) Want(id, "E-02", l.where + " names it", true);
             if (cells.count(id)) Add("E-31", "report", Key(id), "CELL", "", cellText + l.where + " names it");
         }
         for (uint32_t id : ctx.persist) {
@@ -570,8 +603,8 @@ struct Analysis {
             if (h == holders.of.end()) continue;
             for (const Holder& x : h->second)
                 if (x.master && x.persistent) {
-                    Want(id, "E-03", "it is persistent in " + x.plugin + ", so a temporary change of it would be ignored");
-                    break;
+                    Want(id, "E-03", "it is persistent in " + x.plugin + ", so a temporary change of it would be ignored", !MineOrMasters(x.plugin));
+                    if (MineOrMasters(x.plugin)) break;
                 }
         }
     }
@@ -664,7 +697,7 @@ struct Analysis {
                 const auto it = why.find(id);
                 if (it == why.end()) continue;
                 out.persist.push_back(id);
-                Add(it->second.first, "fix", Key(id), s.type, Edid(*s.node), "made persistent: " + it->second.second);
+                Add(it->second.rule, "fix", Key(id), s.type, Edid(*s.node), "made persistent: " + it->second.text, "", it->second.fromOthers);
             } else if (!placed) {
                 out.place.push_back(id);
                 const bool grid = s.place == CellPlace::Grid;
@@ -1025,7 +1058,8 @@ bool ReadEsmifyOutside(const std::wstring& data, const std::wstring& overlay, co
     const MapDocument none;
     for (const auto& [low, f] : ConfigCandidates(files, formats)) {
         const ConfigFormat* fmt = FormatFor(formats, f.path);
-        if (!fmt) continue;
+        // Base Object Swapper compares the FormIDs of its files with each reference as it loads: none has to be there before.
+        if (!fmt || EndsWithText(LowerOf(f.path), "_swap.ini")) continue;
         std::vector<uint8_t> bytes;
         std::string why;
         DataSource source;
