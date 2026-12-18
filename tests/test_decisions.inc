@@ -511,7 +511,15 @@ void TestDecisionCli() {
         CHECK(said.find("scanned") == std::string::npos && !std::filesystem::exists(out / L"f.db") && !std::filesystem::exists(csv / L"class_by_type.csv"));
         CHECK(RunTool(base + L" --db " + Q(out / L"f.db") + L" --csv-dir " + Q(csv)) == 2 && !std::filesystem::exists(out / L"f.db"));
         // ... and a table of an older version (another header, the same columns) is replaced.
-        WriteText(csv / L"plugin_summary.csv", "plugin,slice,status,patch_like\n");
+        {
+            // the table of a version without its last column
+            std::ifstream h(out / L"csv" / L"plugin_summary.csv", std::ios::binary);
+            std::string head;
+            std::getline(h, head);
+            if (!head.empty() && head.back() == '\r') head.pop_back();
+            CHECK(head.size() > 7 && head.compare(head.size() - 7, 7, ",not_ok") == 0);
+            WriteText(csv / L"plugin_summary.csv", head.substr(0, head.size() - 7) + "\n");
+        }
         CHECK(RunSkqeedit(base + L" --db " + Q(out / L"f.db") + L" --csv-dir " + Q(csv) + L" --slice cli --threads 1").find("1 plugin(s) scanned") != std::string::npos);
         std::ifstream g(csv / L"plugin_summary.csv", std::ios::binary);
         std::string first;
