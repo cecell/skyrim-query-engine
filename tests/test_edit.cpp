@@ -7332,6 +7332,15 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
         CHECK(skippedOf(said) > 0 && said.find("build failed: 0") != std::string::npos && folderText(out1) == first);
         said = RunSkqeedit(L"rebuild" + common + quoted(out1) + L" --overwrite");
         CHECK(skippedOf(said) == 0 && folderText(out1) == first);
+        // Without --keep-all an output that matched its original is removed (on Linux too, where the path is joined with
+        // a backslash); the next plain run then finds nothing in the way, and skips only what stayed.
+        const std::wstring plain = L" --db \"" + synced.wstring() + L"\" --patterns \"" + fx.patterns + L"\" --out-dir ";
+        const auto out2 = fx.dir / "rebuilt_plain";
+        said = RunSkqeedit(L"rebuild" + plain + quoted(out2));
+        const size_t stayed = folderText(out2).size();
+        CHECK(skippedOf(said) == 0 && stayed < first.size());
+        said = RunSkqeedit(L"rebuild" + plain + quoted(out2));
+        CHECK(skippedOf(said) == static_cast<int>(stayed) && folderText(out2).size() == stayed);
     });
     g_passed += synctest::passed;
     g_failed += synctest::failed;

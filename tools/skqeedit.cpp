@@ -3100,7 +3100,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
             }
         }
         if (step != -2) ++counts[step + 1];
-        if (!keepAll && step == 3) fs::remove(target, ec);
+        if (!keepAll && step == 3) fs::remove(skqe::platform::FsPath(target), ec);
         if (csv) {
             fprintf(csv, "%s,%lld,%lld,%s,%s,%s\n", CsvField(p.name).c_str(), static_cast<long long>(p.size),
                     static_cast<long long>(rebuiltSize), step == -2 ? "skipped" : step < 0 ? "build_failed" : kSteps[step], CsvField(cause).c_str(),

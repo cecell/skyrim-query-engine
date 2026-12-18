@@ -182,6 +182,9 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
 
 // Writes class_by_type.csv, field_rules.csv, rules_by_class.csv and plugin_summary.csv from a finished database into `dir` (created).
 bool WriteSummaries(const std::wstring& db, const std::wstring& dir, std::string* error);
+// Whether the four summary tables can be written into `dir`: false with *error, nothing touched, when one is a file that is not
+// such a table. patch-decisions asks before it scans.
+bool CanWriteSummaries(const std::wstring& dir, std::string* error);
 
 // The schema, for the code that reads a database back (a text of CREATE statements).
 const char* SchemaSql();

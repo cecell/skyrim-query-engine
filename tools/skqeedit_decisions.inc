@@ -72,6 +72,14 @@ int CmdPatchDecisions(const std::vector<std::wstring>& args) {
         return 2;
     }
     if (!GuardedOutput("patch-decisions --db", dbPath) || !GuardedOutputFolder("patch-decisions --csv-dir", csvDir)) return 2;
+    // The summary tables are checked now, before the scan and the database are written.
+    if (!csvDir.empty()) {
+        std::string refused;
+        if (!skqe::decisions::CanWriteSummaries(csvDir, &refused)) {
+            fprintf(stderr, "patch-decisions --csv-dir: refused: %s; nothing was written\n", refused.c_str());
+            return 2;
+        }
+    }
     skqe::PatternCatalog cat;
     if (!LoadCatalogOnly(&cat)) return 2;
     std::vector<std::wstring> mine;

@@ -502,6 +502,22 @@ void TestDecisionCli() {
     CHECK(RunSkqeedit(base + L" --db " + Q(out / L"c.db")).find("scanned") == std::string::npos);
     CHECK(RunSkqeedit(base + L" --db " + Q(out / L"d.db") + L" --bogus").empty() && !std::filesystem::exists(out / L"d.db"));
     CHECK(RunSkqeedit(base + L" --db " + Q(out / L"e.db") + L" --shard 3/2").empty() && !std::filesystem::exists(out / L"e.db"));
+    // A --csv-dir that holds a file that is not one of the summary tables is refused before the scan: no database either.
+    {
+        const auto csv = out / L"csv_foreign";
+        std::filesystem::create_directories(csv);
+        WriteText(csv / L"plugin_summary.csv", "my own notes\n");
+        const std::string said = RunSkqeedit(base + L" --db " + Q(out / L"f.db") + L" --csv-dir " + Q(csv));
+        CHECK(said.find("scanned") == std::string::npos && !std::filesystem::exists(out / L"f.db") && !std::filesystem::exists(csv / L"class_by_type.csv"));
+        CHECK(RunTool(base + L" --db " + Q(out / L"f.db") + L" --csv-dir " + Q(csv)) == 2 && !std::filesystem::exists(out / L"f.db"));
+        // ... and a table of an older version (another header, the same columns) is replaced.
+        WriteText(csv / L"plugin_summary.csv", "plugin,slice,status,patch_like\n");
+        CHECK(RunSkqeedit(base + L" --db " + Q(out / L"f.db") + L" --csv-dir " + Q(csv) + L" --slice cli --threads 1").find("1 plugin(s) scanned") != std::string::npos);
+        std::ifstream g(csv / L"plugin_summary.csv", std::ios::binary);
+        std::string first;
+        std::getline(g, first);
+        CHECK(first.find("scanned_records") != std::string::npos);
+    }
     // A shard that holds none of the plugins; --append adds.
     CHECK(RunSkqeedit(base + L" --db " + Q(out / L"c.db") + L" --append --shard 0/1").find("scanned") != std::string::npos);
     // --list.

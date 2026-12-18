@@ -1681,6 +1681,41 @@ void RuleColumns(const Row& r, size_t at, double n, Row* o) {
 
 }  // namespace
 
+namespace {
+
+struct SummaryHeads {
+    Row classes, rules, byClass, plugins;
+};
+
+SummaryHeads MakeSummaryHeads() {
+    SummaryHeads h;
+    h.classes = {"kind", "type", "class", "count", "contested"};
+    h.rules = {"type", "field", "rows", "conflict_rows", "contested_rows"};
+    for (const char* c : kFieldClasses) h.rules.push_back(c);
+    for (const char* r : {"share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"}) h.rules.push_back(r);
+    h.byClass = {"type", "class", "rows", "share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"};
+    h.plugins = {"plugin", "slice", "status", "patch_like", "desc_tags", "records", "overrides", "scanned_records"};
+    for (const char* c : kRecordClasses) h.plugins.push_back(c);
+    h.plugins.push_back("not_ok");
+    return h;
+}
+
+}  // namespace
+
+bool CanWriteSummaries(const std::wstring& dir, std::string* error) {
+    const SummaryHeads h = MakeSummaryHeads();
+    auto line = [](const Row& head) {
+        std::string l;
+        for (size_t i = 0; i < head.size(); ++i) l += (i ? "," : "") + CsvCell(head[i]);
+        return l;
+    };
+    return MayWriteTables({{(fs::path(dir) / L"class_by_type.csv").wstring(), line(h.classes)},
+                           {(fs::path(dir) / L"field_rules.csv").wstring(), line(h.rules)},
+                           {(fs::path(dir) / L"rules_by_class.csv").wstring(), line(h.byClass)},
+                           {(fs::path(dir) / L"plugin_summary.csv").wstring(), line(h.plugins)}},
+                          error);
+}
+
 bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::string* error) {
     std::error_code ec;
     skqe::pfs::create_directories(dir, ec);
@@ -1694,31 +1729,10 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         sqlite3* d;
         ~Closer() { sqlite3_close(d); }
     } closer{db};
-    // The headers first, so that every table is checked before any is opened (a refusal leaves the folder as it was).
-    const Row classHead = {"kind", "type", "class", "count", "contested"};
-    Row ruleHead = {"type", "field", "rows", "conflict_rows", "contested_rows"};
-    for (const char* c : kFieldClasses) ruleHead.push_back(c);
-    for (const char* r : {"share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"}) ruleHead.push_back(r);
-    const Row byClassHead = {"type", "class", "rows", "share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"};
-    Row summaryHead = {"plugin", "slice", "status", "patch_like", "desc_tags", "records", "overrides", "scanned_records"};
-    for (const char* c : kRecordClasses) summaryHead.push_back(c);
-    summaryHead.push_back("not_ok");
-    auto line = [](const Row& head) {
-        std::string l;
-        for (size_t i = 0; i < head.size(); ++i) l += (i ? "," : "") + CsvCell(head[i]);
-        return l;
-    };
-    {
-        std::string why;
-        if (!MayWriteTables({{(fs::path(dir) / L"class_by_type.csv").wstring(), line(classHead)},
-                             {(fs::path(dir) / L"field_rules.csv").wstring(), line(ruleHead)},
-                             {(fs::path(dir) / L"rules_by_class.csv").wstring(), line(byClassHead)},
-                             {(fs::path(dir) / L"plugin_summary.csv").wstring(), line(summaryHead)}},
-                            &why)) {
-            *error = why;
-            return false;
-        }
-    }
+    // Every table is checked before any is opened (a refusal leaves the folder as it was); the run checked it up front, too.
+    if (!CanWriteSummaries(dir, error)) return false;
+    const SummaryHeads heads = MakeSummaryHeads();
+    const Row &classHead = heads.classes, &ruleHead = heads.rules, &byClassHead = heads.byClass, &summaryHead = heads.plugins;
     std::string refused;
     auto out = [&](const wchar_t* name, const Row& head) {
         std::ofstream f(fs::path(dir) / name, std::ios::binary);
