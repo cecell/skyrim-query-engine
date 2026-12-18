@@ -7295,6 +7295,42 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
         std::string err2;
         CHECK(!rb2.Open(noIdx.wstring(), fx.patterns, &err2));
         CHECK(err2.find("no index forms_key") != std::string::npos && err2.find("skqe db add idx_forms_key") != std::string::npos);
+
+        // The command line: never over the plugin it rebuilds, and another existing file only with --overwrite.
+        auto folderText = [](const std::filesystem::path& dir) {
+            std::map<std::string, std::string> files;
+            for (const auto& e : std::filesystem::directory_iterator(dir)) {
+                const Bytes b = ReadBytes(e.path().wstring());
+                files[e.path().filename().string()] = std::string(b.begin(), b.end());
+            }
+            return files;
+        };
+        const std::wstring common = L" --db \"" + synced.wstring() + L"\" --patterns \"" + fx.patterns + L"\" --keep-all --out-dir ";
+        auto quoted = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+        const auto original = folderText(fx.data);
+        auto skippedOf = [](const std::string& out) {
+            const size_t at = out.find("skipped (output exists): ");
+            return at == std::string::npos ? -1 : atoi(out.c_str() + at + 25);
+        };
+        std::string said = RunSkqeedit(L"rebuild" + common + quoted(fx.data));
+        CHECK(skippedOf(said) > 0 && said.find("build failed: 0") != std::string::npos);
+        CHECK(folderText(fx.data) == original);
+        const auto linked = fx.dir / "data_link";
+        if (MakeDirLink(linked, fx.data)) {
+            said = RunSkqeedit(L"rebuild" + common + quoted(linked));
+            CHECK(skippedOf(said) > 0);
+            CHECK(folderText(fx.data) == original);
+        } else {
+            SKIP_TEST("no folder link could be made: the rebuild junction case is not run");
+        }
+        const auto out1 = fx.dir / "rebuilt";
+        said = RunSkqeedit(L"rebuild" + common + quoted(out1));
+        CHECK(skippedOf(said) == 0 && std::filesystem::exists(out1 / "C.esp"));
+        const auto first = folderText(out1);
+        said = RunSkqeedit(L"rebuild" + common + quoted(out1));  // again: kept, said, not "build failed"
+        CHECK(skippedOf(said) > 0 && said.find("build failed: 0") != std::string::npos && folderText(out1) == first);
+        said = RunSkqeedit(L"rebuild" + common + quoted(out1) + L" --overwrite");
+        CHECK(skippedOf(said) == 0 && folderText(out1) == first);
     });
     g_passed += synctest::passed;
     g_failed += synctest::failed;

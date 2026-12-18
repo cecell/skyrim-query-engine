@@ -654,6 +654,30 @@ void TestProfileCli() {
     WriteText(TestTemp() / L"profile_plugins.txt", "*M1.esm\n*M2.esm\n*P.esp\n");
     std::string lo = RunSkqeedit(L"profile --load-order " + Q(TestTemp() / L"profile_plugins.txt") + L" --data " + Q(data) + L" --csv --no-itm");
     CHECK(std::count(lo.begin(), lo.end(), '\n') >= 4);
+
+    // Tables of an older version (another header) are replaced; a file that is not a table stops the run before any
+    // table is cut, so the folder is never half new, half old.
+    {
+        auto out3 = TestTemp() / L"profile_out_old";
+        std::filesystem::remove_all(out3, ec);
+        const std::wstring cmd = L"profile " + Q(data / L"P.esp") + L" " + Q(data / L"M2.esm") + L" --data " + Q(data) + L" --out " + Q(out3);
+        CHECK(RunTool(cmd) == 0);
+        auto text3 = [&](const wchar_t* f) {
+            Bytes b = ReadBytes(out3 / f);
+            return std::string(b.begin(), b.end());
+        };
+        std::string masters = text3(L"masters.csv");
+        const std::string header = masters.substr(0, masters.find('\n'));
+        CHECK(header.size() > 5 && header.compare(header.size() - 5, 5, ",note") == 0);
+        WriteText(out3 / L"masters.csv", header.substr(0, header.size() - 5) + "\n" + masters.substr(masters.find('\n') + 1));
+        CHECK(RunTool(cmd) == 0);
+        CHECK(text3(L"masters.csv").substr(0, header.size() + 1) == header + "\n");
+        // Not a table: refused before any table is opened.
+        WriteText(out3 / L"types.csv", "my own notes\n");
+        const std::string pluginsBefore = text3(L"plugins.csv"), mastersBefore = text3(L"masters.csv");
+        CHECK(RunTool(cmd) == 2);
+        CHECK(text3(L"types.csv") == "my own notes\n" && text3(L"plugins.csv") == pluginsBefore && text3(L"masters.csv") == mastersBefore);
+    }
 }
 
 

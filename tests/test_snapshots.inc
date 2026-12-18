@@ -810,7 +810,8 @@ void TestSideFileRules(const fs::path& tmp) {
     PutFile(d / "empty.db", "");
     PutFile(d / "zeros.db", std::string(4096, '\0'));
     PutFile(d / "sql.db", std::string("SQLite format 3\0", 16) + "rest");
-    for (const char* ok : {"empty.db", "zeros.db", "sql.db"}) CHECK(skqe::MayWriteDatabase((d / ok).wstring(), {}, &why));
+    for (const char* ok : {"empty.db", "sql.db"}) CHECK(skqe::MayWriteDatabase((d / ok).wstring(), {}, &why));
+    CHECK(!skqe::MayWriteDatabase((d / "zeros.db").wstring(), {}, &why) && skqe::MayWriteDatabase((d / "zeros.db").wstring(), {}, &why, true));
 
     // Reports named on the command line: any other file is replaced, as asked.
     PutFile(d / "old.csv", "a,b\n");
@@ -825,7 +826,22 @@ void TestSideFileRules(const fs::path& tmp) {
 
     // Tables in an output folder: the header says whose it is.
     CHECK(skqe::MayWriteTable((d / "none.csv").wstring(), "a,b", &why) && skqe::MayWriteTable((d / "old.csv").wstring(), "a,b", &why));
-    CHECK(!skqe::MayWriteTable((d / "old.csv").wstring(), "a,b,c", &why) && Has(why, "was not written by this command"));
+    // ... or the header of another version of it: the same first column, names of the same kind, half of the columns
+    CHECK(skqe::MayWriteTable((d / "old.csv").wstring(), "a,b,c", &why));
+    CHECK(!skqe::MayWriteTable((d / "old.csv").wstring(), "x,y,z", &why) && Has(why, "was not written by this command") && Has(why, "give another output folder"));
+    PutFile(d / "notes.csv", "a,my notes here\n1,2\n");
+    CHECK(!skqe::MayWriteTable((d / "notes.csv").wstring(), "a,b,c,d", &why));
+    // Every table is checked before any is opened.
+    CHECK(!skqe::MayWriteTables({{(d / "old.csv").wstring(), "a,b"}, {(d / "notes.csv").wstring(), "a,b,c,d"}}, &why) && Has(why, "notes.csv"));
+    PutFile(d / "disk.img", std::string(4096, '\0'));
+    CHECK(!skqe::MayWriteDatabase((d / "disk.img").wstring(), {}, &why) && Has(why, "give another --out"));
+
+    PutFile(d / "x.db.building", std::string(4096, '\0'));  // an unfinished build's own temp file
+    CHECK(skqe::MayBuildDatabase((d / "x.db").wstring(), {L".building"}, {}, &why));
+    for (const char* name : {"a.strings", "a.ILSTRINGS", "a.dlstrings", "Skyrim.ini", "a.pex"}) {
+        PutFile(d / name, "x");
+        CHECK(!skqe::MayWriteReport((d / name).wstring(), {}, &why) && Has(why, "game or mod file"));
+    }
 }
 
 // The command line: `build-db --out plugins.db --load-order plugins.txt` beside the load order, and the like.

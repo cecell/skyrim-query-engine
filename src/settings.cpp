@@ -78,7 +78,12 @@ bool Update(const std::wstring& path, const std::vector<std::pair<std::string, s
         const size_t at = head.find_first_not_of(" \t\r\n\xEF\xBB\xBF");
         return at == std::string::npos || head[at] == '{';
     };
-    if (!MayWriteSideFile(path, {}, isSettings, &why) || !MayWriteSideFile(path + L".tmp", {}, isSettings, &why)) {
+    if (IsLoadOrderFileName(path)) {
+        *error = Utf8(path) + " is a load order file, not a settings file: it is left as it is; give another --settings file";
+        return false;
+    }
+    if (!MayWriteSideFile(path, {}, isSettings, &why, "give another --settings file, or move it away") ||
+        !MayWriteSideFile(path + L".tmp", {}, isSettings, &why, "give another --settings file, or move it away")) {
         *error = why;
         return false;
     }

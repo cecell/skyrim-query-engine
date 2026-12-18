@@ -1020,8 +1020,7 @@ std::string Num(double d) {
 
 struct Table {
     FILE* f = nullptr;
-    bool Open(const fs::path& p, const char* header, std::string* why) {
-        if (!MayWriteTable(p.wstring(), header, why)) return false;
+    bool Open(const fs::path& p, const char* header) {
         f = platform::OpenFile(p, "wb");
         if (!f) return false;
         fputs(header, f);
@@ -1053,11 +1052,14 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
     std::error_code ec;
     skqe::pfs::create_directories(dir, ec);
     const std::wstring sfx = suffix.empty() ? L"" : L"." + std::wstring(suffix.begin(), suffix.end());
-    auto open = [&](Table& t, const wchar_t* name, const char* header) {
-        std::string why;
-        if (impl_->error.empty() && !t.Open(fs::path(dir) / (std::wstring(name) + sfx + L".csv"), header, &why))
-            impl_->error = why.empty() ? "cannot write " + Narrow(name) + ".csv in " + Narrow(dir) : why;
+    // Every table is checked before any is opened: a refusal leaves the folder as it was.
+    struct Pending {
+        Table* t;
+        const wchar_t* name;
+        const char* header;
     };
+    std::vector<Pending> pending;
+    auto open = [&](Table& t, const wchar_t* name, const char* header) { pending.push_back({&t, name, header}); };
     open(impl_->plugins, L"plugins",
          "plugin,path,size,esm,esl,localized,error,masters,masters_bethesda,masters_cc,masters_mod,masters_missing,masters_ambiguous,"
          "records,new_records,override_records,new_pct,override_pct,only_overrides,injected,deleted,identical_by_diff,itm,itm_known,unresolved,base_unknown,"
@@ -1073,6 +1075,18 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
     open(impl_->uncovered, L"uncovered", "plugin,path,type,field,records,example_record,example_old,example_new");
     open(impl_->evidence, L"evidence", "plugin,path,tag,record,field,what,old,new,possible");
     open(impl_->cells, L"cells", "plugin,path,cell,edid,world,new_cell,refs,refs_by_type");
+    std::vector<std::pair<std::wstring, std::string>> files;
+    for (const auto& p : pending) files.emplace_back((fs::path(dir) / (std::wstring(p.name) + sfx + L".csv")).wstring(), p.header);
+    std::string why;
+    if (!MayWriteTables(files, &why)) {
+        impl_->error = why;
+        return;
+    }
+    for (const auto& p : pending)
+        if (!p.t->Open(fs::path(dir) / (std::wstring(p.name) + sfx + L".csv"), p.header)) {
+            impl_->error = "cannot write " + Narrow(p.name) + ".csv in " + Narrow(dir);
+            return;
+        }
 }
 
 TableWriter::~TableWriter() = default;

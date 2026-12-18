@@ -406,7 +406,7 @@ bool MayWriteMapFile(const std::wstring& path, std::string* why) {
     return MayWriteSideFile(path, {}, [&](const std::string& head) {
         return head.empty() || (json ? head[0] == '{' && head.find("\"map_source\"") != std::string::npos
                                      : head.compare(0, 10, "# plugin: ") == 0);
-    }, why);
+    }, why, "move it away, or give another place for the map document (--map-doc, --out-plan)");
 }
 
 bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::string* error) {
@@ -424,7 +424,7 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
     for (const auto& p : {jsonPath, csvPath}) {
         std::string why;
         if (!MayWriteMapFile(p.wstring(), &why)) {
-            *error = "refused: " + why + "; give --map-doc <file>";
+            *error = "refused: " + why;
             return false;
         }
     }

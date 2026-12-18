@@ -1694,22 +1694,40 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         sqlite3* d;
         ~Closer() { sqlite3_close(d); }
     } closer{db};
-    // A table replaces an existing file only when its first line is that table's header; a refused one stays shut and
-    // says why in *error.
+    // The headers first, so that every table is checked before any is opened (a refusal leaves the folder as it was).
+    const Row classHead = {"kind", "type", "class", "count", "contested"};
+    Row ruleHead = {"type", "field", "rows", "conflict_rows", "contested_rows"};
+    for (const char* c : kFieldClasses) ruleHead.push_back(c);
+    for (const char* r : {"share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"}) ruleHead.push_back(r);
+    const Row byClassHead = {"type", "class", "rows", "share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"};
+    Row summaryHead = {"plugin", "slice", "status", "patch_like", "desc_tags", "records", "overrides", "scanned_records"};
+    for (const char* c : kRecordClasses) summaryHead.push_back(c);
+    summaryHead.push_back("not_ok");
+    auto line = [](const Row& head) {
+        std::string l;
+        for (size_t i = 0; i < head.size(); ++i) l += (i ? "," : "") + CsvCell(head[i]);
+        return l;
+    };
+    {
+        std::string why;
+        if (!MayWriteTables({{(fs::path(dir) / L"class_by_type.csv").wstring(), line(classHead)},
+                             {(fs::path(dir) / L"field_rules.csv").wstring(), line(ruleHead)},
+                             {(fs::path(dir) / L"rules_by_class.csv").wstring(), line(byClassHead)},
+                             {(fs::path(dir) / L"plugin_summary.csv").wstring(), line(summaryHead)}},
+                            &why)) {
+            *error = why;
+            return false;
+        }
+    }
     std::string refused;
     auto out = [&](const wchar_t* name, const Row& head) {
-        std::string line;
-        for (size_t i = 0; i < head.size(); ++i) line += (i ? "," : "") + CsvCell(head[i]);
-        std::ofstream f;
-        if (MayWriteTable((fs::path(dir) / name).wstring(), line, &refused)) {
-            f.open(fs::path(dir) / name, std::ios::binary);
-            if (f) WriteRow(f, head);
-        }
+        std::ofstream f(fs::path(dir) / name, std::ios::binary);
+        if (f) WriteRow(f, head);
         return f;
     };
     std::vector<Row> rows;
     {
-        auto f = out(L"class_by_type.csv", {"kind", "type", "class", "count", "contested"});
+        auto f = out(L"class_by_type.csv", classHead);
         if (!f) {
             *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
             return false;
@@ -1719,10 +1737,7 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         for (const auto& r : rows) WriteRow(f, r);
     }
     {
-        Row head = {"type", "field", "rows", "conflict_rows", "contested_rows"};
-        for (const char* c : kFieldClasses) head.push_back(c);
-        for (const char* r : {"share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"}) head.push_back(r);
-        auto f = out(L"field_rules.csv", head);
+        auto f = out(L"field_rules.csv", ruleHead);
         if (!f) {
             *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
             return false;
@@ -1740,7 +1755,7 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         }
     }
     {
-        auto f = out(L"rules_by_class.csv", {"type", "class", "rows", "share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"});
+        auto f = out(L"rules_by_class.csv", byClassHead);
         if (!f) {
             *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
             return false;
@@ -1755,10 +1770,7 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         }
     }
     {
-        Row head = {"plugin", "slice", "status", "patch_like", "desc_tags", "records", "overrides", "scanned_records"};
-        for (const char* c : kRecordClasses) head.push_back(c);
-        head.push_back("not_ok");
-        auto f = out(L"plugin_summary.csv", head);
+        auto f = out(L"plugin_summary.csv", summaryHead);
         if (!f) {
             *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
             return false;

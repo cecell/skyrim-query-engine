@@ -424,15 +424,15 @@ DumpStringsResult DumpStrings(const DumpStringsOptions& opt, const PatternCatalo
         if (opt.byForm && !MayWriteSideFile((dir / (wbase + L".strings_by_form.json")).wstring(), inputs, [&](const std::string& head) {
                 const std::string l = second(head);
                 return none(head) || (l.compare(0, 1, "\"") == 0 && l.find(":{\"type\":") != std::string::npos);
-            }, &why)) {
-            res.error = why + "; nothing was written";
+            }, &why, "give another --name or --out-dir, or move it away")) {
+            res.error = why + ". Nothing was written";
             return res;
         }
         if (opt.byString && !MayWriteSideFile((dir / (wbase + L".strings.json")).wstring(), inputs, [&](const std::string& head) {
                 const std::string l = second(head);
                 return none(head) || l.compare(0, 12, "\"1\":{\"text\":") == 0;
-            }, &why)) {
-            res.error = why + "; nothing was written";
+            }, &why, "give another --name or --out-dir, or move it away")) {
+            res.error = why + ". Nothing was written";
             return res;
         }
     }

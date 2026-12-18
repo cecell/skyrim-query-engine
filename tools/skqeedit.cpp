@@ -552,7 +552,7 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
         for (const auto& file : {existing, table}) {
             std::string cannot;
             if (!skqe::edit::MayWriteMapFile(file.wstring(), &cannot)) {
-                *why = "refused: " + cannot + ": move it away or give --map-doc <file>. Nothing was written.";
+                *why = "refused: " + cannot + ". Nothing was written.";
                 return true;
             }
         }
@@ -3061,7 +3061,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
     }
     const char* kSteps[] = {"none", "a_decoded", "b_field_order", "c_bytes"};
     int counts[5] = {0};
-    size_t total = 0;
+    size_t total = 0, skipped = 0;
     for (const auto& p : list) {
         ++total;
         Bytes out;
@@ -3076,6 +3076,10 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         if (isSource || (!overwrite && fs::exists(target, ec))) {
             cause = isSource ? "output_is_source" : "output_exists";
             detail = isSource ? "the output is the plugin it is rebuilt from: left as it is" : "exists: left as it is (--overwrite replaces it)";
+            fprintf(stderr, "rebuild: %s: not written: %s %s%s\n", p.name.c_str(), Narrow(target).c_str(), isSource ? "is the plugin it is rebuilt from, which is never replaced" : "exists",
+                    isSource ? "; give another --out-dir" : "; --overwrite replaces it");
+            ++skipped;
+            step = -2;
         } else if (!built) {
             cause = "rebuild_failed";
             detail = why;
@@ -3095,18 +3099,18 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
                 detail = r.detail;
             }
         }
-        ++counts[step + 1];
+        if (step != -2) ++counts[step + 1];
         if (!keepAll && step == 3) fs::remove(target, ec);
         if (csv) {
             fprintf(csv, "%s,%lld,%lld,%s,%s,%s\n", CsvField(p.name).c_str(), static_cast<long long>(p.size),
-                    static_cast<long long>(rebuiltSize), step < 0 ? "build_failed" : kSteps[step], CsvField(cause).c_str(),
+                    static_cast<long long>(rebuiltSize), step == -2 ? "skipped" : step < 0 ? "build_failed" : kSteps[step], CsvField(cause).c_str(),
                     CsvField(detail).c_str());
             fflush(csv);
         }
     }
     if (csv) fclose(csv);
-    printf("plugins: %zu   bytes: %d   field order: %d   decoded: %d   neither: %d   build failed: %d\n", total, counts[4],
-           counts[3], counts[2], counts[1], counts[0]);
+    printf("plugins: %zu   bytes: %d   field order: %d   decoded: %d   neither: %d   build failed: %d   skipped (output exists): %zu\n", total, counts[4],
+           counts[3], counts[2], counts[1], counts[0], skipped);
     return 0;
 }
 

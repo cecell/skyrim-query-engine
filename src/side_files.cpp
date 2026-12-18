@@ -1,6 +1,9 @@
 #include "side_files.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cwctype>
 #include <filesystem>
 
 #include "platform/platform.h"
@@ -43,9 +46,34 @@ std::string FirstLine(const std::string& head) {
     return line;
 }
 
-bool Refuse(std::string* why, const std::string& text) {
-    if (why) *why = text;
+bool Refuse(std::string* why, const std::string& text, const char* fix = nullptr) {
+    if (why) *why = text + (fix && *fix ? std::string("; ") + fix : std::string());
     return false;
+}
+
+std::vector<std::string> Cells(const std::string& line) {
+    std::vector<std::string> out;
+    size_t at = 0;
+    for (;;) {
+        const size_t k = line.find(',', at);
+        out.push_back(line.substr(at, k == std::string::npos ? k : k - at));
+        if (k == std::string::npos) return out;
+        at = k + 1;
+    }
+}
+
+// A header line of the expected table's columns, possibly of another version of it.
+bool CompatibleHeader(const std::string& line, const std::string& expected) {
+    const std::vector<std::string> theirs = Cells(line), mine = Cells(expected);
+    if (theirs.size() < 2 || theirs[0] != mine[0]) return false;
+    size_t common = 0;
+    for (const auto& c : theirs) {
+        if (c.empty() || !std::isalpha(static_cast<unsigned char>(c[0]))) return false;
+        for (char ch : c)
+            if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_') return false;
+        if (std::find(mine.begin(), mine.end(), c) != mine.end()) ++common;
+    }
+    return common * 2 >= mine.size();
 }
 
 }  // namespace
@@ -81,41 +109,50 @@ bool IsLoadOrderFileName(const std::wstring& path) {
 }
 
 bool MayWriteSideFile(const std::wstring& path, const std::vector<std::wstring>& inputs,
-                      const std::function<bool(const std::string& head)>& isOwn, std::string* why) {
+                      const std::function<bool(const std::string& head)>& isOwn, std::string* why, const char* fix) {
     // An input that does not exist yet (a --settings file) is not to be made by a side file either.
-    if (SameAsAny(path, inputs)) return Refuse(why, Shown(path) + " is an input of this run: it is left as it is");
+    if (SameAsAny(path, inputs)) return Refuse(why, Shown(path) + " is an input of this run: it is left as it is", fix);
     platform::FileInfo info;
     if (!platform::Stat(platform::LongFsPath(fs::path(path)), &info)) return true;
-    if (info.isDir) return Refuse(why, Shown(path) + " is a folder");
+    if (info.isDir) return Refuse(why, Shown(path) + " is a folder", fix);
     std::string head;
-    if (!Head(path, 65536, &head)) return Refuse(why, Shown(path) + " exists and cannot be read: it is left as it is");
-    if (!isOwn(head)) return Refuse(why, Shown(path) + " exists and was not written by this command: it is left as it is");
+    if (!Head(path, 65536, &head)) return Refuse(why, Shown(path) + " exists and cannot be read: it is left as it is", fix);
+    if (!isOwn(head)) return Refuse(why, Shown(path) + " exists and was not written by this command: it is left as it is", fix);
     return true;
 }
 
 bool MayWriteTable(const std::wstring& path, const std::string& header, std::string* why) {
-    return MayWriteSideFile(path, {}, [&](const std::string& head) { return head.empty() || FirstLine(head) == header; }, why);
+    return MayWriteSideFile(path, {}, [&](const std::string& head) {
+        return head.empty() || FirstLine(head) == header || CompatibleHeader(FirstLine(head), header);
+    }, why, "move it away, or give another output folder");
 }
 
-bool MayWriteDatabase(const std::wstring& path, const std::vector<std::wstring>& inputs, std::string* why) {
-    if (SameAsAny(path, inputs)) return Refuse(why, Shown(path) + " is an input of this run: it is left as it is");
+bool MayWriteTables(const std::vector<std::pair<std::wstring, std::string>>& tables, std::string* why) {
+    for (const auto& t : tables)
+        if (!MayWriteTable(t.first, t.second, why)) return false;
+    return true;
+}
+
+bool MayWriteDatabase(const std::wstring& path, const std::vector<std::wstring>& inputs, std::string* why, bool unfinished) {
+    const char* fix = "give another --out, or move the file away";
+    if (SameAsAny(path, inputs)) return Refuse(why, Shown(path) + " is an input of this run: it is left as it is", fix);
     platform::FileInfo info;
     if (!platform::Stat(platform::LongFsPath(fs::path(path)), &info) || info.isDir) return true;
     std::string head;
     if (!Head(path, 16, &head)) {
         if (!platform::NotInUse(platform::LongFsPath(fs::path(path)))) return true;  // the writer says it is in use
-        return Refuse(why, Shown(path) + " exists and cannot be read: it is left as it is");
+        return Refuse(why, Shown(path) + " exists and cannot be read: it is left as it is", fix);
     }
-    // An interrupted build (journal_mode=OFF) can leave the first page still unwritten: zeros.
-    if (head.empty() || head == std::string("SQLite format 3\0", 16) || head == std::string(head.size(), '\0')) return true;
-    return Refuse(why, Shown(path) + " exists and is not a database: it is left as it is");
+    // An interrupted build (journal_mode=OFF) can leave the first page still unwritten: zeros (its temp files only).
+    if (head.empty() || head == std::string("SQLite format 3\0", 16) || (unfinished && head == std::string(head.size(), '\0'))) return true;
+    return Refuse(why, Shown(path) + " exists and is not a database: it is left as it is", fix);
 }
 
 bool MayBuildDatabase(const std::wstring& out, const std::vector<std::wstring>& temps, const std::vector<std::wstring>& inputs,
                       std::string* why) {
     if (!MayWriteDatabase(out, inputs, why)) return false;
     for (const auto& suffix : temps)
-        if (!MayWriteDatabase(out + suffix, inputs, why)) return false;
+        if (!MayWriteDatabase(out + suffix, inputs, why, true)) return false;
     return true;
 }
 
@@ -123,11 +160,16 @@ bool MayWriteReport(const std::wstring& path, const std::vector<std::wstring>& i
     if (path.empty()) return true;
     platform::FileInfo info;
     if (!platform::Stat(platform::LongFsPath(fs::path(path)), &info) || info.isDir) return true;
-    if (SameAsAny(path, inputs)) return Refuse(why, Shown(path) + " is an input of this run: it is left as it is");
-    if (IsLoadOrderFileName(path)) return Refuse(why, Shown(path) + " is a load order file: it is left as it is");
+    const char* fix = "give another file name";
+    if (SameAsAny(path, inputs)) return Refuse(why, Shown(path) + " is an input of this run: it is left as it is", fix);
+    if (IsLoadOrderFileName(path)) return Refuse(why, Shown(path) + " is a load order file: it is left as it is", fix);
+    std::wstring ext = fs::path(path).extension().wstring();
+    for (auto& ch : ext) ch = static_cast<wchar_t>(std::towlower(ch));
+    for (const wchar_t* game : {L".strings", L".ilstrings", L".dlstrings", L".ini", L".pex"})
+        if (ext == game) return Refuse(why, Shown(path) + " is a game or mod file (" + platform::ToUtf8(ext) + "): it is left as it is", fix);
     std::string head;
     if (Head(path, 4, &head) && (head == "TES4" || head == std::string("BSA\0", 4)))
-        return Refuse(why, Shown(path) + " is a plugin or an archive: it is left as it is");
+        return Refuse(why, Shown(path) + " is a plugin or an archive: it is left as it is", fix);
     return true;
 }
 

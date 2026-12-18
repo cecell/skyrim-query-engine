@@ -330,6 +330,33 @@ void TestEslifyPlanAndVerify() {
         CHECK(rc == 2 && out.find("changed since the plan was made") != std::string::npos);
         WriteBytes(data / L"Act.esp", keep);
     }
+    // Files of the plan folder that are not the plan's own are never replaced; its own are.
+    {
+        auto TextOf = [](const std::filesystem::path& f) {
+            Bytes b = ReadBytes(f);
+            return std::string(b.begin(), b.end());
+        };
+        WriteText(temp / L"plan" / L"verify.txt", "my own notes\n");
+        out = RunSkqeeditRc(L"eslify verify " + plan + L" --compacted " + Q(out1), &rc);
+        CHECK(rc == 0 && TextOf(temp / L"plan" / L"verify.txt") == "my own notes\n");  // (said on stderr)
+        std::filesystem::remove(temp / L"plan" / L"verify.txt");
+        out = RunSkqeeditRc(L"eslify verify " + plan + L" --compacted " + Q(out1), &rc);
+        CHECK(rc == 0 && TextOf(temp / L"plan" / L"verify.txt").compare(0, 21, "skqe-w eslify verify ") == 0);
+        const std::wstring base = L"eslify plan --data " + Q(data) + L" --plugin Test.esp --load-order " + Q(temp / L"lo.txt") + L" --out-plan ";
+        for (const wchar_t* foreign : {L"data_listing.txt", L"plan.sha256", L"Test.esp.csv", L"Test.esp.json", L"Test.esp_FormIDMap.txt", L"plan.json"}) {
+            const auto dir = temp / (std::wstring(L"plan_foreign_") + foreign);
+            std::filesystem::create_directories(dir);
+            WriteText(dir / foreign, "my own notes\n");
+            out = RunSkqeeditRc(base + Q(dir) + L" --overwrite", &rc);
+            CHECK(rc == 2 && TextOf(dir / foreign) == "my own notes\n");
+            if (rc != 2) printf("  plan over foreign %ls: exit %d: %s\n", foreign, rc, out.c_str());
+            std::filesystem::remove(dir / foreign);
+            out = RunSkqeeditRc(base + Q(dir), &rc);
+            CHECK(rc == 0 && std::filesystem::exists(dir / L"plan.json"));
+            out = RunSkqeeditRc(base + Q(dir) + L" --overwrite", &rc);  // its own files: replaced
+            CHECK(rc == 0);
+        }
+    }
     // Not a plan.
     WriteText(temp / L"notaplan.json", "{\"a\":1}");
     out = RunSkqeeditRc(L"eslify verify " + Q(temp / L"notaplan.json") + L" --compacted " + Q(out1), &rc);
