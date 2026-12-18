@@ -3073,7 +3073,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         int64_t rebuiltSize = -1;
         // Never the plugin it was built from; another existing file only with --overwrite.
         const bool isSource = skqe::SameFilePath(target, p.path);
-        if (isSource || (!overwrite && fs::exists(target, ec))) {
+        if (isSource || (!overwrite && skqe::platform::Exists(skqe::platform::FsPath(target)))) {
             cause = isSource ? "output_is_source" : "output_exists";
             detail = isSource ? "the output is the plugin it is rebuilt from: left as it is" : "exists: left as it is (--overwrite replaces it)";
             fprintf(stderr, "rebuild: %s: not written: %s %s%s\n", p.name.c_str(), Narrow(target).c_str(), isSource ? "is the plugin it is rebuilt from, which is never replaced" : "exists",
