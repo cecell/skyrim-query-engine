@@ -1841,6 +1841,53 @@ void NavmGeometry(CodeCtx& c) {
     }
 }
 
+// S-SHARED-199: a placed reference (DATA position) or a navmesh vertex at or below z -30000. Information only: a disabled
+// object, or a navmesh that cannot be deleted, moved out of sight is a long-standing modding convention. Vertices whose
+// x, y and z are all about 1.07e8 in size, z -1.07e8 (the bytes CC CC CC CC read as a float) are reported apart, as probable garbage.
+// A deleted record (flag 0x20) is not judged.
+void LowZ(CodeCtx& c) {
+    if (c.rr.node.flags() & 0x20) return;
+    constexpr float kLow = -30000.0f;
+    auto garbage = [](float v) { return std::fabs(v) >= 1.06e8f && std::fabs(v) <= 1.08e8f; };  // about +-1.07e8 (the sign of x and y varies: Skyrim.esm 070468 has y +1.07e8)
+    auto list = [](const std::vector<size_t>& idx) {
+        std::string s;
+        for (size_t i = 0; i < idx.size() && i < 20; ++i) s += (i ? ", " : "") + std::to_string(idx[i]);
+        if (idx.size() > 20) s += " and " + std::to_string(idx.size() - 20) + " more";
+        return s;
+    };
+    for (size_t k = 0; k < c.rr.subs.size(); ++k) {
+        if (c.rr.rt == "NAVM") {
+            if (c.rr.sigs[k] != "NVNM") continue;
+            Value v;
+            NavMesh m;
+            if (!c.DecodeAt(k, &v) || !NavMeshFromValue(v, &m, nullptr)) continue;
+            std::vector<size_t> low, junk;
+            for (size_t i = 0; i < m.vertices.size(); ++i) {
+                const NavVertex& p = m.vertices[i];
+                if (garbage(p.x) && garbage(p.y) && garbage(p.z)) junk.push_back(i);
+                else if (p.z <= kLow) low.push_back(i);
+            }
+            if (!low.empty())
+                c.Report("NVNM.vertices", std::to_string(low.size()) + " vertices at z <= -30000",
+                         "NVNM has " + std::to_string(low.size()) + " vertices at or below z -30000 (vertex " + list(low) +
+                             "): the long-standing modding convention for a navmesh that cannot be deleted, moved out of sight; information only, not an error");
+            if (!junk.empty())
+                c.Report("NVNM.vertices", std::to_string(junk.size()) + " vertices of about 1.07e8",
+                         "NVNM has " + std::to_string(junk.size()) + " vertices whose x, y and z are all about 1.07e8 in size (z -1.07e8: the bytes CC CC CC CC read as a float; vertex " + list(junk) +
+                             "): probable garbage, not a deliberate position (7 navmeshes of Skyrim.esm have them); information only, not an error");
+        } else {
+            if (c.rr.sigs[k] != "DATA" || c.rr.subs[k].size < 12) continue;
+            float z;
+            std::memcpy(&z, c.rr.subs[k].data + 8, 4);
+            if (!(z <= kLow)) continue;
+            char b[32];
+            snprintf(b, sizeof(b), "%g", z);
+            c.Report("DATA.pos_z", b,
+                     std::string("DATA.pos_z is ") + b + ", at or below -30000: the long-standing modding convention for an object that is disabled, moved out of sight; information only, not an error");
+        }
+    }
+}
+
 // C-NAVM-017: the NVNM decodes with the catalogue and reads to its end.
 void NavmDecodes(CodeCtx& c) {
     for (size_t k = 0; k < c.rr.subs.size(); ++k) {
@@ -2155,6 +2202,7 @@ const CodeRule kCodeRules[] = {
     {"C-NAVM-002", NavmTriangles}, {"C-NAVM-003", NavmTriangles}, {"C-NAVM-005", NavmTriangles}, {"C-NAVM-006", NavmTriangles},
     {"C-NAVM-012", NavmGeometry},  {"C-NAVM-013", NavmGeometry},  {"C-NAVM-014", NavmGeometry},  {"C-NAVM-015", NavmGeometry},
     {"C-NAVM-016", NavmGeometry},  {"C-NAVM-017", NavmDecodes},
+    {"S-SHARED-199", LowZ},
     {"A-CELL-004", CellXclc},      {"A-CELL-022", Xwcn},          {"A-AVIF-001", AvifCnam},      {"A-COLL-002", CollIntv},
     {"B-IMAD-001", ImadOrder},     {"C-LAND-006", LandVtxt},      {"D-QUST-005", QustAliasUnique}, {"D-QUST-006", QustQsta},
     {"D-QUST-008", QustLogEntries}, {"S-SHARED-105", QustCoct},    {"E-WTHR-005", WthrSize},      {"G-SHARED-002", ChanceSum},
