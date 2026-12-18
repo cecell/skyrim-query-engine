@@ -184,6 +184,21 @@ its follower to come, is a warning, not a refusal.
 | `R-PACK-001` | error | a procedure's PKC2 names one of the first PKCU data inputs (255: none) | a set of PKC2, or of PKCU by raw bytes, is checked against the other |
 | `R-SHARED-002` | error | a list is no longer than its count can say: LVLO under LLCT (counted as the array the loader builds: see below), IDLA under IDLC, DSTD under DEST.count (255), XLRM under XRMR (16383), MGEF ESCE under the signed 16-bit counter_effect_count (32767); counts of 4 bytes cannot be outgrown | an op that would leave such a list longer than it is now is refused while it is over the limit (it may only shrink; at or under the limit it may grow up to it) (`count_overflow`, naming the record, list, count, its width and the length), forced or not; an input that already has one is reported, and an edit that does not lengthen it carries it |
 
+**Armor rating width (`A-ARMO-002`, warning, tier 3, proposed):** `ARMO.DNAM` is 4 bytes: the game and the Creation Kit read all 4 and use only
+the low 2 as the rating (x 100, at most 655.35). `check` reports an armor whose bytes 3 and 4 are not zero. With byte 4 not zero it gives the rating all
+4 bytes spell as one 32-bit number and the one the game uses (`00 A3 E1 11`: 3000000, the game uses 417.28). With byte 4 zero, byte 3 may also be a
+condition level, so it says both readings are possible (`A0 86 01 00`: a 32-bit rating of 1000, or a condition level; the game uses 344.64).
+
+There is no automatic fix. `set` of `DNAM.armor_rating` writes only the low 2 bytes (and refuses a rating over 655.35), so it leaves the extra bytes.
+Clear them with `skqe-w apply` and these ops (the finding gives them with the record's form, only those for the bytes that are not zero):
+
+```json
+[{"op":"set","form":"X.esp:000800","field":"DNAM.condition_level","value":0},
+ {"op":"set","form":"X.esp:000800","field":"DNAM.unused","value":"00"}]
+```
+
+The rating stays what the game already used. If the larger number is the one wanted, set `DNAM.armor_rating` again too, to at most 655.35.
+
 **The leveled-list grow rule (R-SHARED-002 for LVLO in LVLI, LVLN, LVSP):** the loader (the game's and the Creation Kit's `AddEntry`) makes LLCT empty
 slots and puts each LVLO in the first slot, from the front, whose level is not above its own: an empty slot (FormID 0) is taken as it is, and an entry
 reached after a slot of a strictly higher level makes the array grow by one for it. An array with no empty slot ahead of the entry grows too. Equal

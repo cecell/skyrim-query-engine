@@ -416,6 +416,10 @@ LeafSpec SpecOfPattern(const std::string& rt, const std::string& sig, const std:
     s.lo = f.lo;
     s.hi = f.hi;
     s.freeBits = f.freeBits;
+    if (rt == "ARMO" && sig == "DNAM" && path == "armor_rating") {
+        s.aboveRange = "the highest armor rating the game holds is 655.35, because it reads only the low 2 bytes of DNAM "
+                       "as the rating (rating x 100, at most 65535)";
+    }
     const std::string& t = f.type;
     const bool integer = t == "uint8" || t == "uint16" || t == "uint32" || t == "int8" || t == "int16" || t == "int32" ||
                          t == "hex_uint8" || t == "packed_uint" || t == "packed_int";
@@ -622,7 +626,11 @@ bool ParseLeafInput(const LeafSpec& s, const Value& in, const uint8_t* cur, size
         }
         // Stored integers round: half a step past either end still rounds into the range.
         const double slack = s.width ? (s.hi - s.lo) / (std::ldexp(1.0, s.width * 8) - 1) / 2 : 0;
-        if (d < s.lo - slack || d > s.hi + slack) return OutOfRange(s, NumberText(d, false), err);
+        if (d < s.lo - slack || d > s.hi + slack) {
+            OutOfRange(s, NumberText(d, false), err);
+            if (d > s.hi && !s.aboveRange.empty()) *err += "; " + s.aboveRange;
+            return false;
+        }
         return true;
     }
     if (s.kind == "bool") {

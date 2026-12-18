@@ -49,6 +49,8 @@ A-ARMA-003,warning,ck_range,expr,ARMA.DNAM,[7],weapon_adjust,-4 <= v <= 4,it mus
 A-ARMA-004,warning,ck_range,expr,ARMA.DNAM,[2],weight_slider_male,0 <= v <= 10,it must be from 0 to 10,,
 A-ARMA-005,warning,ck_range,expr,ARMA.DNAM,[3],weight_slider_female,0 <= v <= 10,it must be from 0 to 10,,
 A-ARMO-001,warning,ck_range,expr,ARMO.DNAM,[0],armor_rating,0 <= v <= 600,it must be from 0 to 600,,
+# A-ARMO-002: tier 3 (proposed).
+A-ARMO-002,warning,truncation,code,ARMO.DNAM,,,<bytes 3 and 4 of DNAM are zero>,its bytes 3 and 4 must be zero,"The game and the Creation Kit read all 4 bytes of DNAM but use only the low 2 as the armor rating (x 100, at most 655.35), so a rating written as a 32-bit number is not the one the item gets.",
 A-AMMO-001,warning,flags_known_bits,expr,AMMO.DATA,/case(0|1|10|11|12|13|14|15|16|2|3|4|5|6|7|8|9)[1],flags,v & ~0x07 == 0,it must use no flag bits outside 0x7,,
 A-AMMO-002,warning,flags_known_bits,expr,AMMO.DATA,/default[1],flags,v & ~0x07 == 0,it must use no flag bits outside 0x7,,
 A-AMMO-003,warning,ck_range,expr,AMMO.DATA,/default[3],damage,0 <= v,it must be at least 0,,

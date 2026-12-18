@@ -68,6 +68,7 @@ struct LeafSpec {
     std::string label;  // an enum's current option
     bool hasRange = false, integral = false;
     double lo = 0, hi = 0;
+    std::string aboveRange;  // why nothing above hi can be written, added to the refusal of a number past it
     std::string from;   // where options / flag names come from: "catalogue" or the dictionary's kind
     std::vector<LeafOption> options;  // enum: its values; flags: its named bits
     std::vector<std::pair<std::string, int64_t>> aliases;  // enum: earlier names still taken
