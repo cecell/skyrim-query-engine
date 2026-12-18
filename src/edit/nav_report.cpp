@@ -1,4 +1,5 @@
 #include "edit/nav_report.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 
@@ -38,7 +39,8 @@ std::string Num(double d) {
 
 struct Table {
     FILE* f = nullptr;
-    bool Open(const std::filesystem::path& p, const char* header) {
+    bool Open(const std::filesystem::path& p, const char* header, std::string* why) {
+        if (!skqe::MayWriteTable(p.wstring(), header, why)) return false;
         f = skqe::platform::OpenFile(p, "wb");
         if (!f) return false;
         std::fputs(header, f);
@@ -104,19 +106,20 @@ struct Report::Impl {
         std::error_code ec;
         std::filesystem::create_directories(cfg.outDir, ec);
         const std::filesystem::path d(cfg.outDir);
-        ok = plugins.Open(d / L"plugins.csv", "plugin,masters_missing,own_navmeshes,own_nvmi,note") &&
-             i1.Open(d / L"item1_navi_connections.csv", "plugin,navmesh,cell,target,target_cell,class,list") &&
-             i2.Open(d / L"item2_portals.csv", "plugin,navmesh,cell,target,target_cell,class,link_type,target_triangle") &&
-             i3.Open(d / L"item3_empty_navmeshes.csv", "plugin,navmesh,cell,reason,vertices,triangles") &&
-             i4.Open(d / L"item4_disconnected_parts.csv", "plugin,navmesh,cell,parts,triangles_per_part,portals_per_part,vertex_components,ck_would_split,blocking_open_slot_shared_pair,blocking_slot_without_pair,blocking_same_direction") &&
+        std::string why;
+        ok = skqe::MayWriteTable((d / L"totals.csv").wstring(), "counter,value", &why) && plugins.Open(d / L"plugins.csv", "plugin,masters_missing,own_navmeshes,own_nvmi,note", &why) &&
+             i1.Open(d / L"item1_navi_connections.csv", "plugin,navmesh,cell,target,target_cell,class,list", &why) &&
+             i2.Open(d / L"item2_portals.csv", "plugin,navmesh,cell,target,target_cell,class,link_type,target_triangle", &why) &&
+             i3.Open(d / L"item3_empty_navmeshes.csv", "plugin,navmesh,cell,reason,vertices,triangles", &why) &&
+             i4.Open(d / L"item4_disconnected_parts.csv", "plugin,navmesh,cell,parts,triangles_per_part,portals_per_part,vertex_components,ck_would_split,blocking_open_slot_shared_pair,blocking_slot_without_pair,blocking_same_direction", &why) &&
              i5.Open(d / L"item5_overlaps.csv",
                      "plugin,scope,cell,navmesh_a,navmesh_b,part_a,part_b,own_a,own_b,tris_a,tris_b,verts_a,verts_b,"
                      "ab_inxy,ab_w1,ab_w2,ab_w8,ab_w16,ab_w64,ba_inxy,ba_w1,ba_w2,ba_w8,ba_w16,ba_w64,"
                      "a_xy_pct,a_w1_pct,a_w2_pct,a_w8_pct,a_w16_pct,a_w64_pct,b_xy_pct,b_w1_pct,b_w2_pct,b_w8_pct,b_w16_pct,b_w64_pct,"
-                     "mean_gap,max_gap,class") &&
-             findings.Open(d / L"findings.csv", "plugin,rule,navmesh,cell,triangle,edge,triangle2,edge2,other,what") &&
-             counts.Open(d / L"counts.csv", "plugin,counter,value");
-        if (!ok) error = "cannot write the tables in " + std::filesystem::path(cfg.outDir).string();
+                     "mean_gap,max_gap,class", &why) &&
+             findings.Open(d / L"findings.csv", "plugin,rule,navmesh,cell,triangle,edge,triangle2,edge2,other,what", &why) &&
+             counts.Open(d / L"counts.csv", "plugin,counter,value", &why);
+        if (!ok) error = why.empty() ? "cannot write the tables in " + std::filesystem::path(cfg.outDir).string() : why;
         return ok;
     }
 

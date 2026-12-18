@@ -1,4 +1,5 @@
 #include "patch_decisions.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 #include "platform/sqlite_open.h"
@@ -1693,25 +1694,39 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         sqlite3* d;
         ~Closer() { sqlite3_close(d); }
     } closer{db};
-    auto out = [&](const wchar_t* name) { return std::ofstream(fs::path(dir) / name, std::ios::binary); };
+    // A table replaces an existing file only when its first line is that table's header; a refused one stays shut and
+    // says why in *error.
+    std::string refused;
+    auto out = [&](const wchar_t* name, const Row& head) {
+        std::string line;
+        for (size_t i = 0; i < head.size(); ++i) line += (i ? "," : "") + CsvCell(head[i]);
+        std::ofstream f;
+        if (MayWriteTable((fs::path(dir) / name).wstring(), line, &refused)) {
+            f.open(fs::path(dir) / name, std::ios::binary);
+            if (f) WriteRow(f, head);
+        }
+        return f;
+    };
     std::vector<Row> rows;
     {
-        auto f = out(L"class_by_type.csv");
+        auto f = out(L"class_by_type.csv", {"kind", "type", "class", "count", "contested"});
         if (!f) {
-            *error = "cannot write into " + Narrow(dir);
+            *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
             return false;
         }
-        WriteRow(f, {"kind", "type", "class", "count", "contested"});
         if (!Query(db, "SELECT 'record', type, record_class, count(*), coalesce(sum(n_contested>0),0) FROM records WHERE status IN ('ok','copies_incomplete') AND plugin_id IN (SELECT id FROM plugins WHERE status='ok') GROUP BY type, record_class ORDER BY type, 4 DESC", &rows, error)) return false;
         if (!Query(db, "SELECT 'field', type, class, count(*), sum(contested) FROM decisions WHERE plugin_id IN (SELECT id FROM plugins WHERE status='ok') GROUP BY type, class ORDER BY type, 4 DESC", &rows, error)) return false;
         for (const auto& r : rows) WriteRow(f, r);
     }
     {
-        auto f = out(L"field_rules.csv");
         Row head = {"type", "field", "rows", "conflict_rows", "contested_rows"};
         for (const char* c : kFieldClasses) head.push_back(c);
         for (const char* r : {"share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"}) head.push_back(r);
-        WriteRow(f, head);
+        auto f = out(L"field_rules.csv", head);
+        if (!f) {
+            *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
+            return false;
+        }
         rows.clear();
         if (!Query(db, "SELECT type, field, count(*), sum(conflict), sum(contested)" + ClassSums() +
                            ", sum(r_winner), sum(r_last_change), sum(r_merge), sum(r_base) FROM decisions WHERE" + kJudged + "GROUP BY type, field ORDER BY type, 3 DESC",
@@ -1725,8 +1740,11 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         }
     }
     {
-        auto f = out(L"rules_by_class.csv");
-        WriteRow(f, {"type", "class", "rows", "share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"});
+        auto f = out(L"rules_by_class.csv", {"type", "class", "rows", "share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"});
+        if (!f) {
+            *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
+            return false;
+        }
         rows.clear();
         if (!Query(db, "SELECT type, class, count(*), sum(r_winner), sum(r_last_change), sum(r_merge), sum(r_base) FROM decisions WHERE" + std::string(kJudged) + "GROUP BY type, class ORDER BY type, 3 DESC", &rows, error))
             return false;
@@ -1737,11 +1755,14 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         }
     }
     {
-        auto f = out(L"plugin_summary.csv");
         Row head = {"plugin", "slice", "status", "patch_like", "desc_tags", "records", "overrides", "scanned_records"};
         for (const char* c : kRecordClasses) head.push_back(c);
         head.push_back("not_ok");
-        WriteRow(f, head);
+        auto f = out(L"plugin_summary.csv", head);
+        if (!f) {
+            *error = refused.empty() ? "cannot write into " + Narrow(dir) : refused;
+            return false;
+        }
         std::string sums;
         for (const char* c : kRecordClasses) sums += std::string(", coalesce(sum(r.record_class='") + c + "' AND r.status IN ('ok','copies_incomplete')),0)";
         rows.clear();

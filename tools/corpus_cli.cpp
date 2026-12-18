@@ -12,6 +12,7 @@
 #include "corpus.h"
 #include "corpus_assets_pg.h"
 #include "corpus_pg.h"
+#include "side_files.h"
 #include "data_files.h"
 #include "pattern_engine.h"
 
@@ -51,7 +52,12 @@ std::vector<std::string> SplitTypes(const std::string& s) {
     return out;
 }
 
-int Write(const std::string& text, const std::wstring& outPath) {
+int Write(const std::string& text, const std::wstring& outPath, const std::wstring& db) {
+    std::string why;
+    if (!MayWriteReport(outPath, {db}, &why)) {
+        fprintf(stderr, "corpus --out: refused: %s; nothing was written\n", why.c_str());
+        return 2;
+    }
     if (!outPath.empty()) {
         std::ofstream f(skqe::platform::ResolveCase(outPath), std::ios::binary);
         f << text;
@@ -385,7 +391,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
             return 1;
         }
         if (explain) fprintf(stderr, "query plan:\n%s\n", r.plan.empty() ? "(a full dump only)\n" : r.plan.c_str());
-        return Write(sub == "cell" ? CorpusFormatCell(r, format, summary) : CorpusFormatWho(r, target, format), outPath);
+        return Write(sub == "cell" ? CorpusFormatCell(r, format, summary) : CorpusFormatWho(r, target, format), outPath, db);
     }
     return CorpusUsage();
 }

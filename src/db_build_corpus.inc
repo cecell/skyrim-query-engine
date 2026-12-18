@@ -154,6 +154,10 @@ CorpusDbResult BuildCorpusDb(const CorpusDbOptions& opt) {
     CorpusDbResult res;
     std::string* error = &res.error;
     const Logger say(opt.quiet);
+    if (std::string why; !MayBuildDatabase(opt.out, {L".building"}, {opt.patterns, SettingsFile()}, &why)) {
+        res.error = why + "; nothing was written";
+        return res;
+    }
 
     PatternCatalog catalog;
     std::string inputsHash;

@@ -177,6 +177,7 @@ add_library(skqe STATIC
     src/db_watch.cpp
     src/settings.cpp
     src/snapshot.cpp
+    src/side_files.cpp
     src/itm.cpp
     src/asset_readers.cpp
     src/asset_build.cpp

@@ -1,4 +1,5 @@
 #include "dump_strings.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 #include "platform/fs.h"
@@ -411,6 +412,30 @@ DumpStringsResult DumpStrings(const DumpStringsOptions& opt, const PatternCatalo
         if (several) base += "_and_" + std::to_string(opt.plugins.size() - 1) + "_more";
     }
     const std::wstring wbase = platform::FromUtf8(base.c_str());
+    // Both files are named after the plugin: an existing one is replaced only when it is an earlier dump.
+    {
+        std::vector<std::wstring> inputs(opt.plugins.begin(), opt.plugins.end());
+        // What this command writes: an empty object, or a first entry in its own shape on the second line.
+        const auto none = [](const std::string& head) { return head.empty() || head == "{\n}\n" || head == "{\n\n}\n"; };
+        const auto second = [](const std::string& head) {
+            return head.compare(0, 2, "{\n") == 0 ? head.substr(2, 512) : std::string();
+        };
+        std::string why;
+        if (opt.byForm && !MayWriteSideFile((dir / (wbase + L".strings_by_form.json")).wstring(), inputs, [&](const std::string& head) {
+                const std::string l = second(head);
+                return none(head) || (l.compare(0, 1, "\"") == 0 && l.find(":{\"type\":") != std::string::npos);
+            }, &why)) {
+            res.error = why + "; nothing was written";
+            return res;
+        }
+        if (opt.byString && !MayWriteSideFile((dir / (wbase + L".strings.json")).wstring(), inputs, [&](const std::string& head) {
+                const std::string l = second(head);
+                return none(head) || l.compare(0, 12, "\"1\":{\"text\":") == 0;
+            }, &why)) {
+            res.error = why + "; nothing was written";
+            return res;
+        }
+    }
     if (opt.byForm) {
         std::string out = "{\n";
         bool first = true;

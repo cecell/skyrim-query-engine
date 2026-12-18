@@ -2721,6 +2721,43 @@ void TestMapBeforePlugin() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// Nothing skqe-w writes goes over a file it did not write: a report or a saved plugin named as the load order or the
+// input, or a map document's .json / .csv that is someone's own file (src/side_files.h).
+void TestNeverOverAForeignFile() {
+    auto temp = TestTemp() / L"skqeedit_tests_foreign";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    const Bytes in = SamplePlugin();
+    auto put = [&](const wchar_t* name, const std::string& text) {
+        std::ofstream o(temp / name, std::ios::binary);
+        o << text;
+    };
+    auto text = [&](const wchar_t* name) {
+        const Bytes b = ReadBytes((temp / name).wstring());
+        return std::string(b.begin(), b.end());
+    };
+    const std::string plugin(in.begin(), in.end());
+    put(L"Test.esp", plugin);
+    put(L"plugins.txt", "*Test.esp\n");
+    put(L"ops.json", R"([{"op":"change-formid","form":"Test.esp:000800","objectId":"000900"}])");
+    put(L"map.csv", "my,own,table\n");
+    auto q = [&](const wchar_t* name) { return L"\"" + (temp / name).wstring() + L"\""; };
+    CHECK(RunTool(L"roundtrip " + q(L"Test.esp") + L" --csv " + q(L"plugins.txt")) == 2);
+    CHECK(RunTool(L"roundtrip " + q(L"Test.esp") + L" --csv " + q(L"Test.esp")) == 2);
+    CHECK(RunTool(L"mastercheck " + q(L"Test.esp") + L" --csv " + q(L"plugins.txt")) == 2);
+    CHECK(text(L"plugins.txt") == "*Test.esp\n" && text(L"Test.esp") == plugin);
+    CHECK(RunTool(L"roundtrip " + q(L"Test.esp") + L" --csv " + q(L"report.csv")) == 0);
+    CHECK(RunTool(L"roundtrip " + q(L"Test.esp") + L" --csv " + q(L"report.csv")) == 0);  // any other file: as asked
+    const std::wstring base = L"apply " + q(L"Test.esp") + L" --ops " + q(L"ops.json");
+    CHECK(RunTool(base + L" --out " + q(L"plugins.txt") + L" --overwrite") != 0);
+    CHECK(RunTool(base + L" --out " + q(L"ops.json") + L" --overwrite") != 0);
+    CHECK(text(L"plugins.txt") == "*Test.esp\n" && text(L"ops.json").find("change-formid") != std::string::npos);
+    CHECK(RunTool(base + L" --out " + q(L"Out.esp") + L" --map-doc " + q(L"map")) != 0);
+    CHECK(text(L"map.csv") == "my,own,table\n" && !std::filesystem::exists(temp / L"Out.esp") && !std::filesystem::exists(temp / L"map.json"));
+    std::filesystem::remove_all(temp, ec);
+}
+
 void TestCompressedEdit() {
     Bytes plain = Join({Sub("EDID", Str("SomeNpcWithALongEnoughNameToCompressWellEnoughForTheTest_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))});
     Bytes z;
@@ -8179,6 +8216,7 @@ int TestsMain(int argc, wchar_t** argv) {
     TestNewBlockOrder();
     TestComposedMap();
     TestMapBeforePlugin();
+    TestNeverOverAForeignFile();
     TestCompressedEdit();
     TestLocalized();
     TestStringFiles();

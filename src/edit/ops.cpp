@@ -1,4 +1,5 @@
 #include "edit/ops.h"
+#include "side_files.h"
 #include "edit/check.h"
 #include "edit/counts.h"
 #include "edit/crash_rules.h"
@@ -12095,6 +12096,10 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
                 return false;
             }
         }
+        if (IsLoadOrderFileName(full)) {
+            *why = "the output is a load order file";
+            return false;
+        }
         if (!overwrite) {
             *why = "the output exists (overwrite to replace it)";
             return false;
@@ -12362,6 +12367,11 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     skqe::platform::FileIdentity out{};
     const bool outExists = FileIdOf(LongForm(full), &out);
     if (outExists) {
+        // A plugin is never saved over a load order list, overwrite or not.
+        if (IsLoadOrderFileName(full)) {
+            *error = "refused: the output is a load order file";
+            return false;
+        }
         if (!opt.overwrite) {
             *error = "refused: the output exists (overwrite to replace it)";
             return false;

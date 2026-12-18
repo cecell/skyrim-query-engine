@@ -201,6 +201,26 @@ int EslifyPlanCore(const PlanRequest& rq) {
         fprintf(stderr, "eslify plan: %ls exists (give --overwrite, or another --out-plan)\n", PW(planJson));
         return 2;
     }
+    // The files the plan writes beside plan.json replace only an earlier plan's.
+    {
+        std::string why;
+        const std::vector<std::wstring> inputs = {loadOrder};
+        const auto listed = [](const std::string& head) {
+            const std::string line = head.substr(0, head.find('\n'));
+            const size_t bar = line.find('|');
+            return head.empty() || (bar != std::string::npos && bar >= 4 && Lower(line.substr(bar - 4, 3)) == ".es" && line.find('|', bar + 1) != std::string::npos);
+        };
+        const auto stamp = [](const std::string& head) {
+            return head.empty() || (head.size() >= 64 && head.find_first_not_of("0123456789abcdefABCDEF") >= 64);
+        };
+        const auto plan = [](const std::string& head) { return head.empty() || head.find("\"skqeedit-eslify-plan\"") != std::string::npos; };
+        if (!skqe::MayWriteSideFile(planJson.wstring(), inputs, plan, &why) ||
+            !skqe::MayWriteSideFile((fs::path(outPlan) / L"data_listing.txt").wstring(), inputs, listed, &why) ||
+            !skqe::MayWriteSideFile((fs::path(outPlan) / L"plan.sha256").wstring(), inputs, stamp, &why)) {
+            fprintf(stderr, "eslify plan: refused: %s; give another --out-plan. Nothing was written.\n", why.c_str());
+            return 2;
+        }
+    }
     fs::create_directories(skqe::edit::LongPathOf(outPlan), ec);
     if (ec || !fs::is_directory(skqe::edit::LongPathOf(outPlan), ec)) {
         fprintf(stderr, "eslify plan: cannot make %ls\n", PW(outPlan));
@@ -895,7 +915,10 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     VerifyTexts(rep, planDir, compacted, &body, &shown);
     fputs(shown.c_str(), stdout);
     const fs::path verifyTxt = planDir / L"verify.txt";
-    if (GuardedOutput("verify.txt", verifyTxt.wstring())) {
+    std::string verifyWhy;
+    if (!skqe::MayWriteSideFile(verifyTxt.wstring(), {}, [](const std::string& head) { return head.empty() || head.compare(0, 21, "skqe-w eslify verify ") == 0 || head.compare(0, 23, "skqeedit eslify verify ") == 0; }, &verifyWhy)) {
+        fprintf(stderr, "eslify verify: verify.txt not written: %s\n", verifyWhy.c_str());
+    } else if (GuardedOutput("verify.txt", verifyTxt.wstring())) {
         std::ofstream f(skqe::edit::LongPathOf(verifyTxt), std::ios::binary | std::ios::trunc);
         f.write(body.data(), static_cast<std::streamsize>(body.size()));
     }

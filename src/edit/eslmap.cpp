@@ -1,4 +1,5 @@
 #include "edit/eslmap.h"
+#include "side_files.h"
 #include "edit/eslify.h"
 
 #include "platform/platform.h"
@@ -183,6 +184,14 @@ bool WriteEslMap(const std::wstring& path, const MapDocument& doc, uint32_t ownI
                  const std::vector<std::pair<std::string, std::string>>* extraHeader) {
     if (InGameFolder(path)) {
         *error = std::string("refused: ") + kGameFolderRefusal;
+        return false;
+    }
+    if (std::string why; !MayWriteSideFile(path, {}, [&](const std::string& head) {
+            EslMap old;
+            std::string e;
+            return head.empty() || ReadEslMap(path, &old, &e);
+        }, &why)) {
+        *error = "refused: " + why;
         return false;
     }
     std::ofstream out(LongPathOf(std::filesystem::path(path)), std::ios::binary | std::ios::trunc);

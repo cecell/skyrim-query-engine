@@ -1,4 +1,5 @@
 #include "snapshot.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 #include "platform/sqlite_open.h"
@@ -181,6 +182,41 @@ std::wstring StatsPath(const std::wstring& db) {
         t.replace_extension(L".stats.txt");
     }
     return t.wstring();
+}
+
+std::wstring StatsFallbackPath(const std::wstring& db) {
+    fs::path t(db);
+    t.replace_extension(L".stats.txt");
+    return t.wstring();
+}
+
+bool ChooseStatsPath(const std::wstring& db, const std::vector<std::wstring>& inputs, std::wstring* path, std::string* note,
+                     std::string* error) {
+    const std::wstring name = platform::FileNameOf(db);
+    const bool anyCase = platform::NamesIgnoreCase(fs::path(db));
+    const auto isOwn = [&](const std::string& head) {
+        const size_t end = head.find('\n');
+        if (end == std::string::npos || head.compare(0, 6, "file: ") != 0) return false;
+        std::string first = head.substr(6, end - 6);
+        if (!first.empty() && first.back() == '\r') first.pop_back();
+        const std::wstring theirs = platform::FromUtf8(first.c_str());
+        return (anyCase ? platform::EqualsIgnoreCase(theirs, name) : theirs == name) && head.compare(end + 1, 6, "kind: ") == 0;
+    };
+    const std::wstring first = StatsPath(db), second = StatsFallbackPath(db);
+    std::string firstWhy, secondWhy;
+    if (note) note->clear();
+    if (!SameFilePath(first, db) && MayWriteSideFile(first, inputs, isOwn, &firstWhy)) {
+        *path = first;
+        return true;
+    }
+    if (firstWhy.empty()) firstWhy = Utf8(first) + " is the database itself";
+    if (second != first && !SameFilePath(second, db) && MayWriteSideFile(second, inputs, isOwn, &secondWhy)) {
+        *path = second;
+        if (note) *note = firstWhy;
+        return true;
+    }
+    *error = "not written: " + firstWhy + (secondWhy.empty() ? std::string() : "; " + secondWhy);
+    return false;
 }
 
 // ---------------------------------------------------------------- recycling
@@ -472,14 +508,11 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
     return true;
 }
 
-bool WriteStatsFile(const StatsInput& in, std::wstring* written, std::string* error) {
+bool WriteStatsFile(const StatsInput& in, std::wstring* written, std::string* error, std::string* note) {
     std::string text;
     if (!BuildStatsText(in, &text, error)) return false;
-    const std::wstring path = StatsPath(in.db);
-    if (SamePathText(path, in.db)) {
-        *error = "the stats file would be the database itself: " + Utf8(path);
-        return false;
-    }
+    std::wstring path;
+    if (!ChooseStatsPath(in.db, in.inputs, &path, note, error)) return false;
     FILE* f = platform::OpenFile(path, "wb");
     if (!f) {
         *error = "cannot write " + Utf8(path);

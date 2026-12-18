@@ -1,5 +1,7 @@
 #include "db_build.h"
 #include "data_files.h"
+#include "settings.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 #include "platform/sqlite_open.h"
@@ -3237,6 +3239,12 @@ static bool WriteViewsAndDictionary(Db& db, const Schema& schema, const PatternC
 }
 
 int BuildDb(const BuildOptions& opt, std::string* error) {
+    // Before anything is written: the database and its temp files never replace a file that is not a database.
+    if (std::string why; !MayBuildDatabase(opt.out, {L".early", L".building"},
+                                           {opt.loadOrderFile, opt.patterns, SettingsFile()}, &why)) {
+        *error = why + "; nothing was written";
+        return 1;
+    }
     const Logger say(opt.quiet, opt.phaseLog);
     const std::wstring data = WithSlash(opt.data);
 

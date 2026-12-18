@@ -1,5 +1,13 @@
 Draft for the next release (version number not set yet).
 
+## No command replaces a file it did not write
+
+- **Data loss fixed: the stats file could overwrite the load order.** In diagnostic mode `build-db` and `build-assets` write a stats file beside the database, the `--out` name with `.txt`. `skqe build-db --out plugins.db --load-order plugins.txt`, run in the folder of `plugins.txt`, replaced the load order with it. A stats file now replaces only an earlier stats file of the same database (first line `file: <database name>`) and never an input of the run; otherwise it goes to `<name>.stats.txt` under the same rule, else it is not written. The output says which, and why.
+- **`--out` of a database build** (`build-db`, `build-assets`, `corpus build`) is refused before anything is written when it, or a temp file beside it (`.building`, `.early`, `.partial`), is an input of the run or an existing file that is not a database.
+- **Files named on the command line** (`--out`, `--csv`, `--report`, `--bash-tags-csv`, `log --rollback-plan --out`, the edit menu's `/ops`) are refused when they are an input of the run, a plugin, an archive or a load order file (`plugins.txt`, `loadorder.txt`, `modlist.txt`, `Skyrim.ccc`). A plugin save is never written onto a load order file, `--overwrite` or not. `--settings` naming a file that is not a settings file is never rewritten.
+- **Files with names the command makes itself** replace only the command's own earlier files: `dump-strings`' two JSON files, the tables of `navmesh-report`, `profile --out`, `patch-decisions --csv-dir` and `bashed-patch compare`, the map document (`.json` and `.csv`) and `_FormIDMap.txt`, and `eslify plan`'s `plan.json`, `plan.sha256`, `data_listing.txt` and `eslify verify`'s `verify.txt`. An unreadable or foreign map document is no longer replaced.
+- **`skqe-w rebuild`** never writes a rebuilt plugin over the plugin it came from (it could then delete it as identical), and replaces another existing file in `--out-dir` only with the new `--overwrite`.
+
 ## Building
 
 - **`SKQE_EMBED_DATA_FILES`:** with `SKQE_EMBED_DATA=ON`, the data files to build in (names under `data/`, default all nine). A project linking the skqe library can build in only what it reads, e.g. `patterns.json`; a file not built in is read from `SKQE_DATA` or next to the exe as before. An unknown name stops the configure.

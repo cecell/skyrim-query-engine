@@ -1,4 +1,5 @@
 #include "edit/formid_map.h"
+#include "side_files.h"
 #include "edit/eslify.h"
 #include "edit/eslmap.h"
 #include "edit/ops.h"
@@ -397,6 +398,17 @@ bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* er
     return ok;
 }
 
+bool MayWriteMapFile(const std::wstring& path, std::string* why) {
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+    const bool json = ext == L".json";
+    // The two forms WriteMapDocument writes: JSON with a "map_source" key, CSV that begins "# plugin: ".
+    return MayWriteSideFile(path, {}, [&](const std::string& head) {
+        return head.empty() || (json ? head[0] == '{' && head.find("\"map_source\"") != std::string::npos
+                                     : head.compare(0, 10, "# plugin: ") == 0);
+    }, why);
+}
+
 bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::string* error) {
     std::filesystem::path base(path);
     std::wstring ext = base.extension().wstring();
@@ -408,6 +420,13 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
     if (InGameFolder(jsonPath.wstring()) || InGameFolder(csvPath.wstring())) {
         *error = std::string("refused: the FormID map document ") + kGameFolderRefusal;
         return false;
+    }
+    for (const auto& p : {jsonPath, csvPath}) {
+        std::string why;
+        if (!MayWriteMapFile(p.wstring(), &why)) {
+            *error = "refused: " + why + "; give --map-doc <file>";
+            return false;
+        }
     }
 
     size_t renumbered = 0, notPlaced = 0;

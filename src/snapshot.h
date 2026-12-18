@@ -51,6 +51,16 @@ bool ResolveOutPath(const std::wstring& out, const std::wstring& outputDir, cons
 // would be the database itself).
 std::wstring StatsPath(const std::wstring& db);
 
+// The second place, when a file that is not the database's stats file is at StatsPath: .stats.txt instead of the
+// database's extension.
+std::wstring StatsFallbackPath(const std::wstring& db);
+
+// Where the stats file of `db` goes: StatsPath, else StatsFallbackPath. Neither may be an input of the run or an existing
+// file other than a stats file of this database (first line "file: <name of db>", second "kind: ..."). *note says why the
+// first place was passed over ("" when it was not). False with *error when neither can be written.
+bool ChooseStatsPath(const std::wstring& db, const std::vector<std::wstring>& inputs, std::wstring* path, std::string* note,
+                     std::string* error);
+
 // ---------------------------------------------------------------- the size limit of the output folder
 
 // Sends one file to the Recycle Bin. False with *why when it cannot go (never deletes it for good). Tests pass a fake.
@@ -107,13 +117,14 @@ struct StatsInput {
     std::vector<std::string> phases;  // the progress lines of the build ("[  1.23s] committed")
     std::vector<std::string> comments;
     const PruneResult* pruned = nullptr;
+    std::vector<std::wstring> inputs;  // files the run read or was given: never written over
 };
 
 // The stats text (reads the database with one read connection, after the commit). False with *error when the database
 // cannot be read.
 bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error);
 
-// BuildStatsText, written to StatsPath(in.db).
-bool WriteStatsFile(const StatsInput& in, std::wstring* written, std::string* error);
+// BuildStatsText, written where ChooseStatsPath says; *note as there.
+bool WriteStatsFile(const StatsInput& in, std::wstring* written, std::string* error, std::string* note = nullptr);
 
 }  // namespace skqe

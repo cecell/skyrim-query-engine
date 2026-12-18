@@ -10,6 +10,7 @@
 // input is echoed after its prompt so the output reads as a transcript; with stdout not a console, plain text.
 // State: edit_history.jsonl (inputs) and edit_settings.json (answers kept for questions) in the dbq state folder.
 #include "edit_menu.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 
@@ -936,6 +937,10 @@ void Menu::Save(const std::string& arg, bool* eof) {
     std::error_code ec;
     const fs::path out = Normalised(Wd(arg));
     const fs::path input = Normalised(o_.plugin);
+    if (fs::exists(out, ec) && skqe::IsLoadOrderFileName(out.wstring())) {
+        Refuse("refused: " + N(out.wstring()) + " is a load order file", eof);
+        return;
+    }
     // The input by file identity (a hard link is the input too).
     const bool sameFile = fs::exists(out, ec) && fs::equivalent(out, input, ec);
     if (sameFile && !o_.overwrite) {
@@ -1102,6 +1107,10 @@ void Menu::Ops(const std::string& arg, bool* eof) {
     std::string why;
     if (!GuardOutput(Wd(arg), o_.data, &why)) {
         Refuse(why, eof);
+        return;
+    }
+    if (std::string cannot; !skqe::MayWriteReport(Normalised(Wd(arg)).wstring(), {o_.plugin}, &cannot)) {
+        Refuse("refused: " + cannot, eof);
         return;
     }
     std::ofstream f(Normalised(Wd(arg)), std::ios::binary | std::ios::trunc);

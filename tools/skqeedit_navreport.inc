@@ -112,7 +112,7 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
         fprintf(stderr, "usage: skqe-w navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]\n");
         return 2;
     }
-    if (!GuardedOutput("navmesh-world --csv", csvPath)) return 2;
+    if (!GuardedReport("navmesh-world --csv", csvPath)) return 2;
     skqe::PatternCatalog cat;
     if (!LoadCatalogOnly(&cat)) return 2;
     std::vector<std::wstring> paths, dirs;

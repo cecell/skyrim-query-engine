@@ -1,5 +1,6 @@
 // skqe corpus: see corpus.h.
 #include "corpus.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 #include "platform/sqlite_open.h"
@@ -411,6 +412,10 @@ bool CorpusListFiles(const std::wstring& in, const std::wstring& reference, bool
 CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalog& catalog) {
     CorpusBuildResult res;
     auto t0 = std::chrono::steady_clock::now();
+    if (std::string why; !MayBuildDatabase(opt.out, {L".partial"}, {}, &why)) {
+        res.error = why + "; nothing was written";
+        return res;
+    }
 
     // The files: reference plugins first, then the corpus by path.
     std::vector<Job> jobs;

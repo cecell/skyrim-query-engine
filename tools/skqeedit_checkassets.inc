@@ -451,6 +451,7 @@ int CmdCheckAssets(const std::vector<std::wstring>& args) {
                 return 2;
             }
         }
+        if (!GuardedReport("check-assets --csv", csvPath)) return 2;
     }
     if (dbMode) {
         lopt.tiers = opt.tiers;

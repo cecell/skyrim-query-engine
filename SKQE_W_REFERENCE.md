@@ -35,7 +35,9 @@ skqe-w ops                                                       every op with a
 - Never writes into a game's Data folder (any `Skyrim Special Edition\Data`, or the `Data` beside `SkyrimSE.exe`, and
   below it) or into the game's folder itself (beside `SkyrimSE.exe`; its other subfolders, such as an MO2 instance,
   are fine), and never replaces its input. The same rule covers every file it writes: string tables, FormID map
-  documents, `--csv` reports, `rebuild --out-dir`.
+  documents, `--csv` reports, `rebuild --out-dir`. A report (`--csv`, `--report`) is never written over an input, a plugin, an archive
+  or a load order file; a file with a name the command makes itself (tables in an output folder, map documents, plan files) replaces
+  only the command's own earlier one; `rebuild` keeps an existing plugin in `--out-dir` unless `--overwrite`.
 
 ## Ops
 

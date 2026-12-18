@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 #include "platform/fs.h"
@@ -71,6 +72,16 @@ Value Load() { return Load(FilePath()); }
 
 // Sets (empty value: removes) each key in `path`, keeping every other key; the caller holds g_lock.
 bool Update(const std::wstring& path, const std::vector<std::pair<std::string, std::string>>& changes, std::string* error) {
+    // --settings can name any file: one that is not a settings file is never rewritten.
+    std::string why;
+    const auto isSettings = [](const std::string& head) {
+        const size_t at = head.find_first_not_of(" \t\r\n\xEF\xBB\xBF");
+        return at == std::string::npos || head[at] == '{';
+    };
+    if (!MayWriteSideFile(path, {}, isSettings, &why) || !MayWriteSideFile(path + L".tmp", {}, isSettings, &why)) {
+        *error = why;
+        return false;
+    }
     Value v = Load(path);
     Value out = Value::Map();  // the other keys as they were, in file order
     for (const auto& kv : v.Members()) {

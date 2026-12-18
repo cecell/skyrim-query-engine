@@ -12,6 +12,7 @@
 
 #include "edit/eslify.h"
 #include "edit/journal.h"
+#include "side_files.h"
 
 namespace skqe::edit {
 namespace {
@@ -825,6 +826,8 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
         } else {
             std::error_code ec;
             if (InGameFolder(planOut)) return bad(kGameFolderRefusal);
+            if (std::string why; !MayWriteReport(planOut, {output.empty() ? std::wstring() : platform::FromUtf8(output.c_str())}, &why))
+                return bad("refused: " + why);
             if (fs::exists(planOut, ec) && !overwrite) return bad("refused: " + Utf8Of(planOut) + " exists (--overwrite to replace it)");
             std::ofstream o(skqe::platform::FsPath(planOut), std::ios::binary | std::ios::trunc);
             o.write(text.data(), static_cast<std::streamsize>(text.size()));

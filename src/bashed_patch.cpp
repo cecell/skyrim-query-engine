@@ -1,6 +1,7 @@
 #include "platform/platform.h"
 #include "platform/fs.h"
 #include "bashed_patch.h"
+#include "side_files.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1354,13 +1355,20 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
 
     std::error_code ec;
     skqe::pfs::create_directories(outDir, ec);
+    const std::string slotsHeader = "key,type,edid,importer,tag,field,bit,state,source,winner_plugin,winner_value,predicted_value,patch_value,note";
+    const std::string recsHeader = "key,type,edid,in_patch,predicted,winner_plugin,predicted_importers,patch_importers";
+    if (std::string why; !MayWriteTable((fs::path(outDir) / L"slots.csv").wstring(), slotsHeader, &why) ||
+                         !MayWriteTable((fs::path(outDir) / L"records.csv").wstring(), recsHeader, &why)) {
+        res->error = why;
+        return false;
+    }
     std::ofstream slots(fs::path(outDir) / L"slots.csv", std::ios::binary), recs(fs::path(outDir) / L"records.csv", std::ios::binary);
     if (!slots || !recs) {
         res->error = "cannot write into the output folder";
         return false;
     }
-    slots << "key,type,edid,importer,tag,field,bit,state,source,winner_plugin,winner_value,predicted_value,patch_value,note\n";
-    recs << "key,type,edid,in_patch,predicted,winner_plugin,predicted_importers,patch_importers\n";
+    slots << slotsHeader << "\n";
+    recs << recsHeader << "\n";
 
     std::map<std::string, size_t> lo;
     for (size_t i = 0; i < cfg.loadOrder.size(); ++i) lo[Lower(cfg.loadOrder[i])] = i;

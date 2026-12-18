@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "settings.h"
+#include "side_files.h"
 #include "snapshot.h"
 
 namespace snaptest {
@@ -755,6 +756,168 @@ void TestCli(const fs::path& tmp) {
     }
 }
 
+// ---------------------------------------------------------------- never over a file the command did not write
+
+void PutFile(const fs::path& p, const std::string& text) {
+    std::ofstream f(p, std::ios::binary);
+    f << text;
+}
+
+void TestSideFileRules(const fs::path& tmp) {
+    const fs::path d = tmp / "sidefiles";
+    tfs::create_directories(d / "sub");
+    const fs::path list = d / "plugins.txt";
+    PutFile(list, "*X.esp\n");
+    std::string why;
+
+    // One file under other spellings.
+    CHECK(skqe::SameFilePath(list.wstring(), (d / "sub" / ".." / "plugins.txt").wstring()));
+    CHECK(skqe::SameFilePath((d / "new.db").wstring(), (d / "sub" / ".." / "new.db").wstring()));
+    CHECK(!skqe::SameFilePath(list.wstring(), (d / "other.txt").wstring()));
+    std::error_code ec;
+    std::filesystem::create_hard_link(list, d / "hard.txt", ec);
+    if (!ec) CHECK(skqe::SameFilePath(list.wstring(), (d / "hard.txt").wstring()));
+#ifdef _WIN32
+    CHECK(skqe::SameFilePath(list.wstring(), (d / "PLUGINS.TXT").wstring()));
+    CHECK(skqe::SameFilePath((d / "New.db").wstring(), (d / "new.DB").wstring()));
+#endif
+
+    // The stats file: nothing there, or the database's own stats file.
+    const std::wstring db = (d / "plugins.db").wstring();
+    std::wstring path;
+    std::string note;
+    CHECK(skqe::ChooseStatsPath(db, {}, &path, &note, &why) && path == (d / "plugins.stats.txt").wstring());
+    CHECK(Has(note, "plugins.txt exists and was not written by this command"));
+    PutFile(d / "a.txt", "file: a.db\nkind: plugin\n");
+    CHECK(skqe::ChooseStatsPath((d / "a.db").wstring(), {}, &path, &note, &why) && path == (d / "a.txt").wstring() && note.empty());
+    // ... CRLF (an editor saved it), but not another database's, not a "file:" line alone, and not an input.
+    PutFile(d / "a.txt", "file: a.db\r\nkind: plugin\r\n");
+    CHECK(skqe::ChooseStatsPath((d / "a.db").wstring(), {}, &path, &note, &why) && path == (d / "a.txt").wstring());
+    CHECK(skqe::ChooseStatsPath((d / "a.db").wstring(), {(d / "a.txt").wstring()}, &path, &note, &why) && path == (d / "a.stats.txt").wstring() &&
+          Has(note, "is an input of this run"));
+    for (const char* other : {"file: b.db\nkind: plugin\n", "file: a.db\nmy notes\n", "file: a.db", "*X.esp\n"}) {
+        PutFile(d / "a.txt", other);
+        CHECK(skqe::ChooseStatsPath((d / "a.db").wstring(), {}, &path, &note, &why) && path == (d / "a.stats.txt").wstring());
+    }
+    // Both taken: none.
+    PutFile(d / "plugins.stats.txt", "mine\n");
+    CHECK(!skqe::ChooseStatsPath(db, {}, &path, &note, &why) && Has(why, "not written: ") && Has(why, "plugins.stats.txt exists"));
+
+    // Databases.
+    CHECK(!skqe::MayWriteDatabase(list.wstring(), {}, &why) && Has(why, "is not a database"));
+    CHECK(!skqe::MayWriteDatabase(list.wstring(), {(d / "sub" / ".." / "plugins.txt").wstring()}, &why) && Has(why, "is an input of this run"));
+    CHECK(skqe::MayWriteDatabase((d / "none.db").wstring(), {}, &why));
+    PutFile(d / "empty.db", "");
+    PutFile(d / "zeros.db", std::string(4096, '\0'));
+    PutFile(d / "sql.db", std::string("SQLite format 3\0", 16) + "rest");
+    for (const char* ok : {"empty.db", "zeros.db", "sql.db"}) CHECK(skqe::MayWriteDatabase((d / ok).wstring(), {}, &why));
+
+    // Reports named on the command line: any other file is replaced, as asked.
+    PutFile(d / "old.csv", "a,b\n");
+    PutFile(d / "some.esp", "TES4....");
+    PutFile(d / "some.bsa", std::string("BSA\0....", 8));
+    CHECK(skqe::MayWriteReport((d / "old.csv").wstring(), {}, &why));
+    CHECK(skqe::MayWriteReport((d / "none.csv").wstring(), {}, &why));
+    CHECK(!skqe::MayWriteReport((d / "old.csv").wstring(), {(d / "old.csv").wstring()}, &why) && Has(why, "is an input"));
+    CHECK(!skqe::MayWriteReport(list.wstring(), {}, &why) && Has(why, "is a load order file"));
+    CHECK(!skqe::MayWriteReport((d / "some.esp").wstring(), {}, &why) && Has(why, "is a plugin or an archive"));
+    CHECK(!skqe::MayWriteReport((d / "some.bsa").wstring(), {}, &why));
+
+    // Tables in an output folder: the header says whose it is.
+    CHECK(skqe::MayWriteTable((d / "none.csv").wstring(), "a,b", &why) && skqe::MayWriteTable((d / "old.csv").wstring(), "a,b", &why));
+    CHECK(!skqe::MayWriteTable((d / "old.csv").wstring(), "a,b,c", &why) && Has(why, "was not written by this command"));
+}
+
+// The command line: `build-db --out plugins.db --load-order plugins.txt` beside the load order, and the like.
+void TestCliOverwrite(const fs::path& tmp) {
+    const fs::path skqe = fs::path(skqe::platform::ExePath()).parent_path() / (std::wstring(L"skqe") + ::skqe::platform::kExeSuffix);
+    if (!tfs::exists(skqe)) return;  // TestCli has said it
+    const fs::path work = tmp / "overwrite";
+    tfs::create_directories(work);
+    ScopedEnv home(L"SKQE_SETTINGS_DIR", (work / "settings_stand_in").wstring());
+    ScopedEnv noStamp(L"SKQE_BUILD_STAMP", L"", false);
+    ScopedEnv local(L"LOCALAPPDATA", (work / "localappdata").wstring());
+    const Tiny t = MakeTiny(tmp, "overwrite_tiny");
+    const std::wstring data = L"--data " + Q(t.data);
+    const std::string kList = "# my load order\n*X.esp\n";
+    const fs::path list = work / "plugins.txt";
+    PutFile(list, kList);
+    const std::wstring dl = data + L" --load-order " + Q(list);
+
+    // The reported loss: the stats file of plugins.db is plugins.txt, the load order.
+    const fs::path db = work / "plugins.db";
+    Run r = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(db) + L" --diagnostic", work);
+    CHECK(r.code == 0 && ReadAll(list) == kList);
+    CHECK(Has(ReadAll(work / "plugins.stats.txt"), "file: plugins.db\n"));
+    CHECK(Has(r.output, "stats: ") && Has(r.output, "plugins.stats.txt (") && Has(r.output, "plugins.txt is an input of this run"));
+    // Again: its own stats file is replaced.
+    r = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(db) + L" --diagnostic --comment again --quiet", work);
+    CHECK(r.code == 0 && ReadAll(list) == kList && Has(ReadAll(work / "plugins.stats.txt"), "# comments\nagain\n"));
+    // Both names taken: none written, said, the build still succeeds.
+    PutFile(work / "plugins.stats.txt", "mine\n");
+    r = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(db) + L" --diagnostic --quiet", work);
+    CHECK(r.code == 0 && ReadAll(list) == kList && ReadAll(work / "plugins.stats.txt") == "mine\n");
+    CHECK(Has(r.output, "build-db: stats file: not written: "));
+
+    // --out that is the load order, or any other file that is not a database: refused before anything is written.
+    for (const char* command : {"build-db", "build-assets"}) {
+        const std::wstring c = skqe::platform::FromUtf8(command);
+        r = RunSkqe(skqe, c + L" " + dl + L" --out " + Q(list), work);
+        CHECK(r.code != 0 && ReadAll(list) == kList && Has(r.output, "nothing was written"));
+        r = RunSkqe(skqe, c + L" " + data + L" --out " + Q(t.data / "X.esp"), work);
+        CHECK(r.code != 0 && Has(r.output, "is not a database"));
+        const fs::path temp = work / (std::string(command) + ".db.building");
+        PutFile(temp, "notes\n");
+        r = RunSkqe(skqe, c + L" " + dl + L" --out " + Q(work / (std::string(command) + ".db")), work);
+        CHECK(r.code != 0 && ReadAll(temp) == "notes\n" && !tfs::exists(work / (std::string(command) + ".db")));
+    }
+    CHECK(!tfs::exists(work / "plugins.txt.building") && !tfs::exists(work / "plugins.txt.early"));
+    const fs::path corpusOut = work / "corpus.txt";
+    PutFile(corpusOut, "notes\n");
+    r = RunSkqe(skqe, L"corpus build --in " + Q(t.data) + L" --out " + Q(corpusOut), work);
+    CHECK(r.code != 0 && ReadAll(corpusOut) == "notes\n");
+
+    // A settings file that is not one.
+    r = RunSkqe(skqe, L"settings set diagnostic on --settings " + Q(list), work);
+    CHECK(r.code != 0 && ReadAll(list) == kList);
+
+    // Text outputs never go onto an input, a plugin or a load order.
+    const std::string esp = ReadAll(t.data / "X.esp");
+    r = RunSkqe(skqe, L"export " + Q(t.data / "X.esp") + L" --type WEAP --out " + Q(t.data / "X.esp"), work);
+    CHECK(r.code == 2 && ReadAll(t.data / "X.esp") == esp && Has(r.output, "export --out: refused: "));
+    r = RunSkqe(skqe, L"export --load-order " + Q(list) + L" " + data + L" --type WEAP --out " + Q(list), work);
+    CHECK(r.code == 2 && ReadAll(list) == kList);
+    r = RunSkqe(skqe, L"info " + Q(t.data / "X.esp") + L" --out " + Q(list), work);
+    CHECK(r.code == 2 && ReadAll(list) == kList && Has(r.output, "is a load order file"));
+    r = RunSkqe(skqe, L"bash-tags " + Q(t.data / "X.esp") + L" " + data + L" --out " + Q(list), work);
+    CHECK(r.code == 2 && ReadAll(list) == kList);
+    r = RunSkqe(skqe, L"info " + Q(t.data / "X.esp") + L" --out " + Q(work / "info.txt"), work);
+    CHECK(r.code == 0 && tfs::exists(work / "info.txt"));
+
+    // dump-strings names its files after the plugin.
+    const fs::path dump = work / "dump";
+    tfs::create_directories(dump);
+    PutFile(dump / "X.strings.json", "{\"mine\": 1}\n");
+    r = RunSkqe(skqe, L"dump-strings " + Q(t.data / "X.esp") + L" --out-dir " + Q(dump), work);
+    CHECK(r.code != 0 && ReadAll(dump / "X.strings.json") == "{\"mine\": 1}\n" && !tfs::exists(dump / "X.strings_by_form.json"));
+    tfs::remove(dump / "X.strings.json");
+    r = RunSkqe(skqe, L"dump-strings " + Q(t.data / "X.esp") + L" --out-dir " + Q(dump), work);
+    CHECK(r.code == 0);
+    r = RunSkqe(skqe, L"dump-strings " + Q(t.data / "X.esp") + L" --out-dir " + Q(dump), work);
+    CHECK(r.code == 0);  // its own files are replaced
+    // ... with texts in them too (WEAP "XW" has an editor ID only, so a plugin with a name is made).
+    const fs::path named = work / "Named.esp";
+    {
+        const Bytes b = Header({}).add(Group("WEAP", 0, Rec("WEAP", 0x00000801, Sub("EDID", Zstring("N")).add(Sub("FULL", Zstring("A name"))))));
+        std::ofstream f(named, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(b.b.data()), static_cast<std::streamsize>(b.size()));
+    }
+    for (int i = 0; i < 2; ++i) {
+        r = RunSkqe(skqe, L"dump-strings " + Q(named) + L" --out-dir " + Q(dump), work);
+        CHECK(r.code == 0 && Has(ReadAll(dump / "Named.strings.json"), "A name"));
+    }
+}
+
 void RunAll(const fs::path& tmp) {
     skqe::SetSettingsFileOverride(L"");
     const bool trace = getenv("SKQE_TEST_TRACE") != nullptr;
@@ -769,6 +932,8 @@ void RunAll(const fs::path& tmp) {
     step("prune", [&] { TestPrune(tmp); });
     step("stats text", [&] { TestStatsText(tmp); });
     step("command line", [&] { TestCli(tmp); });
+    step("side file rules", [&] { TestSideFileRules(tmp); });
+    step("command line, overwrite", [&] { TestCliOverwrite(tmp); });
 }
 
 }  // namespace snaptest

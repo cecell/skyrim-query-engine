@@ -1,4 +1,5 @@
 #include "profile.h"
+#include "side_files.h"
 
 #include "platform/platform.h"
 #include "platform/fs.h"
@@ -1019,7 +1020,8 @@ std::string Num(double d) {
 
 struct Table {
     FILE* f = nullptr;
-    bool Open(const fs::path& p, const char* header) {
+    bool Open(const fs::path& p, const char* header, std::string* why) {
+        if (!MayWriteTable(p.wstring(), header, why)) return false;
         f = platform::OpenFile(p, "wb");
         if (!f) return false;
         fputs(header, f);
@@ -1052,8 +1054,9 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
     skqe::pfs::create_directories(dir, ec);
     const std::wstring sfx = suffix.empty() ? L"" : L"." + std::wstring(suffix.begin(), suffix.end());
     auto open = [&](Table& t, const wchar_t* name, const char* header) {
-        if (impl_->error.empty() && !t.Open(fs::path(dir) / (std::wstring(name) + sfx + L".csv"), header))
-            impl_->error = "cannot write " + Narrow(name) + ".csv in " + Narrow(dir);
+        std::string why;
+        if (impl_->error.empty() && !t.Open(fs::path(dir) / (std::wstring(name) + sfx + L".csv"), header, &why))
+            impl_->error = why.empty() ? "cannot write " + Narrow(name) + ".csv in " + Narrow(dir) : why;
     };
     open(impl_->plugins, L"plugins",
          "plugin,path,size,esm,esl,localized,error,masters,masters_bethesda,masters_cc,masters_mod,masters_missing,masters_ambiguous,"

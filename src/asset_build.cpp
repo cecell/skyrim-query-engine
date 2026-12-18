@@ -1,4 +1,6 @@
 #include "asset_build.h"
+#include "settings.h"
+#include "side_files.h"
 #include "staging_find.h"
 
 #include "platform/platform.h"
@@ -2054,6 +2056,11 @@ UPDATE files SET is_winner = 1 WHERE file_id IN (
 }  // namespace
 
 int BuildAssets(const AssetOptions& opt, std::string* error) {
+    // Before anything is written: the database and its temp file never replace a file that is not a database.
+    if (std::string why; !MayBuildDatabase(opt.out, {L".building"}, {opt.loadOrderFile, SettingsFile()}, &why)) {
+        *error = why + "; nothing was written";
+        return 1;
+    }
     Log say;
     say.quiet = opt.quiet;
     say.sink = opt.phaseLog;

@@ -88,6 +88,8 @@ bool ParseHexId(const std::string& s, uint32_t* out);
 bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* error);
 
 // Writes `<stem>.json` and `<stem>.csv` for `path` (either extension, or none). Replaces both.
+// May a map document's .json or .csv be written at `path`? Only over nothing or an earlier map document.
+bool MayWriteMapFile(const std::wstring& path, std::string* why);
 bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::string* error);
 
 // Two renumberings of one plugin in one run (apply-map, change-formid) make one map: the input's IDs to the

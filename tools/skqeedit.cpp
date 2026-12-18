@@ -39,6 +39,7 @@
 #include "profile.h"
 #include "patch_decisions.h"
 #include "bashed_patch.h"
+#include "side_files.h"
 #include "bash_tags_run.h"
 #include "asset_check.h"
 #include "asset_build.h"
@@ -107,6 +108,22 @@ bool GuardedOutputFolder(const char* what, const std::wstring& folder) {
     return GuardedOutput(what, (fs::path(folder) / L"x").wstring());
 }
 
+std::vector<std::wstring> g_args;  // the command's arguments: what a report is checked against (GuardedReport)
+
+// A report named on the command line (--csv, --report): GuardedOutput, and never over an input of the run, a plugin, an
+// archive or a load order file (src/side_files.h).
+bool GuardedReport(const char* what, const std::wstring& path) {
+    if (path.empty()) return true;
+    if (!GuardedOutput(what, path)) return false;
+    size_t at = g_args.size();
+    for (size_t i = 1; i < g_args.size(); ++i)
+        if (g_args[i] == path && g_args[i - 1].compare(0, 2, L"--") == 0) at = i;
+    std::string why;
+    if (skqe::MayWriteReport(path, skqe::OtherArgs(g_args, at), &why)) return true;
+    fprintf(stderr, "%s: refused: %s; nothing was written\n", what, why.c_str());
+    return false;
+}
+
 int CmdRoundTrip(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     std::wstring csvPath;
@@ -122,7 +139,7 @@ int CmdRoundTrip(const std::vector<std::wstring>& args) {
         fprintf(stderr, "roundtrip: no plugins given\n");
         return 2;
     }
-    if (!GuardedOutput("roundtrip --csv", csvPath)) return 2;
+    if (!GuardedReport("roundtrip --csv", csvPath)) return 2;
     uint64_t start, stop;  // milliseconds
     start = skqe::platform::TickMs();
     std::vector<RoundTripResult> results(files.size());
@@ -305,7 +322,7 @@ int CmdMasterCheck(const std::vector<std::wstring>& args) {
         if (args[i] == L"--csv" && i + 1 < args.size()) csvPath = args[++i];
         else Collect(args[i], &files);
     }
-    if (!GuardedOutput("mastercheck --csv", csvPath)) return 2;
+    if (!GuardedReport("mastercheck --csv", csvPath)) return 2;
     skqe::PatternCatalog cat;
     EditData data;
     std::string text, err;
@@ -530,6 +547,15 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
         if (!r.mapApplied) continue;
         const MapApplied& a = *r.mapApplied;
         std::filesystem::path existing = MapDocJson(MapDocPathOf(o, a));
+        std::filesystem::path table = existing;
+        table.replace_extension(L".csv");
+        for (const auto& file : {existing, table}) {
+            std::string cannot;
+            if (!skqe::edit::MayWriteMapFile(file.wstring(), &cannot)) {
+                *why = "refused: " + cannot + ": move it away or give --map-doc <file>. Nothing was written.";
+                return true;
+            }
+        }
         std::error_code ec;
         if (!std::filesystem::exists(existing, ec)) continue;
         MapDocument old;
@@ -2223,7 +2249,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         puts("fix: nothing to fix");
         return 0;
     }
-    if (!GuardedOutput("check --csv", csvPath)) return 2;
+    if (!GuardedReport("check --csv", csvPath)) return 2;
     if (std::vector<std::string> unknown = UnknownCheckCodes(codes); !unknown.empty()) {
         std::string list;
         for (const auto& c : unknown) list += (list.empty() ? "" : ", ") + c;
@@ -2854,7 +2880,8 @@ was not asked to change as it was.
       group first, every master before its dependents). --load-order orders the
       masters that don't depend on one another as in that plugins.txt.
   skqe-w rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N]
-                   [--csv out.csv] [--keep-all] [--no-compare] [--patterns patterns.json]
+                   [--csv out.csv] [--keep-all] [--no-compare] [--overwrite] [--patterns patterns.json]
+      An existing file in --out-dir is kept (cause output_exists) unless --overwrite; the source plugin is never replaced.
       Plugins written back from a skqe build-db --with rebuild database, smallest
       first (--smallest N of them, skipping --offset N; --name for one), each
       compared with its original at three levels. A rebuild identical in bytes is
@@ -2989,6 +3016,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
     std::string only;
     int limit = 0, offset = 0;
     bool keepAll = false, noCompare = false;
+    bool overwrite = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         auto next = [&]() -> std::wstring { return i + 1 < args.size() ? args[++i] : std::wstring(); };
@@ -3000,6 +3028,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         else if (a == L"--smallest") limit = skqe::platform::WToI(next().c_str());
         else if (a == L"--offset") offset = skqe::platform::WToI(next().c_str());
         else if (a == L"--keep-all") keepAll = true;
+        else if (a == L"--overwrite") overwrite = true;
         else if (a == L"--no-compare") noCompare = true;
         else {
             fprintf(stderr, "rebuild: unknown option %ls\n", PW(a));
@@ -3007,11 +3036,11 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         }
     }
     if (db.empty() || outDir.empty()) {
-        fprintf(stderr, "usage: skqe-w rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N] [--csv out.csv] [--keep-all] [--no-compare]\n");
+        fprintf(stderr, "usage: skqe-w rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N] [--csv out.csv] [--keep-all] [--no-compare] [--overwrite]\n");
         return 2;
     }
     if (patterns.empty()) patterns = ExeDir() + L"\\patterns.json";
-    if (!GuardedOutput("rebuild --out-dir", outDir + L"\\x.esp") || !GuardedOutput("rebuild --csv", csvPath)) return 2;
+    if (!GuardedOutput("rebuild --out-dir", outDir + L"\\x.esp") || !GuardedReport("rebuild --csv", csvPath)) return 2;
     std::error_code ec;
     fs::create_directories(outDir, ec);
     Rebuilder rb;
@@ -3042,7 +3071,12 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         const bool built = rb.Build(p, &out, &why);
         std::wstring target = outDir + L"\\" + fs::path(std::wstring(p.path)).filename().wstring();
         int64_t rebuiltSize = -1;
-        if (!built) {
+        // Never the plugin it was built from; another existing file only with --overwrite.
+        const bool isSource = skqe::SameFilePath(target, p.path);
+        if (isSource || (!overwrite && fs::exists(target, ec))) {
+            cause = isSource ? "output_is_source" : "output_exists";
+            detail = isSource ? "the output is the plugin it is rebuilt from: left as it is" : "exists: left as it is (--overwrite replaces it)";
+        } else if (!built) {
             cause = "rebuild_failed";
             detail = why;
         } else {
@@ -3187,6 +3221,19 @@ int SkqeWMain(int argc, wchar_t** argv) {
         }
     }
     if (!NormalisePathArgs(&args)) return 2;
+    g_args = args;
+    // A saved plugin never goes over a file the run reads, --overwrite or not.
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] != L"--out") continue;
+        for (size_t k = 0; k + 1 < args.size(); ++k) {
+            const std::wstring& flag = args[k];
+            if ((flag == L"--load-order" || flag == L"--ops" || flag == L"--db" || flag == L"--patterns" || flag == L"--list" || flag == L"--plugins") &&
+                skqe::SameFilePath(args[i + 1], args[k + 1])) {
+                fprintf(stderr, "%ls --out %ls: refused: it is the file given as %ls; nothing was written\n", PW(cmd), PW(args[i + 1]), PW(flag));
+                return 2;
+            }
+        }
+    }
     if (cmd == L"roundtrip") return CmdRoundTrip(args);
     if (cmd == L"selfcheck") return CmdSelfCheck(args);
     if (cmd == L"mastercheck") return CmdMasterCheck(args);

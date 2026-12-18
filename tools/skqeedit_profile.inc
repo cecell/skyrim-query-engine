@@ -158,7 +158,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
                         "                        [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <file>]\n");
         return 2;
     }
-    if (!GuardedOutput("profile --out", out) || !GuardedOutput("profile --bash-tags-csv", tagsCsv)) return 2;
+    if (!GuardedOutput("profile --out", out) || !GuardedReport("profile --bash-tags-csv", tagsCsv)) return 2;
     FILE* tagsOut = nullptr;
     if (!tagsCsv.empty()) {
         if (!(tagsOut = skqe::platform::OpenFile(std::filesystem::path(tagsCsv), "wb"))) {

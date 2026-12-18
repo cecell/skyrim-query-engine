@@ -48,7 +48,7 @@ int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
         fprintf(stderr, "usage: skqe-w eslify check-headers --data <Data> [--load-order plugins.txt] [--all-plugins] [--csv <file>]\n");
         return 2;
     }
-    if (!GuardedOutput("--csv", csvPath)) return 2;
+    if (!GuardedReport("eslify check-headers --csv", csvPath)) return 2;
     skqe::PatternCatalog cat;
     {
         std::string text, err;

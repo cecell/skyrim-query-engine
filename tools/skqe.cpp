@@ -52,6 +52,7 @@
 
 #include "../src/asset_build.h"
 #include "../src/asset_search.h"
+#include "../src/side_files.h"
 #include "../src/bash_tags_run.h"
 #include "../src/invalid_refs.h"
 #include "../src/db_build.h"
@@ -982,8 +983,9 @@ STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
   --diagnostic / --no-diagnostic
                            write (or not) the stats file for this run; default: the
                            diagnostic setting (off). The stats file has the database's
-                           name with .txt, next to it: skqe version and commit, command
-                           line, settings file, inputs, threads, total and per-phase
+                           name with .txt, next to it (.stats.txt when that file is
+                           not an earlier stats file of this database): skqe version
+                           and commit, command line, settings file, inputs, threads, total and per-phase
                            times, file size, every table with its row count, total
                            rows, indexes, what was moved to the Recycle Bin, comments.
   --comment <text>         a line for the stats file's comments (repeatable).
@@ -1354,8 +1356,9 @@ STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
   --diagnostic / --no-diagnostic
                            write (or not) the stats file for this run; default: the
                            diagnostic setting (off). The stats file has the database's
-                           name with .txt, next to it: skqe version and commit, command
-                           line, settings file, inputs, threads, total and per-phase
+                           name with .txt, next to it (.stats.txt when that file is
+                           not an earlier stats file of this database): skqe version
+                           and commit, command line, settings file, inputs, threads, total and per-phase
                            times, file size, every table with its row count, total
                            rows, indexes, what was moved to the Recycle Bin, comments.
   --comment <text>         a line for the stats file's comments (repeatable).
@@ -1873,6 +1876,21 @@ int DbCommand(int argc, wchar_t** argv) {
 // ---------------------------------------------------------------- standard snapshots (src/snapshot.h)
 
 std::string gCommandLine;  // as typed, for the stats file
+std::vector<std::wstring> gArguments;  // the arguments as given: what an output is checked against
+
+// --out of a command: false, said, when writing it would replace an input of the run (src/side_files.h).
+bool OutputAllowed(const char* cmd, const std::wstring& out) {
+    if (out.empty()) return true;
+    size_t at = gArguments.size();
+    for (size_t i = 1; i < gArguments.size(); ++i)
+        if (gArguments[i] == out && gArguments[i - 1] == L"--out") at = i;
+    std::vector<std::wstring> inputs = OtherArgs(gArguments, at);
+    inputs.push_back(SettingsFile());
+    std::string why;
+    if (MayWriteReport(out, inputs, &why)) return true;
+    fprintf(stderr, "%s --out: refused: %s; nothing was written\n", cmd, why.c_str());
+    return false;
+}
 
 struct SnapshotFlags {
     std::string desc, stamp;
@@ -1935,7 +1953,7 @@ int BeginSnapshot(const char* cmd, const char* kind, const SnapshotFlags& f, boo
 
 // After a successful build: the output folder's size limit, then the stats file in diagnostic mode.
 void FinishSnapshot(const char* cmd, const SnapshotRun& run, const SnapshotFlags& f, const std::wstring& db, const std::vector<std::string>& lines,
-                    int threads, double seconds, bool quiet) {
+                    int threads, double seconds, bool quiet, const std::vector<std::wstring>& inputs) {
     PruneResult pruned;
     const long long limit = OutputMaxBytes();
     const std::wstring dir = WidenUtf8(GetSetting("output.dir"));
@@ -1969,9 +1987,13 @@ void FinishSnapshot(const char* cmd, const SnapshotRun& run, const SnapshotFlags
     in.phases = run.phases;
     in.comments = f.comments;
     in.pruned = &pruned;
-    std::string err;
+    in.inputs = gArguments;
+    in.inputs.push_back(SettingsFile());
+    in.inputs.insert(in.inputs.end(), inputs.begin(), inputs.end());
+    std::string err, note;
     std::wstring written;
-    if (!WriteStatsFile(in, &written, &err)) fprintf(stderr, "%s: stats file: %s\n", cmd, err.c_str());
+    if (!WriteStatsFile(in, &written, &err, &note)) fprintf(stderr, "%s: stats file: %s\n", cmd, err.c_str());
+    else if (!note.empty()) fprintf(stderr, "stats: %s (%s)\n", Utf8(written).c_str(), note.c_str());
     else if (!quiet) fprintf(stderr, "stats: %s\n", Utf8(written).c_str());
 }
 
@@ -2068,7 +2090,7 @@ int BuildDbCommand(int argc, wchar_t** argv) {
                                       "load order file: " + (!opt.plugins.empty()       ? std::string("(--plugins)")
                                                              : !opt.loadOrderFile.empty() ? Utf8(opt.loadOrderFile)
                                                                                           : std::string("(every plugin in the Data folder)"))};
-    FinishSnapshot("build-db", run, snap, opt.out, lines, opt.threads, SecondsSince(t0), opt.quiet);
+    FinishSnapshot("build-db", run, snap, opt.out, lines, opt.threads, SecondsSince(t0), opt.quiet, {opt.loadOrderFile, opt.patterns});
     return 0;
 }
 
@@ -2425,7 +2447,7 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
     if (!opt.staging.empty()) lines.push_back("staging: " + Utf8(opt.staging));
     if (!opt.mo2.empty()) lines.push_back("mo2: " + Utf8(opt.mo2) + ", profile " + Utf8(opt.profile));
     lines.push_back("load order file: " + (opt.loadOrderFile.empty() ? std::string("(the MO2 profile's, else every plugin in Data)") : Utf8(opt.loadOrderFile)));
-    FinishSnapshot("build-assets", run, snap, opt.out, lines, opt.threads, SecondsSince(t0), opt.quiet);
+    FinishSnapshot("build-assets", run, snap, opt.out, lines, opt.threads, SecondsSince(t0), opt.quiet, {opt.loadOrderFile});
     return 0;
 }
 
@@ -3286,6 +3308,7 @@ int ExportCommand(int argc, wchar_t** argv) {
         if (!LoadCatalog(patternsPath, &cat)) return 2;
         std::string out;
         int rc = ExportLoadOrder(req, cat, &out);
+        if (!OutputAllowed("export", WidenUtf8(outPath))) return 2;
         if (!outPath.empty()) {
             std::ofstream o(skqe::platform::ResolveCase(WidenUtf8(outPath)), std::ios::binary);
             o << out;
@@ -3384,6 +3407,7 @@ int ExportCommand(int argc, wchar_t** argv) {
         }
     }
     if (!csv) out += "\n]\n";
+    if (!OutputAllowed("export", WidenUtf8(outPath))) return 2;
     if (!outPath.empty()) {
         std::ofstream o(skqe::platform::ResolveCase(WidenUtf8(outPath)), std::ios::binary);
         o << out;
@@ -3979,6 +4003,7 @@ int DiffCommand(int argc, wchar_t** argv) {
         out += o.json;
     }
     out += "\n]}\n";
+    if (!OutputAllowed("diff", WidenUtf8(outPath))) return 2;
     if (!outPath.empty()) {
         std::ofstream o(skqe::platform::ResolveCase(WidenUtf8(outPath)), std::ios::binary);
         o << out;
@@ -4039,6 +4064,7 @@ int InvalidRefsCommand(int argc, wchar_t** argv) {
         fprintf(stderr, "invalid-refs --out %s: refused: never writes into the game folder (beside SkyrimSE.exe) or a game Data folder\n", Utf8(out).c_str());
         return 2;
     }
+    if (!OutputAllowed("invalid-refs", out)) return 2;
     const InvalidRefsResult r = FindInvalidRefs(opt);
     if (!r.error.empty()) {
         fprintf(stderr, "invalid-refs: %s\n", r.error.c_str());
@@ -4104,6 +4130,7 @@ int BashTagsCommand(int argc, wchar_t** argv) {
         fprintf(stderr, "bash-tags --out %s: refused: never writes into the game folder (beside SkyrimSE.exe) or a game Data folder\n", Utf8(out).c_str());
         return 2;
     }
+    if (!OutputAllowed("bash-tags", out)) return 2;
     PatternCatalog cat;
     if (!LoadCatalog(patterns, &cat)) return 2;
     profile::BashTagsResult res;
@@ -4132,6 +4159,7 @@ int BashTagsCommand(int argc, wchar_t** argv) {
 }
 
 int SkqeMain(int argc, wchar_t** argv) {
+    gArguments.assign(argv + 1, argv + argc);
     // The command line as typed, for the stats file.
     for (int i = 1; i < argc; ++i) {
         const std::string a = Utf8(argv[i]);
@@ -4246,6 +4274,7 @@ int SkqeMain(int argc, wchar_t** argv) {
         return Usage();
     }
 
+    if (!OutputAllowed(cmd.c_str(), WidenUtf8(outPath))) return 2;
     if (!outPath.empty()) {
         std::ofstream f(outPath, std::ios::binary);
         f << out;

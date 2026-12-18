@@ -105,7 +105,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     }
     const std::wstring outDir = out.empty() ? std::wstring() : fs::absolute(fs::path(out), ec).wstring();
     if (!loadOrderGiven) loadOrder = DefaultPluginsTxt();
-    if (!report.empty() && !GuardedOutput("--report", report)) return 2;
+    if (!report.empty() && !GuardedReport("eslify scan --report", report)) return 2;
     skqe::PatternCatalog cat;
     {
         std::string text, err;
