@@ -1855,6 +1855,7 @@ void LowZ(CodeCtx& c) {
         if (idx.size() > 20) s += " and " + std::to_string(idx.size() - 20) + " more";
         return s;
     };
+    auto vertices = [](size_t n) { return std::to_string(n) + (n == 1 ? " vertex" : " vertices"); };  // "1 vertex", "2 vertices"
     for (size_t k = 0; k < c.rr.subs.size(); ++k) {
         if (c.rr.rt == "NAVM") {
             if (c.rr.sigs[k] != "NVNM") continue;
@@ -1868,12 +1869,12 @@ void LowZ(CodeCtx& c) {
                 else if (p.z <= kLow) low.push_back(i);
             }
             if (!low.empty())
-                c.Report("NVNM.vertices", std::to_string(low.size()) + " vertices at z <= -30000",
-                         "NVNM has " + std::to_string(low.size()) + " vertices at or below z -30000 (vertex " + list(low) +
+                c.Report("NVNM.vertices", vertices(low.size()) + " at z <= -30000",
+                         "NVNM has " + vertices(low.size()) + " at or below z -30000 (vertex " + list(low) +
                              "): the long-standing modding convention for a navmesh that cannot be deleted, moved out of sight; information only, not an error");
             if (!junk.empty())
-                c.Report("NVNM.vertices", std::to_string(junk.size()) + " vertices of about 1.07e8",
-                         "NVNM has " + std::to_string(junk.size()) + " vertices whose x, y and z are all about 1.07e8 in size (z -1.07e8: the bytes CC CC CC CC read as a float; vertex " + list(junk) +
+                c.Report("NVNM.vertices", vertices(junk.size()) + " of about 1.07e8",
+                         "NVNM has " + vertices(junk.size()) + " whose x, y and z are all about 1.07e8 in size (z -1.07e8: the bytes CC CC CC CC read as a float; vertex " + list(junk) +
                              "): probable garbage, not a deliberate position (7 navmeshes of Skyrim.esm have them); information only, not an error");
         } else {
             if (c.rr.sigs[k] != "DATA" || c.rr.subs[k].size < 12) continue;

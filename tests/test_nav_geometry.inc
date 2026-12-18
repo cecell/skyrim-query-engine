@@ -768,6 +768,14 @@ void TestLowZ() {
     keep(r);
     CHECK(r.findings.size() == 1 && r.findings[0].severity == "info" && r.findings[0].what.find("vertex 2, 3)") != std::string::npos &&
           r.findings[0].what.find("probable garbage") == std::string::npos);
+    // The count agrees with its noun: one vertex, two vertices (the rule's title and its text).
+    CHECK(r.findings[0].value == "2 vertices at z <= -30000" && r.findings[0].what.find("NVNM has 2 vertices at or below") != std::string::npos);
+    m = Grid();
+    m.verts[3][2] = -45000;
+    r = validation_tests::Validate(FileOf(m), {"S-SHARED-199"});
+    keep(r);
+    CHECK(r.findings.size() == 1 && r.findings[0].value == "1 vertex at z <= -30000" && r.findings[0].what.find("NVNM has 1 vertex at or below") != std::string::npos &&
+          r.findings[0].what.find("1 vertices") == std::string::npos);
     const float junk = -107374176.0f;  // the bytes CC CC CC CC
     m = Grid();
     m.verts[1] = {junk, junk, junk};
@@ -783,6 +791,7 @@ void TestLowZ() {
         else if (f.what.find("vertex 0)") != std::string::npos && f.what.find("garbage") == std::string::npos) ++deliberate;
     }
     CHECK(garbage == 1 && deliberate == 1);
+    for (const auto& f : r.findings) CHECK(f.what.find("NVNM has 1 vertex") != std::string::npos || f.what.find("NVNM has 2 vertices whose") != std::string::npos);
     // Only z of the garbage is not enough: x and y must be about 1.07e8 in size too.
     m = Grid();
     m.verts[1] = {5, 5, junk};
