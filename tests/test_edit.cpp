@@ -7300,6 +7300,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
         auto folderText = [](const std::filesystem::path& dir) {
             std::map<std::string, std::string> files;
             for (const auto& e : std::filesystem::directory_iterator(dir)) {
+                if (e.is_directory()) continue;
                 const Bytes b = ReadBytes(e.path().wstring());
                 files[e.path().filename().string()] = std::string(b.begin(), b.end());
             }
