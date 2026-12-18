@@ -239,6 +239,20 @@ there), except 53 and 79: Bethesda's plugins hold 79 in 31 conditions with no CI
 behaviours of the game's loader as measured, not the Creation Kit's own checks, so a plugin the Creation Kit saved may
 still break one (`check` says which).
 
+## Positions at or below z -30000: `check` rule S-SHARED-199 (info)
+
+`check` lists, at the information level only, a placed reference (REFR, ACHR, PGRE, PHZD, PMIS, PARW, PBAR, PBEA, PCON,
+PFLA; exterior and interior) whose `DATA` position Z (`DATA.pos_z`) is at or below -30000, and a navmesh (`NAVM`) whose
+`NVNM` has vertices at or below -30000. It is the long-standing modding convention for an object that is disabled, or a
+navmesh that cannot be deleted, moved out of sight; it is never an error and the game reads such a position like any
+other. A deleted record (flag 0x20) is not listed. A navmesh finding names the vertex numbers (indexes), at most 20.
+
+A vertex whose x, y and z are all about 1.07e8 in size (z -1.07e8, the bytes `CC CC CC CC` read as a float; x or y may be positive) is reported apart, in a second
+finding of the same rule, as probable garbage rather than a deliberate position (still information only). Seven
+navmeshes of Skyrim.esm have such vertices: 070468, 0176B4, 0176B6, 0176BA, 0176BE, 0176C4 and 0176C5. The rule's fields
+(`REFR.DATA`, `ACHR.DATA`, the other placed types' `DATA`, and `NAVM.NVNM`) are the keys of its row in
+`validation_rules.csv`, so a field page can link it by rule id. Shown with `check --validation info` (the default shows errors and warnings).
+
 ## An encounter zone's max level below form version 39
 
 The game and the Creation Kit read an ECZN's DATA `max_level` as 0 on a record below form version 39. An op that leaves such a

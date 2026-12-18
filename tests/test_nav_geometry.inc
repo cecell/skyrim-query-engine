@@ -737,6 +737,68 @@ void TestNavRulesVanillaQuiet() {
     CHECK(navmErrors == 0);
 }
 
+// S-SHARED-199: placed references and navmesh vertices at or below z -30000 (info), garbage vertices apart.
+void TestLowZ() {
+    auto keep = [](CheckReport& rep) {  // the structural findings of a made-up plugin are not this rule's
+        rep.findings.erase(std::remove_if(rep.findings.begin(), rep.findings.end(), [](const Finding& f) { return f.code != "S-SHARED-199"; }), rep.findings.end());
+    };
+    std::string sev;
+    auto refr = [](const char* type, uint32_t flags, float z) {
+        Bytes data = Floats({10, 20, z, 0, 0, 0});
+        return PluginWith(0, 0x900, Group(Label(type), 0, Rec(type, flags, 0x01000800, Join({Sub("NAME", U32Bytes(0x0001)), Sub("DATA", data)}))));
+    };
+    for (const char* t : {"REFR", "ACHR", "PGRE", "PHZD", "PMIS", "PARW", "PBAR", "PBEA", "PCON", "PFLA"}) {
+        CHECK(NavRule(refr(t, 0, -30000.0f), "S-SHARED-199", &sev) == 1 && sev == "info");
+        CHECK(NavRule(refr(t, 0, -30000.5f), "S-SHARED-199") == 1);
+        CHECK(NavRule(refr(t, 0, -29999.0f), "S-SHARED-199") == 0);
+        CHECK(NavRule(refr(t, 0, 500.0f), "S-SHARED-199") == 0);
+        CHECK(NavRule(refr(t, 0x20, -30000.0f), "S-SHARED-199") == 0);  // deleted
+    }
+    CheckReport r = validation_tests::Validate(refr("REFR", 0, -35000.0f), {"S-SHARED-199"});
+    keep(r);
+    CHECK(r.findings.size() == 1 && r.findings[0].field == "DATA.pos_z" && r.findings[0].what.find("not an error") != std::string::npos &&
+          r.findings[0].what.find("disabled") != std::string::npos);
+    // A navmesh: deliberate vertices (one finding, with the vertex numbers) and garbage ones (a finding of their own).
+    Mesh m = Grid();
+    CHECK(NavRule(FileOf(m), "S-SHARED-199") == 0);
+    m.verts[2][2] = -30000;
+    m.verts[3][2] = -45000;
+    m.verts[5][2] = -29999;
+    r = validation_tests::Validate(FileOf(m), {"S-SHARED-199"});
+    keep(r);
+    CHECK(r.findings.size() == 1 && r.findings[0].severity == "info" && r.findings[0].what.find("vertex 2, 3)") != std::string::npos &&
+          r.findings[0].what.find("probable garbage") == std::string::npos);
+    const float junk = -107374176.0f;  // the bytes CC CC CC CC
+    m = Grid();
+    m.verts[1] = {junk, junk, junk};
+    m.verts[4] = {junk, -junk, junk};  // the sign of y varies (Skyrim.esm 070468)
+    m.verts[0][2] = -30000;
+    r = validation_tests::Validate(FileOf(m), {"S-SHARED-199"});
+    keep(r);
+    CHECK(r.findings.size() == 2);
+    size_t garbage = 0, deliberate = 0;
+    for (const auto& f : r.findings) {
+        CHECK(f.severity == "info");
+        if (f.what.find("probable garbage") != std::string::npos && f.what.find("vertex 1, 4)") != std::string::npos) ++garbage;
+        else if (f.what.find("vertex 0)") != std::string::npos && f.what.find("garbage") == std::string::npos) ++deliberate;
+    }
+    CHECK(garbage == 1 && deliberate == 1);
+    // Only z of the garbage is not enough: x and y must be about 1.07e8 in size too.
+    m = Grid();
+    m.verts[1] = {5, 5, junk};
+    r = validation_tests::Validate(FileOf(m), {"S-SHARED-199"});
+    keep(r);
+    CHECK(r.findings.size() == 1 && r.findings[0].what.find("garbage") == std::string::npos);
+    // A deleted navmesh is not judged.
+    m = Grid();
+    m.verts[2][2] = -30000;
+    Bytes del = PluginWith(0, 0x900, Group(Label("NAVM"), 0, Rec("NAVM", 0x20, 0x01000800, Sub("NVNM", Nvnm(m)))));
+    CHECK(NavRule(del, "S-SHARED-199") == 0);
+    // The rule is in the shipped file with its fields.
+    const ValidationRule* rule = validation_tests::ShippedRules().Find("S-SHARED-199");
+    CHECK(rule && rule->severity == "info" && rule->status == "code" && rule->keys.size() == 11);
+}
+
 // --- review fixes: plan view, facing, incoming portals, set, confirm kinds ------------------------------
 
 Bytes FileOf2(const Mesh& a, uint32_t ida, const Mesh& b, uint32_t idb) {
@@ -1196,6 +1258,7 @@ void RunNavGeometryTests() {
     TestNavCli();
     TestNavRules();
     TestNavRulesVanillaQuiet();
+    TestLowZ();
     TestNavPlanView();
     TestNavSnapFacing();
     TestNavIncoming();

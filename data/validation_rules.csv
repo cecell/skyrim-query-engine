@@ -1246,6 +1246,8 @@ S-SHARED-195,info,flags_known_bits,expr,MATT.FNAM;SNCT.FNAM;SMEN.DNAM,,flags,v &
 S-SHARED-196,info,flags_known_bits,expr,MUSC.FNAM,,flags,v & ~0x7F == 0,it must use no flag bits outside 0x7F,,
 S-SHARED-197,error,truncation,expr,REFR.XACT,,flags,v <= 0xFF,it must be at most 0xFF,,
 S-SHARED-198,info,flags_known_bits,expr,ASTP.DATA,[0],flags,v & ~0x1 == 0,it must use no flag bits outside 0x1,,
+# S-SHARED-199: tier 1 (info; proposed). Information only, never an error.
+S-SHARED-199,info,sentinel,code,ACHR.DATA;NAVM.NVNM;PARW.DATA;PBAR.DATA;PBEA.DATA;PCON.DATA;PFLA.DATA;PGRE.DATA;PHZD.DATA;PMIS.DATA;REFR.DATA,,,a position at or below z -30000 is information only,"a placed reference whose DATA position Z, or a navmesh vertex whose Z, is at or below -30000 is information only (a long-standing modding convention: a disabled object, or a navmesh that cannot be deleted, moved out of sight; not an error)","Modders move an object they disable, or a navmesh they cannot delete, to z -30000 or lower so it is out of sight; the game reads such a position like any other. Deleted records are not listed. A navmesh vertex whose x, y and z are all about 1.07e8 in size (z -1.07e8, the bytes CC CC CC CC read as a float) is reported apart as probable garbage: 7 navmeshes of Skyrim.esm have such vertices.",
 L-SHARED-001,error,game_range,expr,APPA.DATA;INGR.DATA;KEYM.DATA;MISC.DATA;SCRL.DATA;SLGM.DATA;WEAP.DATA,[0],value,0 <= v <= 2147483647,it must be from 0 to 2147483647,,
 L-SHARED-002,error,game_range,expr,BOOK.DATA,[4],value,0 <= v <= 2147483647,it must be from 0 to 2147483647,,
 L-SHARED-003,error,game_range,expr,LIGH.DATA,[13],value,0 <= v <= 2147483647,it must be from 0 to 2147483647,,
