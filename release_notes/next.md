@@ -10,6 +10,10 @@ Draft for the next release (version number not set yet).
 - **`patch-decisions --csv-dir`** is checked before the scan and the database are written (a file there that is not one of the summary tables refuses the run, nothing written). **`skqe-w rebuild`** on Linux removes an output that matched its original (the path was joined with a backslash and the file was never found), so the next plain run no longer skips it as existing.
 - **`skqe-w rebuild`** says on stderr which plugins it left alone and why (and counts them as `skipped`, not `build failed`); it never writes a rebuilt plugin over the plugin it came from (it could then delete it as identical), and replaces another existing file in `--out-dir` only with the new `--overwrite`.
 
+## Corpus: archives for both games
+
+- **`skqe corpus prune-orphans --feed-paths`** takes several LIKE patterns, comma separated, and the default is now `%/se/%,%/both/%`: archives that work in both games (the NAS's `skyrim-shared-assets/both/`) count in the watcher backlog check like SE ones, so their contents are not pruned before the watcher links them.
+
 ## Building
 
 - **`SKQE_EMBED_DATA_FILES`:** with `SKQE_EMBED_DATA=ON`, the data files to build in (names under `data/`, default all nine). A project linking the skqe library can build in only what it reads, e.g. `patterns.json`; a file not built in is read from `SKQE_DATA` or next to the exe as before. An unknown name stops the configure.

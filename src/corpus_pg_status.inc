@@ -962,8 +962,22 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
     int64_t seenArchOut = r.Int(0, 3);
     const bool hasOut = r.Text(0, 4) == "t";
     const std::string grace = std::to_string(opt.graceSeconds < 0 ? 0 : opt.graceSeconds);
+    // --feed-paths: one or more LIKE patterns, comma separated; a folder matching any of them is fed.
     std::string feed;
-    for (char ch : opt.feedPaths) feed += ch == '\'' ? std::string("''") : std::string(1, ch);
+    {
+        std::string one;
+        auto flush = [&]() {
+            if (one.empty()) return;
+            feed += std::string(feed.empty() ? "" : " OR ") + "pa.path LIKE '" + one + "'";
+            one.clear();
+        };
+        for (char ch : opt.feedPaths) {
+            if (ch == ',') flush();
+            else one += ch == '\'' ? std::string("''") : std::string(1, ch);
+        }
+        flush();
+        feed = "(" + (feed.empty() ? std::string("false") : feed) + ")";
+    }
     // The arch_out rows skqe has not hashed as they are now: no link (maybe the same bytes under a new id: the size / CRC /
     // extension match), or a link whose size / CRC differ from the row's (nas-corpus updated it in place after a re-list).
     // Of the files the watcher feeds skqe (the plugin and asset kinds, under the share paths it watches, no "._" files), a row
@@ -977,7 +991,7 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
                                   "NOT NULL AND fc.crc IS DISTINCT FROM o.crc)))";
     const std::string fed = ext + " = ANY('{esp,esm,esl,dds,nif,hkx,bsa,ba2,fuz,wav,xwm,lip,pex,psc,tri,tga,strings,dlstrings,ilstrings,btr,bto}'::text[]) "
                             "AND EXISTS (SELECT 1 FROM public.archives a JOIN public.paths pa ON pa.id = a.fk_out_path WHERE a.id = o.fk_arch AND "
-                            "pa.path LIKE '" + feed + "')";
+                            feed + ")";
     const std::string pending = std::string(hasAdded ? "o.added_at > now() - interval '" + grace + " seconds'" : "false") + " OR " + staleLink;
     const std::string unlinkedSelect = "SELECT o.id, o.size, o.crc, " + ext + " AS ext, (" + fed + ") AS fed, (" + pending + ") AS pending, " +
                                        (hasOut ? "o.out IS NULL" : "false") + " AS unextracted FROM public.arch_out o WHERE o.filename NOT LIKE '.\\_%' AND (NOT EXISTS (SELECT 1 FROM "
@@ -995,7 +1009,7 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
     res.unextracted = r.Int(0, 2);
     // The archives --feed-paths names: none means the pattern is wrong for this share (no file would count as fed, and the
     // backlog check would pass for nothing).
-    if (!db.Query("SELECT count(*) FROM public.archives a JOIN public.paths pa ON pa.id = a.fk_out_path WHERE pa.path LIKE '" + feed + "'", {}, &r,
+    if (!db.Query("SELECT count(*) FROM public.archives a JOIN public.paths pa ON pa.id = a.fk_out_path WHERE " + feed, {}, &r,
                   &error))
         return fail(error);
     res.fedArchives = r.Int(0, 0);

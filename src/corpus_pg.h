@@ -147,7 +147,7 @@ struct CorpusPruneOptions {
                                      // period and the match do not apply to them; every orphan from before core 9 is one)
     // --feed-paths: LIKE pattern on public.paths.path of an archive's output folder: the archives the watcher feeds skqe (the
     // backlog check counts only their unlinked plugin / asset files).
-    std::string feedPaths = "%/se/%";
+    std::string feedPaths = "%/se/%,%/both/%";
 };
 struct CorpusPruneResult {
     int exitCode = 0;

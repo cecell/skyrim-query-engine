@@ -96,7 +96,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
     bool exactCounts = false, preflight = false, setDataVersions = false, apply = false, dryRun = false, includeUnlinked = false,
          includeUnlogged = false;
     int64_t graceDays = 7, maxContents = 1000;
-    std::string reason, feedPaths = "%/se/%";
+    std::string reason, feedPaths = "%/se/%,%/both/%";
     int lockTimeoutS = 5;
     std::string shareRoot = "/volume1/Games";
     bool hasArchOut = false;
@@ -541,7 +541,8 @@ skqe corpus prune-orphans [--apply] [--dry-run] [--reason <text>] [--grace <days
   the watcher links them later); both are checked again in each content's
   transaction. --apply refuses while plugin / asset files of the archives
   the watcher feeds skqe (--feed-paths, a LIKE pattern on the output
-  folder's public.paths.path, default %/se/%) have no link and are newer
+  folder's public.paths.path; several, comma separated, match any; default
+  %/se/%,%/both/%: SE and both-game archives) have no link and are newer
   than the grace period by public.arch_out.added_at (the watcher's
   backlog); without that column the backlog is unknown and --apply refuses
   too; --include-unlinked runs anyway. Orphans with no logged link at all
