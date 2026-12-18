@@ -991,7 +991,7 @@ CorpusPruneResult CorpusPgPruneOrphans(const CorpusPruneOptions& opt) {
                                   "NOT NULL AND fc.crc IS DISTINCT FROM o.crc)))";
     const std::string fed = ext + " = ANY('{esp,esm,esl,dds,nif,hkx,bsa,ba2,fuz,wav,xwm,lip,pex,psc,tri,tga,strings,dlstrings,ilstrings,btr,bto}'::text[]) "
                             "AND EXISTS (SELECT 1 FROM public.archives a JOIN public.paths pa ON pa.id = a.fk_out_path WHERE a.id = o.fk_arch AND "
-                            feed + ")";
+                            + feed + ")";
     const std::string pending = std::string(hasAdded ? "o.added_at > now() - interval '" + grace + " seconds'" : "false") + " OR " + staleLink;
     const std::string unlinkedSelect = "SELECT o.id, o.size, o.crc, " + ext + " AS ext, (" + fed + ") AS fed, (" + pending + ") AS pending, " +
                                        (hasOut ? "o.out IS NULL" : "false") + " AS unextracted FROM public.arch_out o WHERE o.filename NOT LIKE '.\\_%' AND (NOT EXISTS (SELECT 1 FROM "
